@@ -932,6 +932,9 @@ private fun runM3PlezyFeaturesVerification() {
     val hiddenWin32Visible = AtomicBoolean(true)
     val shownWin32Visible = AtomicBoolean(false)
     val postShowPresentDelta = AtomicLong(0L)
+    val imeWin32Summary = AtomicReference("")
+    val imeWin32Ok = AtomicBoolean(false)
+    val vkProcessKeyLeaked = AtomicBoolean(false)
 
     val winState = DirectCompositionWindowState(
         initialTitle = "compose-dcomp M3-6 Plezy Features",
@@ -961,6 +964,10 @@ private fun runM3PlezyFeaturesVerification() {
     ) {
         val focusRequester = remember { FocusRequester() }
         val focusedDeferred = remember { CompletableDeferred<Unit>() }
+        val imeFocusRequester = remember { FocusRequester() }
+        val imeFocusedDeferred = remember { CompletableDeferred<Unit>() }
+        val imeBlurredDeferred = remember { CompletableDeferred<Unit>() }
+        val imeFieldState = rememberTextFieldState("")
         val hoverNoneDeferred = remember { CompletableDeferred<Unit>() }
         val hoverDefaultDeferred = remember { CompletableDeferred<Unit>() }
         val realKeyDeferred = remember { CompletableDeferred<Int>() }
@@ -1158,6 +1165,38 @@ private fun runM3PlezyFeaturesVerification() {
                 }
                 shownWin32Visible.set(Win32TestBridge.isWindowVisible(hwnd))
                 postShowPresentDelta.set(postShow.composePresentCount - beforeShow)
+
+                // 8b. Live Windows IMM32 CJK IME lifecycle:
+                //     - Dissociated while non-text Box has focus (does not hijack shortcuts)
+                //     - Associated with real HIMC + positioned composition/candidate window when BasicTextField focuses
+                //     - VK_PROCESSKEY (0xE5) filtered out of Compose KeyEvents
+                //     - Cleanly dissociated again when focus leaves BasicTextField
+                val imeOffBefore = !Win32TestBridge.immHasContext(hwnd)
+                imeFocusRequester.requestFocus()
+                withTimeout(5_000L) { imeFocusedDeferred.await() }
+                awaitQueuedUiTurn()
+                val imeOnFocused = Win32TestBridge.immHasContext(hwnd)
+                val compPos = Win32TestBridge.immGetCompositionPos(hwnd)
+                val candForm = Win32TestBridge.immGetCandidateForm(hwnd)
+                // Verify VK_PROCESSKEY is not leaked into Compose onKeyEvent
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_KEYDOWN, 0xE5L /* VK_PROCESSKEY */, 1L)
+                awaitQueuedUiTurn()
+
+                focusRequester.requestFocus()
+                withTimeout(5_000L) { imeBlurredDeferred.await() }
+                awaitQueuedUiTurn()
+                val imeOffAfter = !Win32TestBridge.immHasContext(hwnd)
+
+                val candPositioned = compPos != null && candForm != null &&
+                    candForm.first != 0 && compPos.first >= 40 && compPos.second >= 180 &&
+                    candForm.second >= 40 && candForm.third >= 180
+                imeWin32Summary.set(
+                    "offBefore=$imeOffBefore onFocus=$imeOnFocused compPos=$compPos cand=$candForm " +
+                        "vkProcessFiltered=${!vkProcessKeyLeaked.get()} offAfter=$imeOffAfter"
+                )
+                imeWin32Ok.set(
+                    imeOffBefore && imeOnFocused && candPositioned && !vkProcessKeyLeaked.get() && imeOffAfter
+                )
             } finally {
                 closingForTestEnd.set(true)
                 preScope.cancel()
@@ -1234,6 +1273,9 @@ private fun runM3PlezyFeaturesVerification() {
                     .focusable()
                     .onKeyEvent { ev ->
                         if (ev.type == KeyEventType.KeyDown) {
+                            if (ev.key.keyCode == (0xE5L shl 32)) {
+                                vkProcessKeyLeaked.set(true)
+                            }
                             if (ev.key == Key.A && ev.utf16CodePoint != 0) {
                                 realKeyDeferred.complete(ev.utf16CodePoint)
                                 return@onKeyEvent true
@@ -1247,10 +1289,28 @@ private fun runM3PlezyFeaturesVerification() {
                     }
                     .padding(16.dp)
             ) {
-                BasicText(
-                    text = "M3-6 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
-                    style = TextStyle(color = Color.White, fontSize = 14.sp),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BasicText(
+                        text = "M3-6 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
+                        style = TextStyle(color = Color.White, fontSize = 14.sp),
+                    )
+                    Box(modifier = Modifier.padding(start = 40.dp, top = 180.dp)) {
+                        BasicTextField(
+                            state = imeFieldState,
+                            textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(imeFocusRequester)
+                                .onFocusChanged { st ->
+                                    if (st.isFocused) {
+                                        imeFocusedDeferred.complete(Unit)
+                                    } else if (imeFocusedDeferred.isCompleted) {
+                                        imeBlurredDeferred.complete(Unit)
+                                    }
+                                },
+                        )
+                    }
+                }
             }
         }
     }
@@ -1339,6 +1399,7 @@ private fun runM3PlezyFeaturesVerification() {
             "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}), " +
             "bareTelemetry=(${bareCommitSummary.get()}, ok=${bareTelemetrySeparatedOk.get()}), " +
             "win32Visible=(hidden=${hiddenWin32Visible.get()}, shown=${shownWin32Visible.get()}, postShowDelta=${postShowPresentDelta.get()}), " +
+            "ime=(${imeWin32Summary.get()}, ok=${imeWin32Ok.get()}), " +
             "maxStart=(first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()}, syncResizes=${maxRes.syncResizeCount}), " +
             "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount + oversizedRes.debugErrorCount}, " +
             "liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount + oversizedRes.liveObjectCount}"
@@ -1379,6 +1440,9 @@ private fun runM3PlezyFeaturesVerification() {
     }
     check(!hiddenWin32Visible.get() && shownWin32Visible.get() && postShowPresentDelta.get() >= 1L) {
         "M3-6 failed: real Win32 visibility or post-show frame failed (hidden=${hiddenWin32Visible.get()}, shown=${shownWin32Visible.get()}, delta=${postShowPresentDelta.get()})"
+    }
+    check(imeWin32Ok.get()) {
+        "M3-6 failed: Windows IMM32 CJK IME association/candidate-positioning check failed (${imeWin32Summary.get()})"
     }
     check(maxIsZoomed.get() && maxFirstFrameSize.get() == maxFinalSize.get() && maxRes.syncResizeCount == 0L && maxNormalSavedOk.get()) {
         "M3-6 failed: pre-show Maximized startup rendered at wrong size or resized after show (first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, syncResizes=${maxRes.syncResizeCount}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()})"

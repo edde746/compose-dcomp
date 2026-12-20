@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -1215,6 +1217,7 @@ private fun runL3PlezyFeaturesVerification() {
     val identityPreservedAcrossTransitions = AtomicBoolean(false)
     val restoredNormalSizeAfterFullscreen = AtomicReference<Pair<Int, Int>?>(null)
     val postRemapPresentDelta = AtomicLong(0L)
+    val wlImeFieldOk = AtomicBoolean(false)
 
     val state = DirectCompositionWindowState(
         initialTitle = "compose-dcomp L3-3 Plezy Features",
@@ -1245,6 +1248,10 @@ private fun runL3PlezyFeaturesVerification() {
     ) {
         val focusRequester = remember { FocusRequester() }
         val focusedDeferred = remember { CompletableDeferred<Unit>() }
+        val imeFocusRequester = remember { FocusRequester() }
+        val imeFocusedDeferred = remember { CompletableDeferred<Unit>() }
+        val imeBlurredDeferred = remember { CompletableDeferred<Unit>() }
+        val imeFieldState = rememberTextFieldState("")
         val settleTargetTick = remember {
             AtomicReference<Triple<Int, CompletableDeferred<Unit>, CompletableDeferred<Unit>>?>(null)
         }
@@ -1381,6 +1388,16 @@ private fun runL3PlezyFeaturesVerification() {
                     windowState.bringToFront(activationToken = "compose-dcomp-remap-token")
                 }
                 postRemapPresentDelta.set(postRemap.composePresentCount - beforeRemap)
+
+                // 5b. Wayland zwp_text_input_v3 IME lifecycle: focus BasicTextField, sync CJK surrounding text & cursor rect, blur
+                imeFocusRequester.requestFocus()
+                withTimeout(5_000L) { imeFocusedDeferred.await() }
+                imeFieldState.edit { append("日本語テスト") }
+                awaitQueuedUiTurn()
+                focusRequester.requestFocus()
+                withTimeout(5_000L) { imeBlurredDeferred.await() }
+                awaitQueuedUiTurn()
+                wlImeFieldOk.set(imeFieldState.text.toString() == "日本語テスト")
             } finally {
                 closingForTestEnd.set(true)
                 preScope.cancel()
@@ -1446,10 +1463,26 @@ private fun runL3PlezyFeaturesVerification() {
                 }
                 .padding(16.dp)
         ) {
-            BasicText(
-                text = "L3-3 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
-                style = TextStyle(color = Color.White, fontSize = 14.sp),
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                BasicText(
+                    text = "L3-3 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
+                    style = TextStyle(color = Color.White, fontSize = 14.sp),
+                )
+                BasicTextField(
+                    state = imeFieldState,
+                    textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(imeFocusRequester)
+                        .onFocusChanged { st ->
+                            if (st.isFocused) {
+                                imeFocusedDeferred.complete(Unit)
+                            } else if (imeFocusedDeferred.isCompleted) {
+                                imeBlurredDeferred.complete(Unit)
+                            }
+                        },
+                )
+            }
         }
     }
 
@@ -1586,7 +1619,7 @@ private fun runL3PlezyFeaturesVerification() {
             "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}, restoredNormal=${restoredNormalSizeAfterFullscreen.get()}), " +
             "bareTelemetry=(${bareCommitSummary.get()}, ok=${bareTelemetrySeparatedOk.get()}), " +
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
-            "postRemapDelta=${postRemapPresentDelta.get()}, " +
+            "postRemapDelta=${postRemapPresentDelta.get()}, wlImeOk=${wlImeFieldOk.get()}, " +
             "minCycle=(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()}, minPresents=${minRes.composePresentCount}), " +
             "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount}"
     )
@@ -1619,6 +1652,9 @@ private fun runL3PlezyFeaturesVerification() {
     }
     check(postRemapPresentDelta.get() >= 1L) {
         "L3-3 failed: configure-driven hide->show remap did not present a new frame ($postRemapPresentDelta)"
+    }
+    check(wlImeFieldOk.get()) {
+        "L3-3 failed: Wayland zwp_text_input_v3 BasicTextField CJK lifecycle check failed"
     }
     check(minFirstFrameMapped.get() && minAdvisoryNotGatedOk.get() && minRestoreDrawOk.get() && minRuntimeCycleOk.get()) {
         "L3-3 failed: Wayland advisory minimize -> Normal -> activate -> present cycle failed " +

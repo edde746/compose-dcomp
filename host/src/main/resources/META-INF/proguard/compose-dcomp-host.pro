@@ -7,6 +7,9 @@
 -keep class dev.composedcomp.internal.DcompNative$SyncResizeUpcallBridge {
     public void invoke(java.lang.foreign.MemorySegment, int, int, float);
 }
+-keep class dev.composedcomp.internal.DcompNative$ImeUpcallBridge {
+    public void invoke(java.lang.foreign.MemorySegment, int, java.lang.foreign.MemorySegment, int, int, int);
+}
 
 # Runtime shim verification reflection target (DirectCompositionWindow.verifyZeroAwtShimsActive)
 -keep class androidx.compose.ui.Actuals_desktopKt {

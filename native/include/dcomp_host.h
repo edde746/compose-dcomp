@@ -121,6 +121,22 @@ typedef enum DcompSystemTheme {
     DCOMP_SYSTEM_THEME_DARK    = 2,
 } DcompSystemTheme;
 
+typedef enum DcompImeEventType {
+    DCOMP_IME_EVENT_PREEDIT         = 1, // composition / preedit update (empty text clears preedit)
+    DCOMP_IME_EVENT_COMMIT          = 2, // commit text (replaces active composition or inserts at caret)
+    DCOMP_IME_EVENT_END             = 3, // composition ended / canceled
+    DCOMP_IME_EVENT_DELETE_SURROUND = 4, // delete surrounding UTF-16 code units (cursor_start=before, cursor_end=after)
+} DcompImeEventType;
+
+typedef enum DcompImeContentPurpose {
+    DCOMP_IME_PURPOSE_NORMAL   = 0,
+    DCOMP_IME_PURPOSE_PASSWORD = 1,
+    DCOMP_IME_PURPOSE_NUMBER   = 2,
+    DCOMP_IME_PURPOSE_EMAIL    = 3,
+    DCOMP_IME_PURPOSE_URL      = 4,
+    DCOMP_IME_PURPOSE_PHONE    = 5,
+} DcompImeContentPurpose;
+
 typedef enum DcompEventType {
     DCOMP_EVENT_NONE               = 0,
     DCOMP_EVENT_CLOSE_REQUESTED    = 1,
@@ -226,6 +242,14 @@ typedef struct DcompGLHandles {
 
 typedef void (*DcompEventCallback)(void* user_data, const DcompEvent* event);
 typedef void (*DcompSyncResizeCallback)(void* user_data, uint32_t width_px, uint32_t height_px, float dpi_scale);
+typedef void (*DcompImeCallback)(
+    void*           user_data,
+    int32_t         event_type,
+    const uint16_t* text_utf16,
+    uint32_t        text_len,
+    int32_t         cursor_start,
+    int32_t         cursor_end
+);
 
 // Runtime lifecycle
 DCOMP_API uint32_t    dcomp_get_abi_version(void);
@@ -323,6 +347,19 @@ DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_
 DCOMP_API int32_t     dcomp_get_system_theme(void);
 DCOMP_API uint32_t    dcomp_get_double_click_time_ms(void);
 DCOMP_API void        dcomp_window_get_double_click_size_px(DcompWindow* win, uint32_t* out_w_px, uint32_t* out_h_px);
+
+// Native IME (Windows IMM32 / Wayland zwp_text_input_v3) for CJK & dead-key composition
+DCOMP_API void        dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback on_ime, void* user_data);
+DCOMP_API void        dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose);
+DCOMP_API void        dcomp_window_set_ime_cursor_rect(DcompWindow* win, int32_t x_px, int32_t y_px, int32_t width_px, int32_t height_px);
+DCOMP_API void        dcomp_window_reset_ime(DcompWindow* win);
+DCOMP_API void        dcomp_window_set_ime_surrounding_text(
+    DcompWindow*    win,
+    const uint16_t* text_utf16,
+    uint32_t        text_len,
+    int32_t         cursor_utf16,
+    int32_t         anchor_utf16
+);
 
 // Synthetic D3D12/DXGI underlay producer (for sample & verification harness)
 DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t width, uint32_t height, DcompSyntheticUnderlay** out_synth);

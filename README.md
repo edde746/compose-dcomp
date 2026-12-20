@@ -55,6 +55,7 @@ fun main() {
 - **Platform support:** Prebuilt binaries ship for `windows-x64`, `windows-arm64`, `linux-x64`, and `linux-arm64`, plus bundled ProGuard/R8 rules.
 - **Linux runtime libraries:** `libdcomp_host.so` links `libwayland-client`, `libwayland-egl`, `libwayland-cursor`, `libxkbcommon`, `libEGL`, `libGLESv2`, and **`libdbus-1.so.3`** (zero X11/GLX/XCB). `libdbus-1.so.3` is required at runtime to load the native host library; if no D-Bus session bus or XDG Desktop Portal is running, appearance and double-click settings fall back gracefully.
 - **Window chrome:** Native title bars on Windows and SSD Wayland compositors (KDE, Sway, Hyprland); automatic Compose client-side frame (move, resize, window menu) on CSD-only compositors like GNOME/Mutter, or opt-out via `autoClientSideDecorations = false`.
+- **CJK & IME input:** Native inline composition and candidate window positioning on Windows (`IMM32`) and Linux Wayland (`zwp_text_input_v3` for fcitx5/IBus) for both `BasicTextField(TextFieldState)` and legacy `TextField`.
 
 ## Benchmarks
 
@@ -117,7 +118,7 @@ For internals, Skiko seams, and protocol details, see [DESIGN.md](DESIGN.md).
 
 - **Platforms:** Windows 10/11 and Linux Wayland only (no X11 or macOS).
 - **Single window:** One active window per JVM process (sequential windows are supported).
-- **Not yet implemented:** CJK IME composition, OS accessibility trees (UIA / AT-SPI), drag-and-drop, and custom Win32 `WM_NCHITTEST` Snap Layouts (borderless Windows apps can still initiate interactive move/resize/system-menu via `startWindowMove`, `startWindowResize`, and `showWindowMenu`).
+- **Not yet implemented:** OS accessibility trees (UIA / AT-SPI), drag-and-drop, and custom Win32 `WM_NCHITTEST` Snap Layouts (borderless Windows apps can still initiate interactive move/resize/system-menu via `startWindowMove`, `startWindowResize`, and `showWindowMenu`).
 - **Avoid AWT helpers:** In zero-AWT mode, avoid `SwingPanel`, `toAwtImage()`, `EmbeddedFontFamily`, and `Key.toString()` / `KeyEvent.toString()`.
 
 ## License

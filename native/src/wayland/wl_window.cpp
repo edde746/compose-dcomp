@@ -1185,6 +1185,237 @@ static const wl_data_source_listener kDataSourceListener = {
     .action = data_source_action,
 };
 
+// ---- zwp_text_input_v3 (Wayland CJK / IME) ----
+
+static void wl_emit_ime(
+    DcompWindow* win,
+    int32_t event_type,
+    const uint16_t* text_utf16,
+    uint32_t text_len,
+    int32_t cursor_start,
+    int32_t cursor_end
+) {
+    if (!win || win->closing || !win->on_ime) return;
+    win->on_ime(win->ime_user_data, event_type, text_utf16, text_len, cursor_start, cursor_end);
+}
+
+static void wl_ime_clear_pending(DcompWindow* win) {
+    if (!win) return;
+    win->pending_preedit_set = false;
+    win->pending_preedit_utf8.clear();
+    win->pending_preedit_cursor_begin = -1;
+    win->pending_preedit_cursor_end = -1;
+    win->pending_commit_set = false;
+    win->pending_commit_utf8.clear();
+    win->pending_delete_set = false;
+    win->pending_delete_before_bytes = 0;
+    win->pending_delete_after_bytes = 0;
+}
+
+static void wl_ime_map_content_type(int32_t purpose, uint32_t& out_hint, uint32_t& out_purpose) {
+    out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
+    switch (purpose) {
+        case DCOMP_IME_PURPOSE_PASSWORD:
+            out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD;
+            break;
+        case DCOMP_IME_PURPOSE_NUMBER:
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER;
+            break;
+        case DCOMP_IME_PURPOSE_EMAIL:
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL;
+            break;
+        case DCOMP_IME_PURPOSE_URL:
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL;
+            break;
+        case DCOMP_IME_PURPOSE_PHONE:
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE;
+            break;
+        case DCOMP_IME_PURPOSE_NORMAL:
+        default:
+            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
+            break;
+    }
+}
+
+static void wl_ime_push_state(DcompWindow* win, bool send_enable) {
+    if (!win || !win->text_input || !win->ime_surface_entered || !win->ime_enabled) return;
+    if (send_enable) {
+        zwp_text_input_v3_enable(win->text_input);
+    }
+    uint32_t hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
+    uint32_t purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
+    wl_ime_map_content_type(win->ime_purpose, hint, purpose);
+    zwp_text_input_v3_set_content_type(win->text_input, hint, purpose);
+
+    if (win->has_ime_cursor_rect) {
+        const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
+        const int32_t lx = static_cast<int32_t>(std::lround(win->ime_cursor_x_px / s));
+        const int32_t ly = static_cast<int32_t>(std::lround(win->ime_cursor_y_px / s));
+        const int32_t lw = std::max<int32_t>(1, static_cast<int32_t>(std::lround(win->ime_cursor_w_px / s)));
+        const int32_t lh = std::max<int32_t>(1, static_cast<int32_t>(std::lround(win->ime_cursor_h_px / s)));
+        zwp_text_input_v3_set_cursor_rectangle(win->text_input, lx, ly, lw, lh);
+    }
+    if (win->has_ime_surrounding) {
+        zwp_text_input_v3_set_surrounding_text(
+            win->text_input,
+            win->ime_surrounding_utf8.c_str(),
+            win->ime_surrounding_cursor_byte,
+            win->ime_surrounding_anchor_byte
+        );
+        zwp_text_input_v3_set_text_change_cause(win->text_input, ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER);
+    }
+    zwp_text_input_v3_commit(win->text_input);
+    if (win->display) wl_display_flush(win->display);
+}
+
+static void text_input_enter(void* data, zwp_text_input_v3*, wl_surface* surface) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win || surface != win->surface) return;
+    win->ime_surface_entered = true;
+    wl_ime_clear_pending(win);
+    if (win->ime_enabled) {
+        wl_ime_push_state(win, /*send_enable=*/true);
+    }
+}
+
+static void text_input_leave(void* data, zwp_text_input_v3*, wl_surface* surface) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win || surface != win->surface) return;
+    win->ime_surface_entered = false;
+    wl_ime_clear_pending(win);
+    if (win->ime_composing) {
+        win->ime_composing = false;
+        wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+    }
+}
+
+static void text_input_preedit_string(
+    void* data,
+    zwp_text_input_v3*,
+    const char* text,
+    int32_t cursor_begin,
+    int32_t cursor_end
+) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win) return;
+    win->pending_preedit_set = true;
+    win->pending_preedit_utf8 = text ? text : "";
+    win->pending_preedit_cursor_begin = cursor_begin;
+    win->pending_preedit_cursor_end = cursor_end;
+}
+
+static void text_input_commit_string(void* data, zwp_text_input_v3*, const char* text) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win) return;
+    win->pending_commit_set = true;
+    win->pending_commit_utf8 = text ? text : "";
+}
+
+static void text_input_delete_surrounding_text(
+    void* data,
+    zwp_text_input_v3*,
+    uint32_t before_length,
+    uint32_t after_length
+) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win) return;
+    win->pending_delete_set = true;
+    win->pending_delete_before_bytes = before_length;
+    win->pending_delete_after_bytes = after_length;
+}
+
+static void text_input_done(void* data, zwp_text_input_v3*, uint32_t serial) {
+    (void)serial;
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win || !win->ime_surface_entered) {
+        wl_ime_clear_pending(win);
+        return;
+    }
+
+    // Snapshot & clear pending double-buffered state before invoking re-entrant callbacks.
+    const bool has_delete = win->pending_delete_set;
+    const uint32_t del_before_bytes = win->pending_delete_before_bytes;
+    const uint32_t del_after_bytes = win->pending_delete_after_bytes;
+    const bool has_commit = win->pending_commit_set;
+    std::string commit_utf8 = std::move(win->pending_commit_utf8);
+    const bool has_preedit = win->pending_preedit_set;
+    std::string preedit_utf8 = std::move(win->pending_preedit_utf8);
+    const int32_t preedit_cbegin = win->pending_preedit_cursor_begin;
+    const int32_t preedit_cend = win->pending_preedit_cursor_end;
+    wl_ime_clear_pending(win);
+
+    // Apply in strict zwp_text_input_v3 spec order:
+    // 1. Delete surrounding text (clearing active preedit first if any)
+    // 2. Commit string (replaces active preedit or inserts at caret)
+    // 3. New preedit string (or end composition if omitted/empty)
+    if (has_delete && (del_before_bytes > 0 || del_after_bytes > 0)) {
+        if (win->ime_composing) {
+            win->ime_composing = false;
+            wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+        }
+        const size_t cur_b = std::min<size_t>(
+            static_cast<size_t>(std::max<int32_t>(0, win->ime_surrounding_cursor_byte)),
+            win->ime_surrounding_utf8.size()
+        );
+        const size_t start_b = (del_before_bytes <= cur_b) ? (cur_b - del_before_bytes) : 0u;
+        const size_t end_b = std::min(win->ime_surrounding_utf8.size(), cur_b + del_after_bytes);
+        const int32_t before_u16 = wl_utf8_slice_utf16_len(win->ime_surrounding_utf8, start_b, cur_b);
+        const int32_t after_u16 = wl_utf8_slice_utf16_len(win->ime_surrounding_utf8, cur_b, end_b);
+        if (before_u16 > 0 || after_u16 > 0) {
+            wl_emit_ime(win, DCOMP_IME_EVENT_DELETE_SURROUND, nullptr, 0, before_u16, after_u16);
+        }
+    }
+
+    if (has_commit) {
+        std::vector<uint16_t> u16 = utf8_to_utf16(commit_utf8);
+        win->ime_composing = false;
+        wl_emit_ime(
+            win,
+            DCOMP_IME_EVENT_COMMIT,
+            u16.empty() ? nullptr : u16.data(),
+            static_cast<uint32_t>(u16.size()),
+            -1,
+            -1
+        );
+    }
+
+    if (has_preedit && !preedit_utf8.empty()) {
+        std::vector<uint16_t> u16 = utf8_to_utf16(preedit_utf8);
+        const int32_t cstart = wl_utf8_byte_offset_to_utf16(preedit_utf8, preedit_cbegin);
+        const int32_t cend = wl_utf8_byte_offset_to_utf16(preedit_utf8, preedit_cend);
+        win->ime_composing = true;
+        wl_emit_ime(
+            win,
+            DCOMP_IME_EVENT_PREEDIT,
+            u16.empty() ? nullptr : u16.data(),
+            static_cast<uint32_t>(u16.size()),
+            cstart,
+            cend
+        );
+    } else if (win->ime_composing) {
+        win->ime_composing = false;
+        wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+    }
+}
+
+static const zwp_text_input_v3_listener kTextInputListener = {
+    .enter = text_input_enter,
+    .leave = text_input_leave,
+    .preedit_string = text_input_preedit_string,
+    .commit_string = text_input_commit_string,
+    .delete_surrounding_text = text_input_delete_surrounding_text,
+    .done = text_input_done,
+};
+
+static void wl_ime_try_create(DcompWindow* win) {
+    if (!win || win->text_input || !win->text_input_mgr || !win->seat) return;
+    win->text_input = zwp_text_input_manager_v3_get_text_input(win->text_input_mgr, win->seat);
+    if (win->text_input) {
+        zwp_text_input_v3_add_listener(win->text_input, &kTextInputListener, win);
+    }
+}
+
 // ---- wl_registry listener ----
 
 static void registry_global(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
@@ -1206,6 +1437,7 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
             wl_registry_bind(reg, name, &wl_seat_interface, std::min<uint32_t>(ver, 8u))
         );
         wl_seat_add_listener(win->seat, &kSeatListener, win);
+        wl_ime_try_create(win);
     } else if (std::strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         win->data_device_manager = static_cast<wl_data_device_manager*>(
             wl_registry_bind(reg, name, &wl_data_device_manager_interface, std::min<uint32_t>(ver, 3u))
@@ -1235,6 +1467,11 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
         win->activation_mgr = static_cast<xdg_activation_v1*>(
             wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1u)
         );
+    } else if (std::strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !win->text_input_mgr) {
+        win->text_input_mgr = static_cast<zwp_text_input_manager_v3*>(
+            wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u)
+        );
+        wl_ime_try_create(win);
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     } else if (std::strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name) == 0) {
         win->icon_mgr = static_cast<xdg_toplevel_icon_manager_v1*>(
@@ -1577,6 +1814,8 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     win->closing = true;
     win->on_event = nullptr;
     win->on_sync_resize = nullptr;
+    win->on_ime = nullptr;
+    win->ime_user_data = nullptr;
 
     bool was_registered = false;
     {
@@ -1645,6 +1884,8 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     win->outputs.clear();
     win->entered_outputs.clear();
 
+    if (win->text_input) { zwp_text_input_v3_destroy(win->text_input); win->text_input = nullptr; }
+    if (win->text_input_mgr) { zwp_text_input_manager_v3_destroy(win->text_input_mgr); win->text_input_mgr = nullptr; }
     if (win->activation_mgr) { xdg_activation_v1_destroy(win->activation_mgr); win->activation_mgr = nullptr; }
     if (win->decoration_mgr) { zxdg_decoration_manager_v1_destroy(win->decoration_mgr); win->decoration_mgr = nullptr; }
     if (win->cursor_shape_mgr) { wp_cursor_shape_manager_v1_destroy(win->cursor_shape_mgr); win->cursor_shape_mgr = nullptr; }
@@ -1686,6 +1927,14 @@ DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
             if (tok) xdg_activation_token_v1_destroy(tok);
         }
         win->pending_activation_tokens.clear();
+        if (win->ime_composing) {
+            win->ime_composing = false;
+            wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+        }
+        if (win->text_input && win->ime_surface_entered && win->ime_enabled) {
+            zwp_text_input_v3_disable(win->text_input);
+            zwp_text_input_v3_commit(win->text_input);
+        }
         if (win->mapped) {
             wl_surface_attach(win->surface, nullptr, 0, 0);
             wl_surface_commit(win->surface);
@@ -2434,4 +2683,89 @@ DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int
     if (!was_touch) win->active_mouse_buttons = 0;
     xdg_toplevel_show_window_menu(win->toplevel, win->seat, serial, lx, ly);
     wl_display_flush(win->display);
+}
+
+DCOMP_API void dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback on_ime, void* user_data) {
+    if (!win) return;
+    win->on_ime = on_ime;
+    win->ime_user_data = user_data;
+}
+
+DCOMP_API void dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose) {
+    if (!win) return;
+    const bool want_enabled = (enabled != 0);
+    const bool changed = (want_enabled != win->ime_enabled) || (purpose != win->ime_purpose);
+    win->ime_enabled = want_enabled;
+    win->ime_purpose = purpose;
+    if (!win->text_input || !win->ime_surface_entered) return;
+    if (want_enabled) {
+        if (changed) {
+            wl_ime_push_state(win, /*send_enable=*/true);
+        }
+    } else {
+        win->ime_composing = false;
+        zwp_text_input_v3_disable(win->text_input);
+        zwp_text_input_v3_commit(win->text_input);
+        if (win->display) wl_display_flush(win->display);
+    }
+}
+
+DCOMP_API void dcomp_window_set_ime_cursor_rect(
+    DcompWindow* win,
+    int32_t x_px,
+    int32_t y_px,
+    int32_t width_px,
+    int32_t height_px
+) {
+    if (!win) return;
+    const int32_t w = std::max<int32_t>(1, width_px);
+    const int32_t h = std::max<int32_t>(1, height_px);
+    if (win->has_ime_cursor_rect &&
+        win->ime_cursor_x_px == x_px && win->ime_cursor_y_px == y_px &&
+        win->ime_cursor_w_px == w && win->ime_cursor_h_px == h) {
+        return;
+    }
+    win->ime_cursor_x_px = x_px;
+    win->ime_cursor_y_px = y_px;
+    win->ime_cursor_w_px = w;
+    win->ime_cursor_h_px = h;
+    win->has_ime_cursor_rect = true;
+    wl_ime_push_state(win, /*send_enable=*/false);
+}
+
+DCOMP_API void dcomp_window_reset_ime(DcompWindow* win) {
+    if (!win) return;
+    win->ime_composing = false;
+    wl_ime_clear_pending(win);
+    if (!win->text_input || !win->ime_surface_entered || !win->ime_enabled) return;
+    zwp_text_input_v3_disable(win->text_input);
+    zwp_text_input_v3_commit(win->text_input);
+    wl_ime_push_state(win, /*send_enable=*/true);
+}
+
+DCOMP_API void dcomp_window_set_ime_surrounding_text(
+    DcompWindow* win,
+    const uint16_t* text_utf16,
+    uint32_t text_len,
+    int32_t cursor_utf16,
+    int32_t anchor_utf16
+) {
+    if (!win) return;
+    // Wayland zwp_text_input_v3 limits surrounding_text to 4000 UTF-8 bytes; clamp safely to 3800.
+    std::string utf8;
+    int32_t cursor_b = 0;
+    int32_t anchor_b = 0;
+    wl_encode_surrounding_utf8(text_utf16, text_len, cursor_utf16, anchor_utf16, 3800u, utf8, cursor_b, anchor_b);
+
+    if (win->has_ime_surrounding &&
+        win->ime_surrounding_utf8 == utf8 &&
+        win->ime_surrounding_cursor_byte == cursor_b &&
+        win->ime_surrounding_anchor_byte == anchor_b) {
+        return;
+    }
+    win->ime_surrounding_utf8 = std::move(utf8);
+    win->ime_surrounding_cursor_byte = cursor_b;
+    win->ime_surrounding_anchor_byte = anchor_b;
+    win->has_ime_surrounding = true;
+    wl_ime_push_state(win, /*send_enable=*/false);
 }

@@ -91,6 +91,18 @@ internal object DcompAbi {
     const val SYSTEM_THEME_LIGHT: Int = 1
     const val SYSTEM_THEME_DARK: Int = 2
 
+    const val IME_EVENT_PREEDIT: Int = 1
+    const val IME_EVENT_COMMIT: Int = 2
+    const val IME_EVENT_END: Int = 3
+    const val IME_EVENT_DELETE_SURROUND: Int = 4
+
+    const val IME_PURPOSE_NORMAL: Int = 0
+    const val IME_PURPOSE_PASSWORD: Int = 1
+    const val IME_PURPOSE_NUMBER: Int = 2
+    const val IME_PURPOSE_EMAIL: Int = 3
+    const val IME_PURPOSE_URL: Int = 4
+    const val IME_PURPOSE_PHONE: Int = 5
+
     const val RESIZE_EDGE_NONE: Int = 0
     const val RESIZE_EDGE_TOP: Int = 1
     const val RESIZE_EDGE_BOTTOM: Int = 2
@@ -353,6 +365,27 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
     )
 
+    private val mhSetImeCallback by lazyDowncall(
+        "dcomp_window_set_ime_callback",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+    )
+    private val mhSetImeEnabled by lazyDowncall(
+        "dcomp_window_set_ime_enabled",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+    )
+    private val mhSetImeCursorRect by lazyDowncall(
+        "dcomp_window_set_ime_cursor_rect",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+    )
+    private val mhResetIme by lazyDowncall(
+        "dcomp_window_reset_ime",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
+    )
+    private val mhSetImeSurroundingText by lazyDowncall(
+        "dcomp_window_set_ime_surrounding_text",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+    )
+
     private val mhSynthCreate by lazyDowncall("dcomp_synth_underlay_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhSynthDestroy by lazyDowncall("dcomp_synth_underlay_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
     private val mhSynthGetSwapchain by lazyDowncall("dcomp_synth_underlay_get_swapchain", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
@@ -465,6 +498,61 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
 
     fun clearCallbacks(win: MemorySegment) {
         mhWindowSetCallbacks.invokeExact(win, MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL)
+        mhSetImeCallback.invokeExact(win, MemorySegment.NULL, MemorySegment.NULL)
+    }
+
+    fun setImeCallback(
+        arena: Arena,
+        win: MemorySegment,
+        onIme: (eventType: Int, text: String, cursorStart: Int, cursorEnd: Int) -> Unit,
+    ) {
+        val bridge = ImeUpcallBridge(onIme)
+        val handle = MethodHandles.lookup().bind(
+            bridge,
+            "invoke",
+            MethodType.methodType(
+                Void.TYPE,
+                MemorySegment::class.java,
+                Int::class.javaPrimitiveType,
+                MemorySegment::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ),
+        )
+        val stub = linker.upcallStub(
+            handle,
+            FunctionDescriptor.ofVoid(
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_INT,
+            ),
+            arena,
+        )
+        mhSetImeCallback.invokeExact(win, stub, MemorySegment.NULL)
+    }
+
+    fun setImeEnabled(win: MemorySegment, enabled: Boolean, purpose: Int) {
+        mhSetImeEnabled.invokeExact(win, if (enabled) 1 else 0, purpose)
+    }
+
+    fun setImeCursorRect(win: MemorySegment, xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
+        mhSetImeCursorRect.invokeExact(win, xPx, yPx, widthPx, heightPx)
+    }
+
+    fun resetIme(win: MemorySegment) {
+        mhResetIme.invokeExact(win)
+    }
+
+    fun setImeSurroundingText(win: MemorySegment, text: String, cursorUtf16: Int, anchorUtf16: Int) {
+        Arena.ofConfined().use { arena ->
+            val seg = if (text.isEmpty()) MemorySegment.NULL else allocateUtf16(arena, text)
+            mhSetImeSurroundingText.invokeExact(win, seg, text.length, cursorUtf16, anchorUtf16)
+            Unit
+        }
     }
 
     fun pollEvents(win: MemorySegment, quitOut: MemorySegment): Boolean {
@@ -756,6 +844,32 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
                 callback(widthPx, heightPx, dpiScale)
             } catch (t: Throwable) {
                 System.err.println("[compose-dcomp] Uncaught exception at native sync-resize upcall boundary: ${t.stackTraceToString()}")
+            }
+        }
+    }
+
+    private class ImeUpcallBridge(
+        private val callback: (eventType: Int, text: String, cursorStart: Int, cursorEnd: Int) -> Unit,
+    ) {
+        @Suppress("unused")
+        fun invoke(
+            userData: MemorySegment,
+            eventType: Int,
+            textPtr: MemorySegment,
+            textLen: Int,
+            cursorStart: Int,
+            cursorEnd: Int,
+        ) {
+            try {
+                val text = if (textLen > 0 && textPtr != MemorySegment.NULL) {
+                    val safeLen = textLen.coerceAtMost(1_048_576)
+                    readUtf16(textPtr.reinterpret(safeLen.toLong() * 2L), safeLen)
+                } else {
+                    ""
+                }
+                callback(eventType, text, cursorStart, cursorEnd)
+            } catch (t: Throwable) {
+                System.err.println("[compose-dcomp] Uncaught exception at native IME upcall boundary: ${t.stackTraceToString()}")
             }
         }
     }

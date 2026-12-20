@@ -104,6 +104,10 @@ internal object Win32TestBridge {
         SymbolLookup.libraryLookup("dwmapi.dll", Arena.global())
     }
 
+    private val imm32: SymbolLookup by lazy {
+        SymbolLookup.libraryLookup("imm32.dll", Arena.global())
+    }
+
     private val mhCaptureClient = linker.downcallHandle(
         dcompLookup.find("dcomp_capture_hwnd_client_bgra").orElseThrow(),
         FunctionDescriptor.of(
@@ -242,6 +246,26 @@ internal object Win32TestBridge {
         )
     )
 
+    private val mhImmGetContext = linker.downcallHandle(
+        imm32.find("ImmGetContext").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
+    )
+
+    private val mhImmReleaseContext = linker.downcallHandle(
+        imm32.find("ImmReleaseContext").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG)
+    )
+
+    private val mhImmGetCompositionWindow = linker.downcallHandle(
+        imm32.find("ImmGetCompositionWindow").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)
+    )
+
+    private val mhImmGetCandidateWindow = linker.downcallHandle(
+        imm32.find("ImmGetCandidateWindow").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+    )
+
     const val WM_GETICON = 0x007F
     const val WM_KEYDOWN = 0x0100
     const val WM_KEYUP = 0x0101
@@ -342,6 +366,51 @@ internal object Win32TestBridge {
     fun isIconic(hwnd: Long): Boolean = (mhIsIconic.invokeExact(hwnd) as Int) != 0
     fun isZoomed(hwnd: Long): Boolean = (mhIsZoomed.invokeExact(hwnd) as Int) != 0
     fun isWindowVisible(hwnd: Long): Boolean = (mhIsWindowVisible.invokeExact(hwnd) as Int) != 0
+
+    fun immHasContext(hwnd: Long): Boolean {
+        val himc = mhImmGetContext.invokeExact(hwnd) as Long
+        if (himc != 0L) {
+            val ignored = mhImmReleaseContext.invokeExact(hwnd, himc) as Int
+            return ignored >= 0
+        }
+        return false
+    }
+
+    /** Returns `(ptCurrentPos.x, ptCurrentPos.y)` from Win32 `ImmGetCompositionWindow`, or null if no HIMC/unset. */
+    fun immGetCompositionPos(hwnd: Long): Pair<Int, Int>? = Arena.ofConfined().use { arena ->
+        val himc = mhImmGetContext.invokeExact(hwnd) as Long
+        if (himc == 0L) return null
+        try {
+            // COMPOSITIONFORM: DWORD dwStyle (0), POINT ptCurrentPos (4, 8), RECT rcArea (12..24) = 28 bytes
+            val cf = arena.allocate(28L, 4L)
+            val ok = (mhImmGetCompositionWindow.invokeExact(himc, cf) as Int) != 0
+            if (!ok || cf.get(ValueLayout.JAVA_INT, 0L) == 0) return null
+            cf.get(ValueLayout.JAVA_INT, 4L) to cf.get(ValueLayout.JAVA_INT, 8L)
+        } finally {
+            val ignored = mhImmReleaseContext.invokeExact(hwnd, himc) as Int
+            if (ignored < 0) error("ImmReleaseContext failed")
+        }
+    }
+
+    /** Returns `(dwStyle, ptCurrentPos.x, ptCurrentPos.y)` from Win32 `ImmGetCandidateWindow(0)`, or null. */
+    fun immGetCandidateForm(hwnd: Long): Triple<Int, Int, Int>? = Arena.ofConfined().use { arena ->
+        val himc = mhImmGetContext.invokeExact(hwnd) as Long
+        if (himc == 0L) return null
+        try {
+            // CANDIDATEFORM: DWORD dwIndex (0), DWORD dwStyle (4), POINT ptCurrentPos (8, 12), RECT rcArea (16..28) = 32 bytes
+            val cand = arena.allocate(32L, 4L)
+            val ok = (mhImmGetCandidateWindow.invokeExact(himc, 0, cand) as Int) != 0
+            if (!ok) return null
+            Triple(
+                cand.get(ValueLayout.JAVA_INT, 4L),
+                cand.get(ValueLayout.JAVA_INT, 8L),
+                cand.get(ValueLayout.JAVA_INT, 12L),
+            )
+        } finally {
+            val ignored = mhImmReleaseContext.invokeExact(hwnd, himc) as Int
+            if (ignored < 0) error("ImmReleaseContext failed")
+        }
+    }
 
     /** Returns `[workWidth, workHeight, maxTrackWidth, maxTrackHeight]` for the primary monitor. */
     fun primaryWorkAreaAndMaxTrack(): IntArray = Arena.ofConfined().use { arena ->

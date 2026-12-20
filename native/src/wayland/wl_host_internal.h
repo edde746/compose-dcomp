@@ -20,6 +20,8 @@
 #include "cursor-shape-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
+#include "wl_ime_utf.h"
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #endif
@@ -164,6 +166,8 @@ struct DcompWindow {
     wp_cursor_shape_manager_v1* cursor_shape_mgr{nullptr};
     zxdg_decoration_manager_v1* decoration_mgr{nullptr};
     xdg_activation_v1* activation_mgr{nullptr};
+    zwp_text_input_manager_v3* text_input_mgr{nullptr};
+    zwp_text_input_v3* text_input{nullptr};
     std::vector<xdg_activation_token_v1*> pending_activation_tokens;
     WlPortalMonitor* portal{nullptr};
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
@@ -311,6 +315,32 @@ struct DcompWindow {
     DcompEventCallback on_event{nullptr};
     DcompSyncResizeCallback on_sync_resize{nullptr};
     void* user_data{nullptr};
+    DcompImeCallback on_ime{nullptr};
+    void* ime_user_data{nullptr};
+
+    // Wayland zwp_text_input_v3 IME state
+    bool ime_surface_entered{false};
+    bool ime_enabled{false};
+    bool ime_composing{false};
+    int32_t ime_purpose{DCOMP_IME_PURPOSE_NORMAL};
+    int32_t ime_cursor_x_px{0};
+    int32_t ime_cursor_y_px{0};
+    int32_t ime_cursor_w_px{1};
+    int32_t ime_cursor_h_px{20};
+    bool has_ime_cursor_rect{false};
+    std::string ime_surrounding_utf8;
+    int32_t ime_surrounding_cursor_byte{0};
+    int32_t ime_surrounding_anchor_byte{0};
+    bool has_ime_surrounding{false};
+    bool pending_preedit_set{false};
+    std::string pending_preedit_utf8;
+    int32_t pending_preedit_cursor_begin{-1};
+    int32_t pending_preedit_cursor_end{-1};
+    bool pending_commit_set{false};
+    std::string pending_commit_utf8;
+    bool pending_delete_set{false};
+    uint32_t pending_delete_before_bytes{0};
+    uint32_t pending_delete_after_bytes{0};
 
     // Subsurface planes
     std::vector<DcompPlane*> underlay_planes;

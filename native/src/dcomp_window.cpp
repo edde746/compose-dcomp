@@ -143,6 +143,45 @@ static bool open_clipboard_with_retry(HWND owner) {
     return false;
 }
 
+static void emit_ime_event(
+    DcompWindow* win,
+    int32_t event_type,
+    const uint16_t* text_utf16,
+    uint32_t text_len,
+    int32_t cursor_start,
+    int32_t cursor_end
+) {
+    if (!win || win->closing || !win->on_ime) return;
+    win->on_ime(win->ime_user_data, event_type, text_utf16, text_len, cursor_start, cursor_end);
+}
+
+static void apply_ime_cursor_rect(DcompWindow* win) {
+    if (!win || !win->hwnd || !win->ime_enabled || !win->has_ime_cursor_rect) return;
+    HIMC himc = ImmGetContext(win->hwnd);
+    if (!himc) return;
+
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = win->ime_cursor_rect.left;
+    cf.ptCurrentPos.y = win->ime_cursor_rect.top;
+    ImmSetCompositionWindow(himc, &cf);
+
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos.x = win->ime_cursor_rect.left;
+    cand.ptCurrentPos.y = win->ime_cursor_rect.bottom;
+    cand.rcArea = win->ime_cursor_rect;
+    ImmSetCandidateWindow(himc, &cand);
+
+    LOGFONTW lf{};
+    lf.lfHeight = -std::max<LONG>(12, win->ime_cursor_rect.bottom - win->ime_cursor_rect.top);
+    lf.lfCharSet = DEFAULT_CHARSET;
+    ImmSetCompositionFontW(himc, &lf);
+
+    ImmReleaseContext(win->hwnd, himc);
+}
+
 static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     DcompWindow* win = reinterpret_cast<DcompWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -470,6 +509,10 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_SYSKEYDOWN:
         case WM_KEYUP:
         case WM_SYSKEYUP: {
+            if (wParam == VK_PROCESSKEY) {
+                // Keystroke is being consumed by the active IMM32/TSF IME; do not forward as a normal Compose key.
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
             const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             const UINT scancode = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
             const bool extended = ((lParam & (1LL << 24)) != 0);
@@ -512,6 +555,107 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
             return 0;
+        }
+
+        case WM_IME_SETCONTEXT: {
+            // Compose renders inline preedit text inside the focused TextField; hide the OS floating
+            // composition box while preserving OS candidate windows.
+            lParam &= ~ISC_SHOWUICOMPOSITIONWINDOW;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_IME_STARTCOMPOSITION: {
+            win->ime_composing = true;
+            apply_ime_cursor_rect(win);
+            return 0;
+        }
+
+        case WM_IME_COMPOSITION: {
+            apply_ime_cursor_rect(win);
+            if (lParam == 0) {
+                win->ime_composing = false;
+                emit_ime_event(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+                return 0;
+            }
+            const bool has_result = (lParam & GCS_RESULTSTR) != 0;
+            const bool has_comp = (lParam & GCS_COMPSTR) != 0;
+            if (!has_result && !has_comp) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc) {
+                if (has_result) {
+                    const LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+                    if (bytes > 0) {
+                        const size_t chars = static_cast<size_t>(bytes) / sizeof(uint16_t);
+                        std::vector<uint16_t> buf(chars);
+                        const LONG got = ImmGetCompositionStringW(himc, GCS_RESULTSTR, buf.data(), static_cast<DWORD>(bytes));
+                        if (got > 0) {
+                            const uint32_t actual_chars = static_cast<uint32_t>(static_cast<size_t>(got) / sizeof(uint16_t));
+                            win->ime_composing = false;
+                            emit_ime_event(win, DCOMP_IME_EVENT_COMMIT, buf.data(), actual_chars, -1, -1);
+                        }
+                    }
+                }
+                if (has_comp) {
+                    const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                    if (bytes >= 0) {
+                        const size_t chars = static_cast<size_t>(bytes) / sizeof(uint16_t);
+                        std::vector<uint16_t> buf(chars);
+                        uint32_t actual_chars = 0;
+                        if (bytes > 0) {
+                            const LONG got = ImmGetCompositionStringW(himc, GCS_COMPSTR, buf.data(), static_cast<DWORD>(bytes));
+                            if (got > 0) {
+                                actual_chars = static_cast<uint32_t>(static_cast<size_t>(got) / sizeof(uint16_t));
+                            }
+                        }
+                        int32_t cpos = -1;
+                        if ((lParam & GCS_CURSORPOS) != 0) {
+                            const LONG raw_pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+                            if (raw_pos >= 0) {
+                                cpos = std::clamp<int32_t>(
+                                    static_cast<int32_t>(raw_pos),
+                                    0,
+                                    static_cast<int32_t>(actual_chars)
+                                );
+                            }
+                        }
+                        win->ime_composing = (actual_chars > 0);
+                        emit_ime_event(
+                            win,
+                            DCOMP_IME_EVENT_PREEDIT,
+                            actual_chars > 0 ? buf.data() : nullptr,
+                            actual_chars,
+                            cpos,
+                            cpos
+                        );
+                    }
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            return 0;
+        }
+
+        case WM_IME_ENDCOMPOSITION: {
+            win->ime_composing = false;
+            emit_ime_event(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+            return 0;
+        }
+
+        case WM_IME_NOTIFY: {
+            if (wParam == IMN_OPENCANDIDATE || wParam == IMN_CHANGECANDIDATE) {
+                apply_ime_cursor_rect(win);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_IME_CHAR: {
+            // Committed text is already delivered via WM_IME_COMPOSITION(GCS_RESULTSTR) when IME is enabled.
+            if (win->ime_enabled) {
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         case WM_CHAR: {
@@ -865,6 +1009,8 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
     }
     win->hwnd = hwnd;
     win->wake_hwnd.store(hwnd, std::memory_order_release);
+    // Start with IMM32 dissociated so CJK IMEs do not intercept keyboard shortcuts when no text field is focused.
+    ImmAssociateContextEx(hwnd, nullptr, 0);
 
     // Record the window's default creation origin before applying any saved placement, so restoring
     // a placement from a disconnected monitor reuses this default origin with the saved size unchanged.
@@ -969,6 +1115,8 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     win->wake_hwnd.store(nullptr, std::memory_order_release);
     win->on_event = nullptr;
     win->on_sync_resize = nullptr;
+    win->on_ime = nullptr;
+    win->ime_user_data = nullptr;
 
     // Orphan any surviving caller-owned planes so they never hold dangling DcompWindow* pointers
     dcomp_planes_orphan_all(win);
@@ -1047,7 +1195,9 @@ DCOMP_API DcompResult dcomp_window_poll_events(DcompWindow* win, int32_t* out_qu
             break;
         }
         // Capture key-down character BEFORE TranslateMessage consumes any pending kernel dead-key state
-        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && msg.hwnd == win->hwnd) {
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+            msg.hwnd == win->hwnd &&
+            msg.wParam != VK_PROCESSKEY) {
             const UINT scancode = (static_cast<UINT>(msg.lParam) >> 16) & 0xFFu;
             win->pre_translated_keydown_vk = msg.wParam;
             win->pre_translated_keydown_cp = resolve_keydown_codepoint(msg.wParam, scancode, query_modifiers());
@@ -1693,6 +1843,79 @@ DCOMP_API void dcomp_window_get_double_click_size_px(DcompWindow* win, uint32_t*
     const int cy = GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi);
     if (out_w_px) *out_w_px = static_cast<uint32_t>(std::max<int>(4, cx));
     if (out_h_px) *out_h_px = static_cast<uint32_t>(std::max<int>(4, cy));
+}
+
+DCOMP_API void dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback on_ime, void* user_data) {
+    if (!win) return;
+    win->on_ime = on_ime;
+    win->ime_user_data = user_data;
+}
+
+DCOMP_API void dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose) {
+    if (!win || !win->hwnd) return;
+    const bool want_active = (enabled != 0) && (purpose != DCOMP_IME_PURPOSE_PASSWORD);
+    win->ime_purpose = purpose;
+    if (want_active == win->ime_enabled) {
+        if (want_active) {
+            apply_ime_cursor_rect(win);
+        }
+        return;
+    }
+    if (!want_active && win->ime_composing) {
+        HIMC himc = ImmGetContext(win->hwnd);
+        if (himc) {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(win->hwnd, himc);
+        }
+        win->ime_composing = false;
+    }
+    win->ime_enabled = want_active;
+    if (want_active) {
+        ImmAssociateContextEx(win->hwnd, nullptr, IACE_DEFAULT);
+        apply_ime_cursor_rect(win);
+    } else {
+        ImmAssociateContextEx(win->hwnd, nullptr, 0);
+    }
+}
+
+DCOMP_API void dcomp_window_set_ime_cursor_rect(
+    DcompWindow* win,
+    int32_t x_px,
+    int32_t y_px,
+    int32_t width_px,
+    int32_t height_px
+) {
+    if (!win) return;
+    const LONG w = std::max<LONG>(1, static_cast<LONG>(width_px));
+    const LONG h = std::max<LONG>(1, static_cast<LONG>(height_px));
+    win->ime_cursor_rect = RECT{x_px, y_px, x_px + w, y_px + h};
+    win->has_ime_cursor_rect = true;
+    apply_ime_cursor_rect(win);
+}
+
+DCOMP_API void dcomp_window_reset_ime(DcompWindow* win) {
+    if (!win || !win->hwnd) return;
+    HIMC himc = ImmGetContext(win->hwnd);
+    if (himc) {
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+        ImmReleaseContext(win->hwnd, himc);
+    }
+    win->ime_composing = false;
+}
+
+DCOMP_API void dcomp_window_set_ime_surrounding_text(
+    DcompWindow* win,
+    const uint16_t* text_utf16,
+    uint32_t text_len,
+    int32_t cursor_utf16,
+    int32_t anchor_utf16
+) {
+    // IMM32 queries composition state via WM_IME_COMPOSITION / WM_IME_REQUEST; nothing to push eagerly.
+    (void)win;
+    (void)text_utf16;
+    (void)text_len;
+    (void)cursor_utf16;
+    (void)anchor_utf16;
 }
 
 } // extern "C"

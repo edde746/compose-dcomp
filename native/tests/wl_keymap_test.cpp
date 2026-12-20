@@ -1,7 +1,9 @@
 #include "wl_keymap.h"
+#include "wl_ime_utf.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 static void require_cond(bool cond, const char* msg) {
     if (!cond) {
@@ -81,6 +83,44 @@ int main() {
     xkb_state_unref(st);
     xkb_keymap_unref(km);
     xkb_context_unref(ctx);
-    std::printf("wl_keymap_test: PASS (German AltGr+8 down/repeat/up identity preservation + media keys)\n");
+
+    // 7. Wayland zwp_text_input_v3 UTF-8 <-> UTF-16 offset & surrounding-text conversion (CJK + surrogate pairs)
+    {
+        // "A日本\U00020000Z":
+        //   'A' (1B, 1 u16), '日' (3B, 1 u16), '本' (3B, 1 u16), U+20000 (4B, 2 u16), 'Z' (1B, 1 u16)
+        //   Total: 12 UTF-8 bytes, 6 UTF-16 code units
+        const std::string utf8 = "A\xE6\x97\xA5\xE6\x9C\xAC\xF0\xA0\x80\x80Z";
+        require_cond(utf8.size() == 12u, "test UTF-8 string length mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, -1) == -1, "negative byte offset should return -1");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 0) == 0, "offset 0 mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 1) == 1, "after 'A' mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 4) == 2, "after '日' mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 7) == 3, "after '本' mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 9) == 3, "mid-4-byte char should clamp before surrogate pair");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 11) == 5, "after U+20000 surrogate pair mismatch");
+        require_cond(wl_utf8_byte_offset_to_utf16(utf8, 12) == 6, "end of string mismatch");
+
+        // Deleting 4 bytes before 'Z' (byte 7..11) deletes 2 UTF-16 code units (U+20000)
+        require_cond(wl_utf8_slice_utf16_len(utf8, 7, 11) == 2, "4-byte CJK Ext B slice should be 2 UTF-16 units");
+        // Deleting 6 bytes ('日本', byte 1..7) deletes 2 UTF-16 code units
+        require_cond(wl_utf8_slice_utf16_len(utf8, 1, 7) == 2, "6-byte BMP CJK slice should be 2 UTF-16 units");
+
+        // Encode UTF-16 surrounding text & clamp to small byte budget on valid UTF-8 boundaries
+        const std::vector<uint16_t> u16 = {'A', 0x65E5, 0x672C, 0xD840, 0xDC00, 'Z'};
+        std::string out_utf8;
+        int32_t cur_b = -1, anc_b = -1;
+        wl_encode_surrounding_utf8(u16.data(), static_cast<uint32_t>(u16.size()), 5, 3, 64, out_utf8, cur_b, anc_b);
+        require_cond(out_utf8 == utf8, "full surrounding UTF-8 encode mismatch");
+        require_cond(cur_b == 11 && anc_b == 7, "full surrounding UTF-8 byte offsets mismatch");
+
+        // Clamped to 7 bytes around cursor=5 (byte 11): must stay <= 7 bytes and never start/end mid-UTF-8 char
+        wl_encode_surrounding_utf8(u16.data(), static_cast<uint32_t>(u16.size()), 5, 3, 7, out_utf8, cur_b, anc_b);
+        require_cond(out_utf8.size() <= 7u && !out_utf8.empty(), "clamped surrounding UTF-8 exceeded max_bytes");
+        require_cond((static_cast<uint8_t>(out_utf8[0]) & 0xC0u) != 0x80u, "clamped UTF-8 starts on continuation byte");
+        require_cond(cur_b >= 0 && cur_b <= static_cast<int32_t>(out_utf8.size()), "clamped cursor byte out of bounds");
+        require_cond(anc_b >= 0 && anc_b <= static_cast<int32_t>(out_utf8.size()), "clamped anchor byte out of bounds");
+    }
+
+    std::printf("wl_keymap_test: PASS (German AltGr+8 identity + media keys + Wayland IME UTF-8/UTF-16)\n");
     return 0;
 }

@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
 import androidx.compose.ui.platform.PlatformOutOfFrameExecutor
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.platform.TaskDispatchers
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.ViewConfiguration
@@ -41,6 +42,7 @@ import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.text.input.PlatformTextInputService
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
@@ -50,6 +52,8 @@ import dev.composedcomp.internal.ComposeStartupPreloader
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
 import dev.composedcomp.internal.NativeEventData
+import dev.composedcomp.internal.NativeImeBackend
+import dev.composedcomp.internal.NativeImeController
 import dev.composedcomp.internal.NativePlacement
 import dev.composedcomp.internal.SkikoD3D12SurfaceHost
 import dev.composedcomp.internal.Win32InputTranslator
@@ -304,10 +308,18 @@ private class Win32HostPlatformContext(
     override val clipboard: Clipboard,
     override val uriHandler: UriHandler,
     override val outOfFrameExecutor: PlatformOutOfFrameExecutor,
+    private val imeController: NativeImeController,
     densityProvider: () -> Float,
     doubleClickTimeoutProvider: () -> Long,
     private val onSetCursorId: (Int) -> Unit,
 ) : PlatformContext {
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override val textInputService: PlatformTextInputService
+        get() = imeController.legacyTextInputService
+
+    override suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing =
+        imeController.startInputMethod(request)
+
     override val taskDispatchers: TaskDispatchers = object : TaskDispatchers {
         override val Default: CoroutineDispatcher = Dispatchers.Default
         override val IO: CoroutineDispatcher = Dispatchers.IO
@@ -534,11 +546,47 @@ public fun runDirectCompositionWindow(
         outOfFrameExecutor = oofe
 
         val isLinuxHost = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("linux")
+        val imeController = NativeImeController(
+            backend = object : NativeImeBackend {
+                override fun setImeEnabled(enabled: Boolean, purpose: Int) {
+                    val cur = winHandle
+                    if (handleAlive.get() && cur != null) {
+                        loadedNative.setImeEnabled(cur, enabled, purpose)
+                    }
+                }
+
+                override fun setImeCursorRect(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
+                    val cur = winHandle
+                    if (handleAlive.get() && cur != null) {
+                        loadedNative.setImeCursorRect(cur, xPx, yPx, widthPx, heightPx)
+                    }
+                }
+
+                override fun resetIme() {
+                    val cur = winHandle
+                    if (handleAlive.get() && cur != null) {
+                        loadedNative.resetIme(cur)
+                    }
+                }
+
+                override fun setImeSurroundingText(text: String, cursorUtf16: Int, anchorUtf16: Int) {
+                    val cur = winHandle
+                    if (handleAlive.get() && cur != null) {
+                        loadedNative.setImeSurroundingText(cur, text, cursorUtf16, anchorUtf16)
+                    }
+                }
+            },
+            onCompositionDirty = {
+                dirtyCompose.set(true)
+                safeWakeWindow()
+            },
+        )
         val platformContext = Win32HostPlatformContext(
             windowInfo = windowInfo,
             clipboard = Win32HostClipboard(safeClipboardGet, safeClipboardSet),
             uriHandler = Win32HostUriHandler(loadedNative, isLinux = isLinuxHost),
             outOfFrameExecutor = oofe,
+            imeController = imeController,
             densityProvider = { currentDpiScale },
             doubleClickTimeoutProvider = { currentDoubleClickTimeoutMs },
             onSetCursorId = { cursorId ->
@@ -1476,6 +1524,13 @@ public fun runDirectCompositionWindow(
         }
 
         loadedNative.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)
+        loadedNative.setImeCallback(cbArena, wh) { eventType, text, cursorStart, cursorEnd ->
+            try {
+                imeController.onNativeImeEvent(eventType, text, cursorStart, cursorEnd)
+            } catch (t: Throwable) {
+                safeHandleException(t)
+            }
+        }
 
         composeScene.setContent {
             @Suppress("DEPRECATION")

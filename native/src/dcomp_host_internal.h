@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <dwmapi.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -188,6 +189,13 @@ struct DcompWindow {
     DcompEventCallback on_event{nullptr};
     DcompSyncResizeCallback on_sync_resize{nullptr};
     void* user_data{nullptr};
+    DcompImeCallback on_ime{nullptr};
+    void* ime_user_data{nullptr};
+    bool ime_enabled{false};
+    bool ime_composing{false};
+    int32_t ime_purpose{DCOMP_IME_PURPOSE_NORMAL};
+    RECT ime_cursor_rect{0, 0, 1, 20};
+    bool has_ime_cursor_rect{false};
 
     // DXGI / D3D12
     ComPtr<IDXGIFactory6> dxgi_factory;

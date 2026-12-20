@@ -143,16 +143,32 @@ static bool open_clipboard_with_retry(HWND owner) {
     return false;
 }
 
-static void emit_ime_event(
-    DcompWindow* win,
-    int32_t event_type,
-    const uint16_t* text_utf16,
-    uint32_t text_len,
-    int32_t cursor_start,
-    int32_t cursor_end
-) {
-    if (!win || win->closing || !win->on_ime) return;
-    win->on_ime(win->ime_user_data, event_type, text_utf16, text_len, cursor_start, cursor_end);
+static_assert(sizeof(DcompImeUpdate) == 64, "DcompImeUpdate ABI size mismatch");
+static_assert(sizeof(DcompImeState) == 56, "DcompImeState ABI size mismatch");
+
+static void emit_ime_update(DcompWindow* win, const DcompImeUpdate& update) {
+    if (!win || win->closing || !win->on_ime || win->ime_suppress_callbacks ||
+        !win->ime_enabled || win->ime_session_id == 0) {
+        return;
+    }
+    win->on_ime(win->ime_user_data, &update);
+}
+
+static void cancel_win_ime_composition(DcompWindow* win) {
+    if (!win || !win->hwnd) return;
+    const bool prev_suppress = win->ime_suppress_callbacks;
+    win->ime_suppress_callbacks = true;
+    HIMC himc = ImmGetContext(win->hwnd);
+    if (himc) {
+        // Always cancel obsolete composition (never CPS_COMPLETE) so IMM32 never emits a duplicate
+        // GCS_RESULTSTR when Compose already finalized or cleared the composition.
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(win->hwnd, himc);
+    }
+    win->ime_suppress_callbacks = prev_suppress;
+    win->ime_composing = false;
+    win->ime_result_handled_in_comp = false;
+    win->ime_high_surrogate = 0;
 }
 
 static void apply_ime_cursor_rect(DcompWindow* win) {
@@ -509,6 +525,9 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_SYSKEYDOWN:
         case WM_KEYUP:
         case WM_SYSKEYUP: {
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                win->ime_result_handled_in_comp = false;
+            }
             if (wParam == VK_PROCESSKEY) {
                 // Keystroke is being consumed by the active IMM32/TSF IME; do not forward as a normal Compose key.
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -565,36 +584,67 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_IME_STARTCOMPOSITION: {
-            win->ime_composing = true;
+            win->ime_result_handled_in_comp = false;
+            win->ime_high_surrogate = 0;
             apply_ime_cursor_rect(win);
             return 0;
         }
 
         case WM_IME_COMPOSITION: {
+            if (win->ime_suppress_callbacks) {
+                win->ime_composing = false;
+                win->ime_result_handled_in_comp = false;
+                return 0;
+            }
+            if (!win->ime_enabled || win->ime_session_id == 0) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
             apply_ime_cursor_rect(win);
             if (lParam == 0) {
+                const bool was_composing = win->ime_composing;
                 win->ime_composing = false;
-                emit_ime_event(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+                win->ime_result_handled_in_comp = false;
+                if (was_composing) {
+                    DcompImeUpdate upd{};
+                    upd.struct_size = sizeof(upd);
+                    upd.flags = DCOMP_IME_FLAG_CLEAR_PREEDIT;
+                    upd.session_id = win->ime_session_id;
+                    upd.preedit_cursor_start = -1;
+                    upd.preedit_cursor_end = -1;
+                    emit_ime_update(win, upd);
+                }
                 return 0;
             }
             const bool has_result = (lParam & GCS_RESULTSTR) != 0;
             const bool has_comp = (lParam & GCS_COMPSTR) != 0;
-            if (!has_result && !has_comp) {
+            const bool has_cursor = (lParam & GCS_CURSORPOS) != 0;
+            if (!has_result && !has_comp && !has_cursor) {
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
 
             HIMC himc = ImmGetContext(hwnd);
             if (himc) {
+                std::vector<uint16_t> result_buf;
+                std::vector<uint16_t> comp_buf;
+                DcompImeUpdate upd{};
+                upd.struct_size = sizeof(upd);
+                upd.session_id = win->ime_session_id;
+                upd.preedit_cursor_start = -1;
+                upd.preedit_cursor_end = -1;
+
                 if (has_result) {
                     const LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
                     if (bytes > 0) {
                         const size_t chars = static_cast<size_t>(bytes) / sizeof(uint16_t);
-                        std::vector<uint16_t> buf(chars);
-                        const LONG got = ImmGetCompositionStringW(himc, GCS_RESULTSTR, buf.data(), static_cast<DWORD>(bytes));
+                        result_buf.resize(chars);
+                        const LONG got = ImmGetCompositionStringW(himc, GCS_RESULTSTR, result_buf.data(), static_cast<DWORD>(bytes));
                         if (got > 0) {
                             const uint32_t actual_chars = static_cast<uint32_t>(static_cast<size_t>(got) / sizeof(uint16_t));
+                            upd.flags |= DCOMP_IME_FLAG_COMMIT;
+                            upd.commit_utf16 = result_buf.data();
+                            upd.commit_len = actual_chars;
+                            win->ime_result_handled_in_comp = true;
                             win->ime_composing = false;
-                            emit_ime_event(win, DCOMP_IME_EVENT_COMMIT, buf.data(), actual_chars, -1, -1);
                         }
                     }
                 }
@@ -602,44 +652,78 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
                     if (bytes >= 0) {
                         const size_t chars = static_cast<size_t>(bytes) / sizeof(uint16_t);
-                        std::vector<uint16_t> buf(chars);
                         uint32_t actual_chars = 0;
                         if (bytes > 0) {
-                            const LONG got = ImmGetCompositionStringW(himc, GCS_COMPSTR, buf.data(), static_cast<DWORD>(bytes));
+                            comp_buf.resize(chars);
+                            const LONG got = ImmGetCompositionStringW(himc, GCS_COMPSTR, comp_buf.data(), static_cast<DWORD>(bytes));
                             if (got > 0) {
                                 actual_chars = static_cast<uint32_t>(static_cast<size_t>(got) / sizeof(uint16_t));
                             }
                         }
-                        int32_t cpos = -1;
-                        if ((lParam & GCS_CURSORPOS) != 0) {
-                            const LONG raw_pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
-                            if (raw_pos >= 0) {
-                                cpos = std::clamp<int32_t>(
-                                    static_cast<int32_t>(raw_pos),
-                                    0,
-                                    static_cast<int32_t>(actual_chars)
-                                );
+                        if (actual_chars > 0) {
+                            int32_t cpos = -1;
+                            if (has_cursor) {
+                                const LONG raw_pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+                                if (raw_pos >= 0) {
+                                    cpos = std::clamp<int32_t>(
+                                        static_cast<int32_t>(raw_pos),
+                                        0,
+                                        static_cast<int32_t>(actual_chars)
+                                    );
+                                }
                             }
+                            upd.flags |= DCOMP_IME_FLAG_PREEDIT;
+                            upd.preedit_utf16 = comp_buf.data();
+                            upd.preedit_len = actual_chars;
+                            if (cpos >= 0) {
+                                upd.flags |= DCOMP_IME_FLAG_PREEDIT_CURSOR;
+                                upd.preedit_cursor_start = cpos;
+                                upd.preedit_cursor_end = cpos;
+                            }
+                            if (!has_result) {
+                                win->ime_result_handled_in_comp = false;
+                            }
+                            win->ime_composing = true;
+                        } else {
+                            // Ignore spurious empty preedit when no composition is active so normal selections are preserved.
+                            if (win->ime_composing) {
+                                upd.flags |= DCOMP_IME_FLAG_CLEAR_PREEDIT;
+                            }
+                            win->ime_composing = false;
                         }
-                        win->ime_composing = (actual_chars > 0);
-                        emit_ime_event(
-                            win,
-                            DCOMP_IME_EVENT_PREEDIT,
-                            actual_chars > 0 ? buf.data() : nullptr,
-                            actual_chars,
-                            cpos,
-                            cpos
-                        );
+                    }
+                } else if (has_cursor && win->ime_composing) {
+                    // Cursor-only GCS_CURSORPOS update: move inline caret inside existing composition without replacing text.
+                    const LONG raw_pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+                    if (raw_pos >= 0) {
+                        upd.flags |= DCOMP_IME_FLAG_PREEDIT_CURSOR;
+                        upd.preedit_cursor_start = static_cast<int32_t>(raw_pos);
+                        upd.preedit_cursor_end = static_cast<int32_t>(raw_pos);
                     }
                 }
                 ImmReleaseContext(hwnd, himc);
+
+                if (upd.flags != 0) {
+                    emit_ime_update(win, upd);
+                }
             }
             return 0;
         }
 
         case WM_IME_ENDCOMPOSITION: {
+            const bool was_composing = win->ime_composing;
             win->ime_composing = false;
-            emit_ime_event(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
+            win->ime_result_handled_in_comp = false;
+            win->ime_high_surrogate = 0;
+            if (was_composing && !win->ime_suppress_callbacks && win->ime_enabled && win->ime_session_id != 0) {
+                DcompImeUpdate upd{};
+                upd.struct_size = sizeof(upd);
+                upd.flags = DCOMP_IME_FLAG_CLEAR_PREEDIT;
+                upd.session_id = win->ime_session_id;
+                upd.preedit_cursor_start = -1;
+                upd.preedit_cursor_end = -1;
+                emit_ime_update(win, upd);
+            }
             return 0;
         }
 
@@ -651,11 +735,50 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_IME_CHAR: {
-            // Committed text is already delivered via WM_IME_COMPOSITION(GCS_RESULTSTR) when IME is enabled.
-            if (win->ime_enabled) {
+            if (win->ime_suppress_callbacks) {
                 return 0;
             }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (!win->ime_enabled || win->ime_session_id == 0) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            // If GCS_RESULTSTR already committed the result in WM_IME_COMPOSITION, drop WM_IME_CHAR to avoid duplicates.
+            if (win->ime_result_handled_in_comp) {
+                return 0;
+            }
+            // Standalone WM_IME_CHAR fallback (e.g. legacy IMEs, handwriting/emoji input without GCS_RESULTSTR).
+            const uint16_t ch = static_cast<uint16_t>(wParam & 0xFFFFu);
+            if (ch >= 0xD800u && ch <= 0xDBFFu) {
+                win->ime_high_surrogate = ch;
+                return 0;
+            }
+            uint16_t commit_units[2]{};
+            uint32_t commit_len = 0;
+            if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+                if (win->ime_high_surrogate != 0) {
+                    commit_units[0] = win->ime_high_surrogate;
+                    commit_units[1] = ch;
+                    commit_len = 2;
+                    win->ime_high_surrogate = 0;
+                } else {
+                    return 0;
+                }
+            } else {
+                win->ime_high_surrogate = 0;
+                if (ch == 0) return 0;
+                commit_units[0] = ch;
+                commit_len = 1;
+            }
+            DcompImeUpdate upd{};
+            upd.struct_size = sizeof(upd);
+            upd.flags = DCOMP_IME_FLAG_COMMIT;
+            upd.session_id = win->ime_session_id;
+            upd.commit_utf16 = commit_units;
+            upd.commit_len = commit_len;
+            upd.preedit_cursor_start = -1;
+            upd.preedit_cursor_end = -1;
+            win->ime_composing = false;
+            emit_ime_update(win, upd);
+            return 0;
         }
 
         case WM_CHAR: {
@@ -773,8 +896,8 @@ static uint32_t clamp_dim(uint32_t val, uint32_t min_v, uint32_t max_v) {
 // WindowPlacement.restored policy: convert saved workspace rect to screen coordinates once using
 // the nearest monitor's offset, keep the saved rect unchanged if it intersects any live monitor at
 // all, and otherwise place the saved width/height unchanged at the window's default origin (never
-// shrinking it).
-static void resolve_restored_workspace_rect(const DcompWindow* win, RECT& ws_rc) {
+// shrinking it). Returns false if off-screen and the default origin could not be obtained (skip restore).
+static bool resolve_restored_workspace_rect(const DcompWindow* win, RECT& ws_rc) {
     const LONG orig_w = std::max<LONG>(1, ws_rc.right - ws_rc.left);
     const LONG orig_h = std::max<LONG>(1, ws_rc.bottom - ws_rc.top);
 
@@ -796,26 +919,17 @@ static void resolve_restored_workspace_rect(const DcompWindow* win, RECT& ws_rc)
         }
     }
     if (shown) {
-        return;
+        return true;
     }
 
-    LONG at_x = 0;
-    LONG at_y = 0;
-    if (win && win->has_default_origin) {
-        at_x = win->default_origin_x;
-        at_y = win->default_origin_y;
-    } else if (win && win->hwnd) {
-        WINDOWPLACEMENT cur_wp{};
-        cur_wp.length = sizeof(cur_wp);
-        if (GetWindowPlacement(win->hwnd, &cur_wp)) {
-            at_x = cur_wp.rcNormalPosition.left;
-            at_y = cur_wp.rcNormalPosition.top;
-        }
+    if (!win || !win->has_default_origin) {
+        return false;
     }
-    ws_rc.left = at_x;
-    ws_rc.top = at_y;
-    ws_rc.right = at_x + orig_w;
-    ws_rc.bottom = at_y + orig_h;
+    ws_rc.left = win->default_origin_x;
+    ws_rc.top = win->default_origin_y;
+    ws_rc.right = win->default_origin_x + orig_w;
+    ws_rc.bottom = win->default_origin_y + orig_h;
+    return true;
 }
 
 static bool compute_maximized_client_size(HWND hwnd, bool decorated, uint32_t& out_w, uint32_t& out_h) {
@@ -1040,18 +1154,18 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
             cfg->initial_placement->x + cfg->initial_placement->width,
             cfg->initial_placement->y + cfg->initial_placement->height,
         };
-        resolve_restored_workspace_rect(win, norm_rc);
-
-        WINDOWPLACEMENT wp{};
-        wp.length = sizeof(wp);
-        wp.rcNormalPosition = norm_rc;
-        wp.showCmd = SW_HIDE;
-        if (!SetWindowPlacement(hwnd, &wp)) {
-            win->wake_hwnd.store(nullptr, std::memory_order_release);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            DestroyWindow(hwnd);
-            delete win;
-            return DCOMP_ERR_WIN32;
+        if (resolve_restored_workspace_rect(win, norm_rc)) {
+            WINDOWPLACEMENT wp{};
+            wp.length = sizeof(wp);
+            wp.rcNormalPosition = norm_rc;
+            wp.showCmd = SW_HIDE;
+            if (!SetWindowPlacement(hwnd, &wp)) {
+                win->wake_hwnd.store(nullptr, std::memory_order_release);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd);
+                delete win;
+                return DCOMP_ERR_WIN32;
+            }
         }
         if (cfg->initial_placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
             enter_fullscreen_internal(win, /*keep_hidden=*/true);
@@ -1492,23 +1606,23 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
         placement->x + placement->width,
         placement->y + placement->height,
     };
-    resolve_restored_workspace_rect(win, norm_rc);
-
-    WINDOWPLACEMENT wp{};
-    wp.length = sizeof(wp);
-    wp.rcNormalPosition = norm_rc;
-    if (!visible_now) {
-        // Keep hidden so placement before first show never flashes before Frame 0 renders
-        wp.showCmd = SW_HIDE;
-    } else if (placement->mode == DCOMP_PLACEMENT_MINIMIZED) {
-        wp.showCmd = SW_SHOWMINIMIZED;
-    } else if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED) {
-        wp.showCmd = SW_SHOWMAXIMIZED;
-    } else {
-        wp.showCmd = SW_SHOWNORMAL;
-    }
-    if (!SetWindowPlacement(win->hwnd, &wp)) {
-        return DCOMP_ERR_WIN32;
+    if (resolve_restored_workspace_rect(win, norm_rc)) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        wp.rcNormalPosition = norm_rc;
+        if (!visible_now) {
+            // Keep hidden so placement before first show never flashes before Frame 0 renders
+            wp.showCmd = SW_HIDE;
+        } else if (placement->mode == DCOMP_PLACEMENT_MINIMIZED) {
+            wp.showCmd = SW_SHOWMINIMIZED;
+        } else if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED) {
+            wp.showCmd = SW_SHOWMAXIMIZED;
+        } else {
+            wp.showCmd = SW_SHOWNORMAL;
+        }
+        if (!SetWindowPlacement(win->hwnd, &wp)) {
+            return DCOMP_ERR_WIN32;
+        }
     }
     if (placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
         win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
@@ -1851,71 +1965,61 @@ DCOMP_API void dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback 
     win->ime_user_data = user_data;
 }
 
-DCOMP_API void dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose) {
-    if (!win || !win->hwnd) return;
-    const bool want_active = (enabled != 0) && (purpose != DCOMP_IME_PURPOSE_PASSWORD);
-    win->ime_purpose = purpose;
-    if (want_active == win->ime_enabled) {
-        if (want_active) {
-            apply_ime_cursor_rect(win);
+DCOMP_API void dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState* state) {
+    if (!win || !win->hwnd || !state || state->struct_size < sizeof(DcompImeState)) return;
+
+    const bool want_enabled = ((state->flags & DCOMP_IME_STATE_ENABLED) != 0) && (state->session_id != 0);
+    const bool want_active = want_enabled && (state->purpose != DCOMP_IME_PURPOSE_PASSWORD);
+    const bool session_changed = (state->session_id != win->ime_session_id);
+
+    if (!want_active) {
+        if (win->ime_enabled || win->ime_composing) {
+            cancel_win_ime_composition(win);
         }
+        win->ime_enabled = false;
+        win->ime_composing = false;
+        win->ime_result_handled_in_comp = false;
+        win->ime_high_surrogate = 0;
+        win->ime_session_id = want_enabled ? state->session_id : 0;
+        win->ime_purpose = state->purpose;
+        win->has_ime_cursor_rect = false;
+        win->ime_cursor_rect = RECT{0, 0, 1, 20};
+        ImmAssociateContextEx(win->hwnd, nullptr, 0);
         return;
     }
-    if (!want_active && win->ime_composing) {
-        HIMC himc = ImmGetContext(win->hwnd);
-        if (himc) {
-            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-            ImmReleaseContext(win->hwnd, himc);
+
+    if (!win->ime_enabled || session_changed) {
+        if (win->ime_enabled || win->ime_composing) {
+            cancel_win_ime_composition(win);
         }
+        win->has_ime_cursor_rect = false;
+        win->ime_cursor_rect = RECT{0, 0, 1, 20};
+        win->ime_result_handled_in_comp = false;
+        win->ime_high_surrogate = 0;
         win->ime_composing = false;
-    }
-    win->ime_enabled = want_active;
-    if (want_active) {
-        ImmAssociateContextEx(win->hwnd, nullptr, IACE_DEFAULT);
-        apply_ime_cursor_rect(win);
+        win->ime_session_id = state->session_id;
+        win->ime_purpose = state->purpose;
+        if (!win->ime_enabled) {
+            win->ime_enabled = true;
+            ImmAssociateContextEx(win->hwnd, nullptr, IACE_DEFAULT);
+        }
     } else {
-        ImmAssociateContextEx(win->hwnd, nullptr, 0);
+        win->ime_purpose = state->purpose;
+    }
+
+    if ((state->flags & DCOMP_IME_STATE_HAS_CURSOR_RECT) != 0) {
+        const LONG w = std::max<LONG>(1, static_cast<LONG>(state->cursor_w_px));
+        const LONG h = std::max<LONG>(1, static_cast<LONG>(state->cursor_h_px));
+        win->ime_cursor_rect = RECT{state->cursor_x_px, state->cursor_y_px, state->cursor_x_px + w, state->cursor_y_px + h};
+        win->has_ime_cursor_rect = true;
+        apply_ime_cursor_rect(win);
     }
 }
 
-DCOMP_API void dcomp_window_set_ime_cursor_rect(
-    DcompWindow* win,
-    int32_t x_px,
-    int32_t y_px,
-    int32_t width_px,
-    int32_t height_px
-) {
-    if (!win) return;
-    const LONG w = std::max<LONG>(1, static_cast<LONG>(width_px));
-    const LONG h = std::max<LONG>(1, static_cast<LONG>(height_px));
-    win->ime_cursor_rect = RECT{x_px, y_px, x_px + w, y_px + h};
-    win->has_ime_cursor_rect = true;
-    apply_ime_cursor_rect(win);
-}
-
-DCOMP_API void dcomp_window_reset_ime(DcompWindow* win) {
+DCOMP_API void dcomp_window_reset_ime(DcompWindow* win, uint64_t session_id) {
     if (!win || !win->hwnd) return;
-    HIMC himc = ImmGetContext(win->hwnd);
-    if (himc) {
-        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-        ImmReleaseContext(win->hwnd, himc);
-    }
-    win->ime_composing = false;
-}
-
-DCOMP_API void dcomp_window_set_ime_surrounding_text(
-    DcompWindow* win,
-    const uint16_t* text_utf16,
-    uint32_t text_len,
-    int32_t cursor_utf16,
-    int32_t anchor_utf16
-) {
-    // IMM32 queries composition state via WM_IME_COMPOSITION / WM_IME_REQUEST; nothing to push eagerly.
-    (void)win;
-    (void)text_utf16;
-    (void)text_len;
-    (void)cursor_utf16;
-    (void)anchor_utf16;
+    if (session_id != 0 && session_id != win->ime_session_id) return;
+    cancel_win_ime_composition(win);
 }
 
 } // extern "C"

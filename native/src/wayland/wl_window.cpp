@@ -28,88 +28,6 @@ uint64_t wl_now_ms() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
 }
 
-std::string utf16_to_utf8(const uint16_t* str, int32_t max_chars) {
-    std::string out;
-    if (!str) return out;
-    size_t i = 0;
-    while (max_chars < 0 || static_cast<int32_t>(i) < max_chars) {
-        uint16_t ch = str[i++];
-        if (ch == 0 && max_chars < 0) break;
-        uint32_t cp = ch;
-        if (ch >= 0xD800u && ch <= 0xDBFFu) {
-            if ((max_chars < 0 || static_cast<int32_t>(i) < max_chars) &&
-                str[i] >= 0xDC00u && str[i] <= 0xDFFFu) {
-                uint16_t lo = str[i++];
-                cp = 0x10000u + ((static_cast<uint32_t>(ch - 0xD800u) << 10) | static_cast<uint32_t>(lo - 0xDC00u));
-            } else {
-                cp = 0xFFFDu; // Lone high surrogate -> replacement character (valid UTF-8)
-            }
-        } else if (ch >= 0xDC00u && ch <= 0xDFFFu) {
-            cp = 0xFFFDu; // Lone low surrogate -> replacement character (valid UTF-8)
-        }
-        if (cp < 0x80u) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-}
-
-std::vector<uint16_t> utf8_to_utf16(const std::string& s) {
-    std::vector<uint16_t> out;
-    out.reserve(s.size());
-    size_t i = 0;
-    const size_t n = s.size();
-    auto is_cont = [](uint8_t b) { return (b & 0xC0u) == 0x80u; };
-    while (i < n) {
-        uint32_t cp = 0xFFFDu;
-        const uint8_t b0 = static_cast<uint8_t>(s[i]);
-        if ((b0 & 0x80u) == 0) {
-            cp = b0;
-            i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && is_cont(static_cast<uint8_t>(s[i + 1]))) {
-            uint32_t v = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
-            if (v >= 0x80u) { cp = v; i += 2; } else { i += 1; }
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n &&
-                   is_cont(static_cast<uint8_t>(s[i + 1])) && is_cont(static_cast<uint8_t>(s[i + 2]))) {
-            uint32_t v = ((b0 & 0x0Fu) << 12) |
-                         ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
-                         (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
-            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3; } else { i += 1; }
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n &&
-                   is_cont(static_cast<uint8_t>(s[i + 1])) &&
-                   is_cont(static_cast<uint8_t>(s[i + 2])) &&
-                   is_cont(static_cast<uint8_t>(s[i + 3]))) {
-            uint32_t v = ((b0 & 0x07u) << 18) |
-                         ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
-                         ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
-                         (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
-            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4; } else { i += 1; }
-        } else {
-            i += 1;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back(static_cast<uint16_t>(cp));
-        } else {
-            cp -= 0x10000u;
-            out.push_back(static_cast<uint16_t>(0xD800u + (cp >> 10)));
-            out.push_back(static_cast<uint16_t>(0xDC00u + (cp & 0x3FFu)));
-        }
-    }
-    return out;
-}
-
 void wl_emit_event(DcompWindow* win, const DcompEvent& ev) {
     if (!win || !win->on_event) return;
     DcompEvent copy = ev;
@@ -437,7 +355,9 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
         wl_emit_event(win, ev);
     }
 
-    const bool was_minimized = win->minimized || win->pending_minimize_after_map;
+    // Only reconcile an already-issued minimize request (win->minimized); do not clear a pending
+    // pre-map minimize before Frame 0 maps and issues xdg_toplevel_set_minimized.
+    const bool was_minimized = win->minimized;
     const bool was_maximized = win->maximized;
     const bool was_fullscreen = win->fullscreen;
     const bool min_restored = was_minimized && (win->pending_activated || win->pending_maximized || win->pending_fullscreen);
@@ -458,7 +378,6 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
     win->fullscreen = win->pending_fullscreen;
     if (min_restored) {
         win->minimized = false;
-        win->pending_minimize_after_map = false;
     }
     if (state_changed && live_transition) {
         DcompEvent ev{};
@@ -751,9 +670,8 @@ static void keyboard_enter(void* data, wl_keyboard*, uint32_t serial, wl_surface
     if (!win || surface != win->surface) return;
     win->last_input_serial = serial;
     win->focused = true;
-    if (win->minimized || win->pending_minimize_after_map) {
+    if (win->minimized) {
         win->minimized = false;
-        win->pending_minimize_after_map = false;
         DcompEvent st{};
         st.type = DCOMP_EVENT_STATE_CHANGED;
         st.i0 = wl_current_confirmed_mode(win);
@@ -1187,107 +1105,61 @@ static const wl_data_source_listener kDataSourceListener = {
 
 // ---- zwp_text_input_v3 (Wayland CJK / IME) ----
 
-static void wl_emit_ime(
-    DcompWindow* win,
-    int32_t event_type,
-    const uint16_t* text_utf16,
-    uint32_t text_len,
-    int32_t cursor_start,
-    int32_t cursor_end
-) {
-    if (!win || win->closing || !win->on_ime) return;
-    win->on_ime(win->ime_user_data, event_type, text_utf16, text_len, cursor_start, cursor_end);
-}
-
-static void wl_ime_clear_pending(DcompWindow* win) {
-    if (!win) return;
-    win->pending_preedit_set = false;
-    win->pending_preedit_utf8.clear();
-    win->pending_preedit_cursor_begin = -1;
-    win->pending_preedit_cursor_end = -1;
-    win->pending_commit_set = false;
-    win->pending_commit_utf8.clear();
-    win->pending_delete_set = false;
-    win->pending_delete_before_bytes = 0;
-    win->pending_delete_after_bytes = 0;
-}
-
-static void wl_ime_map_content_type(int32_t purpose, uint32_t& out_hint, uint32_t& out_purpose) {
-    out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
-    switch (purpose) {
-        case DCOMP_IME_PURPOSE_PASSWORD:
-            out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD;
-            break;
-        case DCOMP_IME_PURPOSE_NUMBER:
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER;
-            break;
-        case DCOMP_IME_PURPOSE_EMAIL:
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL;
-            break;
-        case DCOMP_IME_PURPOSE_URL:
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL;
-            break;
-        case DCOMP_IME_PURPOSE_PHONE:
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE;
-            break;
-        case DCOMP_IME_PURPOSE_NORMAL:
-        default:
-            out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
-            break;
-    }
-}
-
-static void wl_ime_push_state(DcompWindow* win, bool send_enable) {
-    if (!win || !win->text_input || !win->ime_surface_entered || !win->ime_enabled) return;
-    if (send_enable) {
-        zwp_text_input_v3_enable(win->text_input);
-    }
-    uint32_t hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
-    uint32_t purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
-    wl_ime_map_content_type(win->ime_purpose, hint, purpose);
-    zwp_text_input_v3_set_content_type(win->text_input, hint, purpose);
-
-    if (win->has_ime_cursor_rect) {
-        const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
-        const int32_t lx = static_cast<int32_t>(std::lround(win->ime_cursor_x_px / s));
-        const int32_t ly = static_cast<int32_t>(std::lround(win->ime_cursor_y_px / s));
-        const int32_t lw = std::max<int32_t>(1, static_cast<int32_t>(std::lround(win->ime_cursor_w_px / s)));
-        const int32_t lh = std::max<int32_t>(1, static_cast<int32_t>(std::lround(win->ime_cursor_h_px / s)));
-        zwp_text_input_v3_set_cursor_rectangle(win->text_input, lx, ly, lw, lh);
-    }
-    if (win->has_ime_surrounding) {
-        zwp_text_input_v3_set_surrounding_text(
-            win->text_input,
-            win->ime_surrounding_utf8.c_str(),
-            win->ime_surrounding_cursor_byte,
-            win->ime_surrounding_anchor_byte
-        );
-        zwp_text_input_v3_set_text_change_cause(win->text_input, ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER);
-    }
-    zwp_text_input_v3_commit(win->text_input);
-    if (win->display) wl_display_flush(win->display);
+static WlImeProtocolOps wl_ime_make_ops(DcompWindow* win) {
+    WlImeProtocolOps ops{};
+    ops.ctx = win;
+    ops.enable = [](void* ctx) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_enable(w->text_input);
+    };
+    ops.disable = [](void* ctx) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_disable(w->text_input);
+    };
+    ops.set_content_type = [](void* ctx, uint32_t hint, uint32_t purpose) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_set_content_type(w->text_input, hint, purpose);
+    };
+    ops.set_cursor_rectangle = [](void* ctx, int32_t x, int32_t y, int32_t width, int32_t height) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_set_cursor_rectangle(w->text_input, x, y, width, height);
+    };
+    ops.set_surrounding_text = [](void* ctx, const char* utf8, int32_t cursor_byte, int32_t anchor_byte) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_set_surrounding_text(w->text_input, utf8, cursor_byte, anchor_byte);
+    };
+    ops.set_text_change_cause = [](void* ctx, uint32_t cause) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_set_text_change_cause(w->text_input, cause);
+    };
+    ops.commit = [](void* ctx) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->text_input) zwp_text_input_v3_commit(w->text_input);
+    };
+    ops.flush = [](void* ctx) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (w && w->display) wl_display_flush(w->display);
+    };
+    ops.emit_update = [](void* ctx, const DcompImeUpdate& update) {
+        auto* w = static_cast<DcompWindow*>(ctx);
+        if (!w || w->closing || !w->on_ime) return;
+        w->on_ime(w->ime_user_data, &update);
+    };
+    return ops;
 }
 
 static void text_input_enter(void* data, zwp_text_input_v3*, wl_surface* surface) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win || surface != win->surface) return;
-    win->ime_surface_entered = true;
-    wl_ime_clear_pending(win);
-    if (win->ime_enabled) {
-        wl_ime_push_state(win, /*send_enable=*/true);
-    }
+    const WlImeProtocolOps ops = wl_ime_make_ops(win);
+    win->ime.on_enter(ops, win->dpi_scale);
 }
 
 static void text_input_leave(void* data, zwp_text_input_v3*, wl_surface* surface) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win || surface != win->surface) return;
-    win->ime_surface_entered = false;
-    wl_ime_clear_pending(win);
-    if (win->ime_composing) {
-        win->ime_composing = false;
-        wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
-    }
+    const WlImeProtocolOps ops = wl_ime_make_ops(win);
+    win->ime.on_leave(ops);
 }
 
 static void text_input_preedit_string(
@@ -1299,17 +1171,13 @@ static void text_input_preedit_string(
 ) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win) return;
-    win->pending_preedit_set = true;
-    win->pending_preedit_utf8 = text ? text : "";
-    win->pending_preedit_cursor_begin = cursor_begin;
-    win->pending_preedit_cursor_end = cursor_end;
+    win->ime.on_preedit(text, cursor_begin, cursor_end);
 }
 
 static void text_input_commit_string(void* data, zwp_text_input_v3*, const char* text) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win) return;
-    win->pending_commit_set = true;
-    win->pending_commit_utf8 = text ? text : "";
+    win->ime.on_commit_string(text);
 }
 
 static void text_input_delete_surrounding_text(
@@ -1320,83 +1188,14 @@ static void text_input_delete_surrounding_text(
 ) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win) return;
-    win->pending_delete_set = true;
-    win->pending_delete_before_bytes = before_length;
-    win->pending_delete_after_bytes = after_length;
+    win->ime.on_delete_surrounding(before_length, after_length);
 }
 
 static void text_input_done(void* data, zwp_text_input_v3*, uint32_t serial) {
-    (void)serial;
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !win->ime_surface_entered) {
-        wl_ime_clear_pending(win);
-        return;
-    }
-
-    // Snapshot & clear pending double-buffered state before invoking re-entrant callbacks.
-    const bool has_delete = win->pending_delete_set;
-    const uint32_t del_before_bytes = win->pending_delete_before_bytes;
-    const uint32_t del_after_bytes = win->pending_delete_after_bytes;
-    const bool has_commit = win->pending_commit_set;
-    std::string commit_utf8 = std::move(win->pending_commit_utf8);
-    const bool has_preedit = win->pending_preedit_set;
-    std::string preedit_utf8 = std::move(win->pending_preedit_utf8);
-    const int32_t preedit_cbegin = win->pending_preedit_cursor_begin;
-    const int32_t preedit_cend = win->pending_preedit_cursor_end;
-    wl_ime_clear_pending(win);
-
-    // Apply in strict zwp_text_input_v3 spec order:
-    // 1. Delete surrounding text (clearing active preedit first if any)
-    // 2. Commit string (replaces active preedit or inserts at caret)
-    // 3. New preedit string (or end composition if omitted/empty)
-    if (has_delete && (del_before_bytes > 0 || del_after_bytes > 0)) {
-        if (win->ime_composing) {
-            win->ime_composing = false;
-            wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
-        }
-        const size_t cur_b = std::min<size_t>(
-            static_cast<size_t>(std::max<int32_t>(0, win->ime_surrounding_cursor_byte)),
-            win->ime_surrounding_utf8.size()
-        );
-        const size_t start_b = (del_before_bytes <= cur_b) ? (cur_b - del_before_bytes) : 0u;
-        const size_t end_b = std::min(win->ime_surrounding_utf8.size(), cur_b + del_after_bytes);
-        const int32_t before_u16 = wl_utf8_slice_utf16_len(win->ime_surrounding_utf8, start_b, cur_b);
-        const int32_t after_u16 = wl_utf8_slice_utf16_len(win->ime_surrounding_utf8, cur_b, end_b);
-        if (before_u16 > 0 || after_u16 > 0) {
-            wl_emit_ime(win, DCOMP_IME_EVENT_DELETE_SURROUND, nullptr, 0, before_u16, after_u16);
-        }
-    }
-
-    if (has_commit) {
-        std::vector<uint16_t> u16 = utf8_to_utf16(commit_utf8);
-        win->ime_composing = false;
-        wl_emit_ime(
-            win,
-            DCOMP_IME_EVENT_COMMIT,
-            u16.empty() ? nullptr : u16.data(),
-            static_cast<uint32_t>(u16.size()),
-            -1,
-            -1
-        );
-    }
-
-    if (has_preedit && !preedit_utf8.empty()) {
-        std::vector<uint16_t> u16 = utf8_to_utf16(preedit_utf8);
-        const int32_t cstart = wl_utf8_byte_offset_to_utf16(preedit_utf8, preedit_cbegin);
-        const int32_t cend = wl_utf8_byte_offset_to_utf16(preedit_utf8, preedit_cend);
-        win->ime_composing = true;
-        wl_emit_ime(
-            win,
-            DCOMP_IME_EVENT_PREEDIT,
-            u16.empty() ? nullptr : u16.data(),
-            static_cast<uint32_t>(u16.size()),
-            cstart,
-            cend
-        );
-    } else if (win->ime_composing) {
-        win->ime_composing = false;
-        wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
-    }
+    if (!win) return;
+    const WlImeProtocolOps ops = wl_ime_make_ops(win);
+    win->ime.on_done(ops, serial, win->dpi_scale);
 }
 
 static const zwp_text_input_v3_listener kTextInputListener = {
@@ -1927,14 +1726,8 @@ DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
             if (tok) xdg_activation_token_v1_destroy(tok);
         }
         win->pending_activation_tokens.clear();
-        if (win->ime_composing) {
-            win->ime_composing = false;
-            wl_emit_ime(win, DCOMP_IME_EVENT_END, nullptr, 0, -1, -1);
-        }
-        if (win->text_input && win->ime_surface_entered && win->ime_enabled) {
-            zwp_text_input_v3_disable(win->text_input);
-            zwp_text_input_v3_commit(win->text_input);
-        }
+        const WlImeProtocolOps ime_ops = wl_ime_make_ops(win);
+        win->ime.on_unmap(ime_ops);
         if (win->mapped) {
             wl_surface_attach(win->surface, nullptr, 0, 0);
             wl_surface_commit(win->surface);
@@ -2691,81 +2484,14 @@ DCOMP_API void dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback 
     win->ime_user_data = user_data;
 }
 
-DCOMP_API void dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose) {
-    if (!win) return;
-    const bool want_enabled = (enabled != 0);
-    const bool changed = (want_enabled != win->ime_enabled) || (purpose != win->ime_purpose);
-    win->ime_enabled = want_enabled;
-    win->ime_purpose = purpose;
-    if (!win->text_input || !win->ime_surface_entered) return;
-    if (want_enabled) {
-        if (changed) {
-            wl_ime_push_state(win, /*send_enable=*/true);
-        }
-    } else {
-        win->ime_composing = false;
-        zwp_text_input_v3_disable(win->text_input);
-        zwp_text_input_v3_commit(win->text_input);
-        if (win->display) wl_display_flush(win->display);
-    }
+DCOMP_API void dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState* state) {
+    if (!win || !state || state->struct_size < sizeof(DcompImeState)) return;
+    const WlImeProtocolOps ops = wl_ime_make_ops(win);
+    win->ime.on_set_state(ops, *state, win->dpi_scale);
 }
 
-DCOMP_API void dcomp_window_set_ime_cursor_rect(
-    DcompWindow* win,
-    int32_t x_px,
-    int32_t y_px,
-    int32_t width_px,
-    int32_t height_px
-) {
+DCOMP_API void dcomp_window_reset_ime(DcompWindow* win, uint64_t session_id) {
     if (!win) return;
-    const int32_t w = std::max<int32_t>(1, width_px);
-    const int32_t h = std::max<int32_t>(1, height_px);
-    if (win->has_ime_cursor_rect &&
-        win->ime_cursor_x_px == x_px && win->ime_cursor_y_px == y_px &&
-        win->ime_cursor_w_px == w && win->ime_cursor_h_px == h) {
-        return;
-    }
-    win->ime_cursor_x_px = x_px;
-    win->ime_cursor_y_px = y_px;
-    win->ime_cursor_w_px = w;
-    win->ime_cursor_h_px = h;
-    win->has_ime_cursor_rect = true;
-    wl_ime_push_state(win, /*send_enable=*/false);
-}
-
-DCOMP_API void dcomp_window_reset_ime(DcompWindow* win) {
-    if (!win) return;
-    win->ime_composing = false;
-    wl_ime_clear_pending(win);
-    if (!win->text_input || !win->ime_surface_entered || !win->ime_enabled) return;
-    zwp_text_input_v3_disable(win->text_input);
-    zwp_text_input_v3_commit(win->text_input);
-    wl_ime_push_state(win, /*send_enable=*/true);
-}
-
-DCOMP_API void dcomp_window_set_ime_surrounding_text(
-    DcompWindow* win,
-    const uint16_t* text_utf16,
-    uint32_t text_len,
-    int32_t cursor_utf16,
-    int32_t anchor_utf16
-) {
-    if (!win) return;
-    // Wayland zwp_text_input_v3 limits surrounding_text to 4000 UTF-8 bytes; clamp safely to 3800.
-    std::string utf8;
-    int32_t cursor_b = 0;
-    int32_t anchor_b = 0;
-    wl_encode_surrounding_utf8(text_utf16, text_len, cursor_utf16, anchor_utf16, 3800u, utf8, cursor_b, anchor_b);
-
-    if (win->has_ime_surrounding &&
-        win->ime_surrounding_utf8 == utf8 &&
-        win->ime_surrounding_cursor_byte == cursor_b &&
-        win->ime_surrounding_anchor_byte == anchor_b) {
-        return;
-    }
-    win->ime_surrounding_utf8 = std::move(utf8);
-    win->ime_surrounding_cursor_byte = cursor_b;
-    win->ime_surrounding_anchor_byte = anchor_b;
-    win->has_ime_surrounding = true;
-    wl_ime_push_state(win, /*send_enable=*/false);
+    const WlImeProtocolOps ops = wl_ime_make_ops(win);
+    win->ime.on_reset(ops, session_id, win->dpi_scale);
 }

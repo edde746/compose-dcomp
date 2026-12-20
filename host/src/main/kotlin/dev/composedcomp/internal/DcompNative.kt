@@ -91,17 +91,23 @@ internal object DcompAbi {
     const val SYSTEM_THEME_LIGHT: Int = 1
     const val SYSTEM_THEME_DARK: Int = 2
 
-    const val IME_EVENT_PREEDIT: Int = 1
-    const val IME_EVENT_COMMIT: Int = 2
-    const val IME_EVENT_END: Int = 3
-    const val IME_EVENT_DELETE_SURROUND: Int = 4
-
     const val IME_PURPOSE_NORMAL: Int = 0
     const val IME_PURPOSE_PASSWORD: Int = 1
     const val IME_PURPOSE_NUMBER: Int = 2
     const val IME_PURPOSE_EMAIL: Int = 3
     const val IME_PURPOSE_URL: Int = 4
     const val IME_PURPOSE_PHONE: Int = 5
+
+    const val IME_FLAG_CLEAR_PREEDIT: Int = 0x0001
+    const val IME_FLAG_DELETE_SURROUND: Int = 0x0002
+    const val IME_FLAG_COMMIT: Int = 0x0004
+    const val IME_FLAG_PREEDIT: Int = 0x0008
+    const val IME_FLAG_PREEDIT_CURSOR: Int = 0x0010
+
+    const val IME_STATE_ENABLED: Int = 0x0001
+    const val IME_STATE_HAS_CURSOR_RECT: Int = 0x0002
+    const val IME_STATE_HAS_SURROUNDING: Int = 0x0004
+    const val IME_STATE_FROM_IME: Int = 0x0008
 
     const val RESIZE_EDGE_NONE: Int = 0
     const val RESIZE_EDGE_TOP: Int = 1
@@ -195,6 +201,36 @@ internal object DcompAbi {
         ValueLayout.JAVA_INT.withName("mode"),
     )
 
+    val IME_UPDATE_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("flags"),
+        ValueLayout.JAVA_LONG.withName("session_id"),
+        ValueLayout.ADDRESS.withName("commit_utf16"),
+        ValueLayout.JAVA_INT.withName("commit_len"),
+        ValueLayout.JAVA_INT.withName("delete_before_u16"),
+        ValueLayout.ADDRESS.withName("preedit_utf16"),
+        ValueLayout.JAVA_INT.withName("preedit_len"),
+        ValueLayout.JAVA_INT.withName("delete_after_u16"),
+        ValueLayout.JAVA_INT.withName("preedit_cursor_start"),
+        ValueLayout.JAVA_INT.withName("preedit_cursor_end"),
+        ValueLayout.JAVA_LONG.withName("reserved"),
+    )
+
+    val IME_STATE_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("flags"),
+        ValueLayout.JAVA_LONG.withName("session_id"),
+        ValueLayout.JAVA_INT.withName("purpose"),
+        ValueLayout.JAVA_INT.withName("cursor_x_px"),
+        ValueLayout.JAVA_INT.withName("cursor_y_px"),
+        ValueLayout.JAVA_INT.withName("cursor_w_px"),
+        ValueLayout.JAVA_INT.withName("cursor_h_px"),
+        ValueLayout.JAVA_INT.withName("surrounding_cursor"),
+        ValueLayout.JAVA_INT.withName("surrounding_anchor"),
+        ValueLayout.JAVA_INT.withName("surrounding_len"),
+        ValueLayout.ADDRESS.withName("surrounding_utf16"),
+    )
+
     fun resultName(code: Int): String = when (code) {
         OK -> "DCOMP_OK"
         ERR_INVALID_ARG -> "DCOMP_ERR_INVALID_ARG"
@@ -263,6 +299,33 @@ internal data class NativePlacement(
     val width: Int,
     val height: Int,
     val mode: Int,
+)
+
+internal data class NativeImeUpdateData(
+    val flags: Int,
+    val sessionId: Long,
+    val commitText: String,
+    val preeditText: String,
+    val deleteBeforeU16: Int,
+    val deleteAfterU16: Int,
+    val preeditCursorStart: Int,
+    val preeditCursorEnd: Int,
+)
+
+internal data class NativeImeStateData(
+    val enabled: Boolean,
+    val sessionId: Long,
+    val purpose: Int,
+    val hasCursorRect: Boolean = false,
+    val cursorXPx: Int = 0,
+    val cursorYPx: Int = 0,
+    val cursorWPx: Int = 1,
+    val cursorHPx: Int = 20,
+    val hasSurrounding: Boolean = false,
+    val surroundingText: String = "",
+    val surroundingCursor: Int = 0,
+    val surroundingAnchor: Int = 0,
+    val fromIme: Boolean = false,
 )
 
 internal class DcompNative private constructor(private val lookup: SymbolLookup) {
@@ -369,21 +432,13 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         "dcomp_window_set_ime_callback",
         FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
     )
-    private val mhSetImeEnabled by lazyDowncall(
-        "dcomp_window_set_ime_enabled",
-        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
-    )
-    private val mhSetImeCursorRect by lazyDowncall(
-        "dcomp_window_set_ime_cursor_rect",
-        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+    private val mhSetImeState by lazyDowncall(
+        "dcomp_window_set_ime_state",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS)
     )
     private val mhResetIme by lazyDowncall(
         "dcomp_window_reset_ime",
-        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
-    )
-    private val mhSetImeSurroundingText by lazyDowncall(
-        "dcomp_window_set_ime_surrounding_text",
-        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG)
     )
 
     private val mhSynthCreate by lazyDowncall("dcomp_synth_underlay_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
@@ -504,55 +559,59 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     fun setImeCallback(
         arena: Arena,
         win: MemorySegment,
-        onIme: (eventType: Int, text: String, cursorStart: Int, cursorEnd: Int) -> Unit,
+        onIme: (NativeImeUpdateData) -> Unit,
     ) {
         val bridge = ImeUpcallBridge(onIme)
         val handle = MethodHandles.lookup().bind(
             bridge,
             "invoke",
-            MethodType.methodType(
-                Void.TYPE,
-                MemorySegment::class.java,
-                Int::class.javaPrimitiveType,
-                MemorySegment::class.java,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-            ),
+            MethodType.methodType(Void.TYPE, MemorySegment::class.java, MemorySegment::class.java),
         )
         val stub = linker.upcallStub(
             handle,
-            FunctionDescriptor.ofVoid(
-                ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT,
-                ValueLayout.ADDRESS,
-                ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT,
-            ),
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS),
             arena,
         )
         mhSetImeCallback.invokeExact(win, stub, MemorySegment.NULL)
     }
 
-    fun setImeEnabled(win: MemorySegment, enabled: Boolean, purpose: Int) {
-        mhSetImeEnabled.invokeExact(win, if (enabled) 1 else 0, purpose)
-    }
-
-    fun setImeCursorRect(win: MemorySegment, xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
-        mhSetImeCursorRect.invokeExact(win, xPx, yPx, widthPx, heightPx)
-    }
-
-    fun resetIme(win: MemorySegment) {
-        mhResetIme.invokeExact(win)
-    }
-
-    fun setImeSurroundingText(win: MemorySegment, text: String, cursorUtf16: Int, anchorUtf16: Int) {
+    fun setImeState(win: MemorySegment, state: NativeImeStateData) {
         Arena.ofConfined().use { arena ->
-            val seg = if (text.isEmpty()) MemorySegment.NULL else allocateUtf16(arena, text)
-            mhSetImeSurroundingText.invokeExact(win, seg, text.length, cursorUtf16, anchorUtf16)
+            val seg = arena.allocate(DcompAbi.IME_STATE_LAYOUT)
+            val isSecure = state.purpose == DcompAbi.IME_PURPOSE_PASSWORD
+            val exportSurrounding = state.hasSurrounding && !isSecure
+            var flags = 0
+            if (state.enabled) flags = flags or DcompAbi.IME_STATE_ENABLED
+            if (state.hasCursorRect) flags = flags or DcompAbi.IME_STATE_HAS_CURSOR_RECT
+            if (exportSurrounding) flags = flags or DcompAbi.IME_STATE_HAS_SURROUNDING
+            if (state.fromIme) flags = flags or DcompAbi.IME_STATE_FROM_IME
+
+            val textSeg = if (exportSurrounding && state.surroundingText.isNotEmpty()) {
+                allocateUtf16(arena, state.surroundingText)
+            } else {
+                MemorySegment.NULL
+            }
+            val textLen = if (exportSurrounding) state.surroundingText.length else 0
+
+            seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.IME_STATE_LAYOUT.byteSize().toInt())
+            seg.set(ValueLayout.JAVA_INT, 4L, flags)
+            seg.set(ValueLayout.JAVA_LONG, 8L, state.sessionId)
+            seg.set(ValueLayout.JAVA_INT, 16L, state.purpose)
+            seg.set(ValueLayout.JAVA_INT, 20L, state.cursorXPx)
+            seg.set(ValueLayout.JAVA_INT, 24L, state.cursorYPx)
+            seg.set(ValueLayout.JAVA_INT, 28L, state.cursorWPx)
+            seg.set(ValueLayout.JAVA_INT, 32L, state.cursorHPx)
+            seg.set(ValueLayout.JAVA_INT, 36L, if (exportSurrounding) state.surroundingCursor else 0)
+            seg.set(ValueLayout.JAVA_INT, 40L, if (exportSurrounding) state.surroundingAnchor else 0)
+            seg.set(ValueLayout.JAVA_INT, 44L, textLen)
+            seg.set(ValueLayout.ADDRESS, 48L, textSeg)
+            mhSetImeState.invokeExact(win, seg)
             Unit
         }
+    }
+
+    fun resetIme(win: MemorySegment, sessionId: Long) {
+        mhResetIme.invokeExact(win, sessionId)
     }
 
     fun pollEvents(win: MemorySegment, quitOut: MemorySegment): Boolean {
@@ -849,25 +908,47 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     }
 
     private class ImeUpcallBridge(
-        private val callback: (eventType: Int, text: String, cursorStart: Int, cursorEnd: Int) -> Unit,
+        private val callback: (NativeImeUpdateData) -> Unit,
     ) {
         @Suppress("unused")
-        fun invoke(
-            userData: MemorySegment,
-            eventType: Int,
-            textPtr: MemorySegment,
-            textLen: Int,
-            cursorStart: Int,
-            cursorEnd: Int,
-        ) {
+        fun invoke(userData: MemorySegment, updatePtr: MemorySegment) {
             try {
-                val text = if (textLen > 0 && textPtr != MemorySegment.NULL) {
-                    val safeLen = textLen.coerceAtMost(1_048_576)
-                    readUtf16(textPtr.reinterpret(safeLen.toLong() * 2L), safeLen)
+                if (updatePtr == MemorySegment.NULL) return
+                val u = updatePtr.reinterpret(DcompAbi.IME_UPDATE_LAYOUT.byteSize())
+                val flags = u.get(ValueLayout.JAVA_INT, 4L)
+                val sessionId = u.get(ValueLayout.JAVA_LONG, 8L)
+                val commitPtr = u.get(ValueLayout.ADDRESS, 16L)
+                val commitLen = u.get(ValueLayout.JAVA_INT, 24L).coerceIn(0, 1_048_576)
+                val deleteBefore = u.get(ValueLayout.JAVA_INT, 28L).coerceAtLeast(0)
+                val preeditPtr = u.get(ValueLayout.ADDRESS, 32L)
+                val preeditLen = u.get(ValueLayout.JAVA_INT, 40L).coerceIn(0, 1_048_576)
+                val deleteAfter = u.get(ValueLayout.JAVA_INT, 44L).coerceAtLeast(0)
+                val cursorStart = u.get(ValueLayout.JAVA_INT, 48L)
+                val cursorEnd = u.get(ValueLayout.JAVA_INT, 52L)
+
+                val commitText = if (commitLen > 0 && commitPtr != MemorySegment.NULL) {
+                    readUtf16(commitPtr.reinterpret(commitLen.toLong() * 2L), commitLen)
                 } else {
                     ""
                 }
-                callback(eventType, text, cursorStart, cursorEnd)
+                val preeditText = if (preeditLen > 0 && preeditPtr != MemorySegment.NULL) {
+                    readUtf16(preeditPtr.reinterpret(preeditLen.toLong() * 2L), preeditLen)
+                } else {
+                    ""
+                }
+
+                callback(
+                    NativeImeUpdateData(
+                        flags = flags,
+                        sessionId = sessionId,
+                        commitText = commitText,
+                        preeditText = preeditText,
+                        deleteBeforeU16 = deleteBefore,
+                        deleteAfterU16 = deleteAfter,
+                        preeditCursorStart = cursorStart,
+                        preeditCursorEnd = cursorEnd,
+                    )
+                )
             } catch (t: Throwable) {
                 System.err.println("[compose-dcomp] Uncaught exception at native IME upcall boundary: ${t.stackTraceToString()}")
             }

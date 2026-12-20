@@ -8,7 +8,7 @@
     public void invoke(java.lang.foreign.MemorySegment, int, int, float);
 }
 -keep class dev.composedcomp.internal.DcompNative$ImeUpcallBridge {
-    public void invoke(java.lang.foreign.MemorySegment, int, java.lang.foreign.MemorySegment, int, int, int);
+    public void invoke(java.lang.foreign.MemorySegment, java.lang.foreign.MemorySegment);
 }
 
 # Runtime shim verification reflection target (DirectCompositionWindow.verifyZeroAwtShimsActive)

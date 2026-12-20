@@ -271,6 +271,10 @@ internal object Win32TestBridge {
     const val WM_KEYUP = 0x0101
     const val WM_CHAR = 0x0102
     const val WM_SYSCHAR = 0x0106
+    const val WM_IME_STARTCOMPOSITION = 0x010D
+    const val WM_IME_ENDCOMPOSITION = 0x010E
+    const val WM_IME_COMPOSITION = 0x010F
+    const val WM_IME_CHAR = 0x0286
     const val WM_MOUSEMOVE = 0x0200
     const val WM_LBUTTONDOWN = 0x0201
     const val WM_LBUTTONUP = 0x0202
@@ -412,17 +416,24 @@ internal object Win32TestBridge {
         }
     }
 
-    /** Returns `[workWidth, workHeight, maxTrackWidth, maxTrackHeight]` for the primary monitor. */
+    /**
+     * Returns `[workWidth, workHeight, maxTrackWidth, maxTrackHeight, workOffsetX, workOffsetY]`
+     * for the primary monitor, where `workOffset = rcWork.topLeft - rcMonitor.topLeft`.
+     */
     fun primaryWorkAreaAndMaxTrack(): IntArray = Arena.ofConfined().use { arena ->
         val hmon = mhMonitorFromPoint.invokeExact(0L, 1 /* MONITOR_DEFAULTTOPRIMARY */) as Long
         val mi = arena.allocate(40L, 4L)
         mi.set(ValueLayout.JAVA_INT, 0L, 40)
         val ok = (mhGetMonitorInfoW.invokeExact(hmon, mi) as Int) != 0
-        val workW = if (ok) mi.get(ValueLayout.JAVA_INT, 28L) - mi.get(ValueLayout.JAVA_INT, 20L) else 1280
-        val workH = if (ok) mi.get(ValueLayout.JAVA_INT, 32L) - mi.get(ValueLayout.JAVA_INT, 24L) else 720
+        val monLeft = if (ok) mi.get(ValueLayout.JAVA_INT, 4L) else 0
+        val monTop = if (ok) mi.get(ValueLayout.JAVA_INT, 8L) else 0
+        val workLeft = if (ok) mi.get(ValueLayout.JAVA_INT, 20L) else 0
+        val workTop = if (ok) mi.get(ValueLayout.JAVA_INT, 24L) else 0
+        val workW = if (ok) mi.get(ValueLayout.JAVA_INT, 28L) - workLeft else 1280
+        val workH = if (ok) mi.get(ValueLayout.JAVA_INT, 32L) - workTop else 720
         val maxTrackW = (mhGetSystemMetrics.invokeExact(59 /* SM_CXMAXTRACK */) as Int).coerceAtLeast(workW)
         val maxTrackH = (mhGetSystemMetrics.invokeExact(60 /* SM_CYMAXTRACK */) as Int).coerceAtLeast(workH)
-        intArrayOf(workW, workH, maxTrackW, maxTrackH)
+        intArrayOf(workW, workH, maxTrackW, maxTrackH, workLeft - monLeft, workTop - monTop)
     }
 
     fun getWindowText(hwnd: Long): String = Arena.ofConfined().use { arena ->

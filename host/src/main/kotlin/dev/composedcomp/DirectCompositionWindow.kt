@@ -54,6 +54,7 @@ import dev.composedcomp.internal.DcompNative
 import dev.composedcomp.internal.NativeEventData
 import dev.composedcomp.internal.NativeImeBackend
 import dev.composedcomp.internal.NativeImeController
+import dev.composedcomp.internal.NativeImeStateData
 import dev.composedcomp.internal.NativePlacement
 import dev.composedcomp.internal.SkikoD3D12SurfaceHost
 import dev.composedcomp.internal.Win32InputTranslator
@@ -424,6 +425,7 @@ public fun runDirectCompositionWindow(
     var inPrepareDraw = false
     var inSyncResize = false
     var inModalSizeMove = false
+    var sceneDispatchDepth = 0
     var pendingResize: Triple<Int, Int, Float>? = null
     var mouseEntered = false
     var lastMousePos = Offset.Zero
@@ -548,31 +550,17 @@ public fun runDirectCompositionWindow(
         val isLinuxHost = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("linux")
         val imeController = NativeImeController(
             backend = object : NativeImeBackend {
-                override fun setImeEnabled(enabled: Boolean, purpose: Int) {
+                override fun setImeState(state: NativeImeStateData) {
                     val cur = winHandle
                     if (handleAlive.get() && cur != null) {
-                        loadedNative.setImeEnabled(cur, enabled, purpose)
+                        loadedNative.setImeState(cur, state)
                     }
                 }
 
-                override fun setImeCursorRect(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
+                override fun resetIme(sessionId: Long) {
                     val cur = winHandle
                     if (handleAlive.get() && cur != null) {
-                        loadedNative.setImeCursorRect(cur, xPx, yPx, widthPx, heightPx)
-                    }
-                }
-
-                override fun resetIme() {
-                    val cur = winHandle
-                    if (handleAlive.get() && cur != null) {
-                        loadedNative.resetIme(cur)
-                    }
-                }
-
-                override fun setImeSurroundingText(text: String, cursorUtf16: Int, anchorUtf16: Int) {
-                    val cur = winHandle
-                    if (handleAlive.get() && cur != null) {
-                        loadedNative.setImeSurroundingText(cur, text, cursorUtf16, anchorUtf16)
+                        loadedNative.resetIme(cur, sessionId)
                     }
                 }
             },
@@ -938,8 +926,9 @@ public fun runDirectCompositionWindow(
 
         fun applySyncResize(initialW: Int, initialH: Int, initialDpi: Float) {
             if (!running.get() || initialW <= 0 || initialH <= 0) return
-            // Never close/reallocate Skia surfaces mid-draw; latch and apply immediately after frame finishes.
-            if (inRenderFrame || inSyncResize) {
+            // Never close/reallocate Skia surfaces mid-draw or re-enter FlushCoroutineDispatcher.flush()
+            // during a synchronous ComposeScene input/IME dispatch; latch and apply immediately after.
+            if (inRenderFrame || inSyncResize || sceneDispatchDepth > 0) {
                 pendingResize = Triple(initialW, initialH, initialDpi)
                 return
             }
@@ -995,6 +984,10 @@ public fun runDirectCompositionWindow(
         }
 
         fun handleNativeEvent(ev: NativeEventData) {
+            val dispatchesScene = ev.type != DcompAbi.EVENT_WAKE &&
+                ev.type != DcompAbi.EVENT_RESIZED &&
+                ev.type != DcompAbi.EVENT_DPI_CHANGED
+            if (dispatchesScene) sceneDispatchDepth++
             try {
                 when (ev.type) {
                     DcompAbi.EVENT_CLOSE_REQUESTED -> {
@@ -1246,14 +1239,17 @@ public fun runDirectCompositionWindow(
                 }
             } catch (t: Throwable) {
                 safeHandleException(t)
+            } finally {
+                if (dispatchesScene) sceneDispatchDepth--
             }
         }
 
         // Bind state mutators cleanly (marshaling off-UI-thread mutations onto Win32 UI thread;
-        // deferring bounds/placement changes if currently inside a frame to avoid re-entrant surface destruction)
+        // deferring bounds/placement changes if currently inside a frame or ComposeScene dispatch
+        // to avoid re-entrant surface destruction or FlushCoroutineDispatcher.flush() re-entrancy)
         fun runWindowMutationSafe(deferIfInFrame: Boolean = false, action: () -> Unit) {
             if (!handleAlive.get()) return
-            if (uiDispatcher.isOnUiThread() && !(deferIfInFrame && (inRenderFrame || inSyncResize))) {
+            if (uiDispatcher.isOnUiThread() && !(deferIfInFrame && (inRenderFrame || inSyncResize || sceneDispatchDepth > 0))) {
                 action()
             } else {
                 uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
@@ -1480,7 +1476,12 @@ public fun runDirectCompositionWindow(
                 assertOnUiThread("sendKeyEvent")
                 if (!handleAlive.get()) return false
                 platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
-                val consumed = composeScene.sendKeyEvent(event)
+                sceneDispatchDepth++
+                val consumed = try {
+                    composeScene.sendKeyEvent(event)
+                } finally {
+                    sceneDispatchDepth--
+                }
                 dirtyCompose.set(true)
                 safeWakeWindow()
                 return consumed
@@ -1524,11 +1525,14 @@ public fun runDirectCompositionWindow(
         }
 
         loadedNative.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)
-        loadedNative.setImeCallback(cbArena, wh) { eventType, text, cursorStart, cursorEnd ->
+        loadedNative.setImeCallback(cbArena, wh) { update ->
+            sceneDispatchDepth++
             try {
-                imeController.onNativeImeEvent(eventType, text, cursorStart, cursorEnd)
+                imeController.onNativeImeUpdate(update)
             } catch (t: Throwable) {
                 safeHandleException(t)
+            } finally {
+                sceneDispatchDepth--
             }
         }
 

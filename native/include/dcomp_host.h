@@ -121,13 +121,6 @@ typedef enum DcompSystemTheme {
     DCOMP_SYSTEM_THEME_DARK    = 2,
 } DcompSystemTheme;
 
-typedef enum DcompImeEventType {
-    DCOMP_IME_EVENT_PREEDIT         = 1, // composition / preedit update (empty text clears preedit)
-    DCOMP_IME_EVENT_COMMIT          = 2, // commit text (replaces active composition or inserts at caret)
-    DCOMP_IME_EVENT_END             = 3, // composition ended / canceled
-    DCOMP_IME_EVENT_DELETE_SURROUND = 4, // delete surrounding UTF-16 code units (cursor_start=before, cursor_end=after)
-} DcompImeEventType;
-
 typedef enum DcompImeContentPurpose {
     DCOMP_IME_PURPOSE_NORMAL   = 0,
     DCOMP_IME_PURPOSE_PASSWORD = 1,
@@ -136,6 +129,19 @@ typedef enum DcompImeContentPurpose {
     DCOMP_IME_PURPOSE_URL      = 4,
     DCOMP_IME_PURPOSE_PHONE    = 5,
 } DcompImeContentPurpose;
+
+// Flags for DcompImeUpdate (one atomic IME edit batch delivered on the UI thread)
+#define DCOMP_IME_FLAG_CLEAR_PREEDIT     0x0001u // clear/cancel active preedit before applying delete/commit/new preedit
+#define DCOMP_IME_FLAG_DELETE_SURROUND   0x0002u // delete_before_u16 / delete_after_u16 around selection
+#define DCOMP_IME_FLAG_COMMIT            0x0004u // commit_utf16 replaces active composition or selection
+#define DCOMP_IME_FLAG_PREEDIT           0x0008u // set new preedit_utf16
+#define DCOMP_IME_FLAG_PREEDIT_CURSOR    0x0010u // preedit_cursor_start/end valid (may be set alone for cursor-only update)
+
+// Flags for DcompImeState (editor session state pushed to native IME)
+#define DCOMP_IME_STATE_ENABLED          0x0001u // editor session is active
+#define DCOMP_IME_STATE_HAS_CURSOR_RECT  0x0002u // cursor_x/y/w/h_px are valid
+#define DCOMP_IME_STATE_HAS_SURROUNDING  0x0004u // surrounding text is valid (never set for Password fields)
+#define DCOMP_IME_STATE_FROM_IME         0x0008u // text/selection change originated from an IME edit (Wayland INPUT_METHOD)
 
 typedef enum DcompEventType {
     DCOMP_EVENT_NONE               = 0,
@@ -240,16 +246,39 @@ typedef struct DcompGLHandles {
     uint64_t get_proc_fn_ptr;   // offset 80 (void* (*)(void*, const char*))
 } DcompGLHandles;
 
+typedef struct DcompImeUpdate {
+    uint32_t        struct_size;          // offset 0  (64 bytes)
+    uint32_t        flags;                // offset 4  (DCOMP_IME_FLAG_*)
+    uint64_t        session_id;           // offset 8  (editor session ID that produced this batch)
+    const uint16_t* commit_utf16;         // offset 16 (may be NULL when commit_len == 0)
+    uint32_t        commit_len;           // offset 24 (UTF-16 code units)
+    uint32_t        delete_before_u16;    // offset 28 (UTF-16 code units before selection min)
+    const uint16_t* preedit_utf16;        // offset 32 (may be NULL when preedit_len == 0)
+    uint32_t        preedit_len;          // offset 40 (UTF-16 code units)
+    uint32_t        delete_after_u16;     // offset 44 (UTF-16 code units after selection max)
+    int32_t         preedit_cursor_start; // offset 48 (UTF-16 offset in preedit, -1 if hidden/end)
+    int32_t         preedit_cursor_end;   // offset 52 (UTF-16 offset in preedit, -1 if hidden/end)
+    uint64_t        reserved;             // offset 56
+} DcompImeUpdate;
+
+typedef struct DcompImeState {
+    uint32_t        struct_size;          // offset 0  (56 bytes)
+    uint32_t        flags;                // offset 4  (DCOMP_IME_STATE_*)
+    uint64_t        session_id;           // offset 8  (monotonic non-zero editor session ID; 0 when disabled)
+    int32_t         purpose;              // offset 16 (DcompImeContentPurpose)
+    int32_t         cursor_x_px;          // offset 20
+    int32_t         cursor_y_px;          // offset 24
+    int32_t         cursor_w_px;          // offset 28
+    int32_t         cursor_h_px;          // offset 32
+    int32_t         surrounding_cursor;   // offset 36 (UTF-16 offset in surrounding_utf16)
+    int32_t         surrounding_anchor;   // offset 40 (UTF-16 offset in surrounding_utf16)
+    uint32_t        surrounding_len;      // offset 44 (UTF-16 code units; 0 if empty or secure)
+    const uint16_t* surrounding_utf16;    // offset 48 (NULL if len == 0 or secure)
+} DcompImeState;
+
 typedef void (*DcompEventCallback)(void* user_data, const DcompEvent* event);
 typedef void (*DcompSyncResizeCallback)(void* user_data, uint32_t width_px, uint32_t height_px, float dpi_scale);
-typedef void (*DcompImeCallback)(
-    void*           user_data,
-    int32_t         event_type,
-    const uint16_t* text_utf16,
-    uint32_t        text_len,
-    int32_t         cursor_start,
-    int32_t         cursor_end
-);
+typedef void (*DcompImeCallback)(void* user_data, const DcompImeUpdate* update);
 
 // Runtime lifecycle
 DCOMP_API uint32_t    dcomp_get_abi_version(void);
@@ -350,16 +379,8 @@ DCOMP_API void        dcomp_window_get_double_click_size_px(DcompWindow* win, ui
 
 // Native IME (Windows IMM32 / Wayland zwp_text_input_v3) for CJK & dead-key composition
 DCOMP_API void        dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback on_ime, void* user_data);
-DCOMP_API void        dcomp_window_set_ime_enabled(DcompWindow* win, int32_t enabled, int32_t purpose);
-DCOMP_API void        dcomp_window_set_ime_cursor_rect(DcompWindow* win, int32_t x_px, int32_t y_px, int32_t width_px, int32_t height_px);
-DCOMP_API void        dcomp_window_reset_ime(DcompWindow* win);
-DCOMP_API void        dcomp_window_set_ime_surrounding_text(
-    DcompWindow*    win,
-    const uint16_t* text_utf16,
-    uint32_t        text_len,
-    int32_t         cursor_utf16,
-    int32_t         anchor_utf16
-);
+DCOMP_API void        dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState* state);
+DCOMP_API void        dcomp_window_reset_ime(DcompWindow* win, uint64_t session_id);
 
 // Synthetic D3D12/DXGI underlay producer (for sample & verification harness)
 DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t width, uint32_t height, DcompSyntheticUnderlay** out_synth);

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicSecureTextField
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -57,6 +58,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onLayoutRectChanged
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -964,6 +966,9 @@ private fun runM3PlezyFeaturesVerification() {
     ) {
         val focusRequester = remember { FocusRequester() }
         val focusedDeferred = remember { CompletableDeferred<Unit>() }
+        val pwFocusRequester = remember { FocusRequester() }
+        val pwFocusedDeferred = remember { CompletableDeferred<Unit>() }
+        val pwFieldState = rememberTextFieldState("SecretPw!99")
         val imeFocusRequester = remember { FocusRequester() }
         val imeFocusedDeferred = remember { CompletableDeferred<Unit>() }
         val imeBlurredDeferred = remember { CompletableDeferred<Unit>() }
@@ -1168,16 +1173,42 @@ private fun runM3PlezyFeaturesVerification() {
 
                 // 8b. Live Windows IMM32 CJK IME lifecycle:
                 //     - Dissociated while non-text Box has focus (does not hijack shortcuts)
-                //     - Associated with real HIMC + positioned composition/candidate window when BasicTextField focuses
+                //     - Stays dissociated on BasicSecureTextField (password field never associates IMM32)
+                //     - Associates with real HIMC + positioned composition/candidate window when BasicTextField focuses
+                //     - Standalone WM_IME_CHAR fallback commits BMP CJK + surrogate pair without duplication
+                //     - Spurious WM_IME_COMPOSITION(0) / WM_IME_ENDCOMPOSITION when not composing preserves selection
                 //     - VK_PROCESSKEY (0xE5) filtered out of Compose KeyEvents
                 //     - Cleanly dissociated again when focus leaves BasicTextField
                 val imeOffBefore = !Win32TestBridge.immHasContext(hwnd)
+                pwFocusRequester.requestFocus()
+                withTimeout(5_000L) { pwFocusedDeferred.await() }
+                awaitQueuedUiTurn()
+                val pwImmOff = !Win32TestBridge.immHasContext(hwnd)
+
                 imeFocusRequester.requestFocus()
                 withTimeout(5_000L) { imeFocusedDeferred.await() }
                 awaitQueuedUiTurn()
                 val imeOnFocused = Win32TestBridge.immHasContext(hwnd)
                 val compPos = Win32TestBridge.immGetCompositionPos(hwnd)
                 val candForm = Win32TestBridge.immGetCandidateForm(hwnd)
+
+                // Standalone WM_IME_CHAR fallback: BMP CJK '漢' (U+6F22) + CJK Ext B surrogate pair (U+20000)
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_IME_CHAR, 0x6F22L, 1L)
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_IME_CHAR, 0xD840L, 1L)
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_IME_CHAR, 0xDC00L, 1L)
+                awaitQueuedUiTurn()
+                val expectedImeCharText = "漢\uD840\uDC00"
+                val imeCharOk = imeFieldState.text.toString() == expectedImeCharText
+
+                // Select '漢' (no composition active) and deliver spurious cancel/end -> selection must stay intact
+                imeFieldState.edit { selection = TextRange(0, 1) }
+                awaitQueuedUiTurn()
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_IME_COMPOSITION, 0L, 0L)
+                Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_IME_ENDCOMPOSITION, 0L, 0L)
+                awaitQueuedUiTurn()
+                val selPreserved = imeFieldState.text.toString() == expectedImeCharText &&
+                    imeFieldState.selection == TextRange(0, 1)
+
                 // Verify VK_PROCESSKEY is not leaked into Compose onKeyEvent
                 Win32TestBridge.sendMessage(hwnd, Win32TestBridge.WM_KEYDOWN, 0xE5L /* VK_PROCESSKEY */, 1L)
                 awaitQueuedUiTurn()
@@ -1191,11 +1222,13 @@ private fun runM3PlezyFeaturesVerification() {
                     candForm.first != 0 && compPos.first >= 40 && compPos.second >= 180 &&
                     candForm.second >= 40 && candForm.third >= 180
                 imeWin32Summary.set(
-                    "offBefore=$imeOffBefore onFocus=$imeOnFocused compPos=$compPos cand=$candForm " +
+                    "offBefore=$imeOffBefore pwOff=$pwImmOff onFocus=$imeOnFocused compPos=$compPos cand=$candForm " +
+                        "imeCharOk=$imeCharOk(len=${imeFieldState.text.length}) selPreserved=$selPreserved " +
                         "vkProcessFiltered=${!vkProcessKeyLeaked.get()} offAfter=$imeOffAfter"
                 )
                 imeWin32Ok.set(
-                    imeOffBefore && imeOnFocused && candPositioned && !vkProcessKeyLeaked.get() && imeOffAfter
+                    imeOffBefore && pwImmOff && imeOnFocused && candPositioned &&
+                        imeCharOk && selPreserved && !vkProcessKeyLeaked.get() && imeOffAfter
                 )
             } finally {
                 closingForTestEnd.set(true)
@@ -1295,20 +1328,32 @@ private fun runM3PlezyFeaturesVerification() {
                         style = TextStyle(color = Color.White, fontSize = 14.sp),
                     )
                     Box(modifier = Modifier.padding(start = 40.dp, top = 180.dp)) {
-                        BasicTextField(
-                            state = imeFieldState,
-                            textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(imeFocusRequester)
-                                .onFocusChanged { st ->
-                                    if (st.isFocused) {
-                                        imeFocusedDeferred.complete(Unit)
-                                    } else if (imeFocusedDeferred.isCompleted) {
-                                        imeBlurredDeferred.complete(Unit)
-                                    }
-                                },
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BasicSecureTextField(
+                                state = pwFieldState,
+                                textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(pwFocusRequester)
+                                    .onFocusChanged { st ->
+                                        if (st.isFocused) pwFocusedDeferred.complete(Unit)
+                                    },
+                            )
+                            BasicTextField(
+                                state = imeFieldState,
+                                textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(imeFocusRequester)
+                                    .onFocusChanged { st ->
+                                        if (st.isFocused) {
+                                            imeFocusedDeferred.complete(Unit)
+                                        } else if (imeFocusedDeferred.isCompleted) {
+                                            imeBlurredDeferred.complete(Unit)
+                                        }
+                                    },
+                            )
+                        }
                     }
                 }
             }
@@ -1349,9 +1394,16 @@ private fun runM3PlezyFeaturesVerification() {
         Box(Modifier.fillMaxSize().background(Color(0xFF142434)))
     }
 
-    // 10. Oversized saved window on a disconnected monitor restores at the window's default origin
+    // 10. Oversized saved window on a disconnected monitor restores at the window's default workspace origin
+    //     (screen origin minus primary monitor work-area offset, handling top/left taskbars cleanly)
     //     with the saved size completely unchanged (never shrunk to the active monitor work area!).
-    val (workW, workH, maxTrackW, maxTrackH) = Win32TestBridge.primaryWorkAreaAndMaxTrack()
+    val primaryMetrics = Win32TestBridge.primaryWorkAreaAndMaxTrack()
+    val workW = primaryMetrics[0]
+    val workH = primaryMetrics[1]
+    val maxTrackW = primaryMetrics[2]
+    val maxTrackH = primaryMetrics[3]
+    val workOffX = primaryMetrics[4]
+    val workOffY = primaryMetrics[5]
     val oversizedReqW = (workW + 12).coerceAtMost(maxTrackW)
     val oversizedReqH = (workH + 24).coerceAtMost(maxTrackH)
     check(oversizedReqW > workW && oversizedReqH > workH) {
@@ -1382,7 +1434,9 @@ private fun runM3PlezyFeaturesVerification() {
         Box(Modifier.fillMaxSize().background(Color(0xFF142434)))
     }
     val oversized = checkNotNull(oversizedCaptured.get()) { "M3-6 failed: oversized disconnected placement was not captured" }
-    val oversizedOk = oversized.x == 96 && oversized.y == 72 &&
+    val expectedWsX = 96 - workOffX
+    val expectedWsY = 72 - workOffY
+    val oversizedOk = oversized.x == expectedWsX && oversized.y == expectedWsY &&
         oversized.width == oversizedReqW && oversized.height == oversizedReqH &&
         oversized.width > workW && oversized.height > workH &&
         oversized.mode == WindowPlacementMode.Normal

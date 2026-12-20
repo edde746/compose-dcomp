@@ -32,26 +32,19 @@ import org.junit.jupiter.api.Test
 @OptIn(ExperimentalComposeUiApi::class)
 class NativeImeControllerTest {
 
-    private class FakeImeBackend : NativeImeBackend {
-        val enabledCalls = mutableListOf<Pair<Boolean, Int>>()
-        val cursorRects = mutableListOf<List<Int>>()
-        val surroundingCalls = mutableListOf<SurroundingSnippet>()
-        var resetCount = 0
+    private class FakeImeBackend(
+        private val onResetHook: ((Long) -> Unit)? = null,
+    ) : NativeImeBackend {
+        val stateCalls = mutableListOf<NativeImeStateData>()
+        val resetSessionIds = mutableListOf<Long>()
 
-        override fun setImeEnabled(enabled: Boolean, purpose: Int) {
-            enabledCalls.add(enabled to purpose)
+        override fun setImeState(state: NativeImeStateData) {
+            stateCalls.add(state)
         }
 
-        override fun setImeCursorRect(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int) {
-            cursorRects.add(listOf(xPx, yPx, widthPx, heightPx))
-        }
-
-        override fun resetIme() {
-            resetCount++
-        }
-
-        override fun setImeSurroundingText(text: String, cursorUtf16: Int, anchorUtf16: Int) {
-            surroundingCalls.add(SurroundingSnippet(text, cursorUtf16, anchorUtf16))
+        override fun resetIme(sessionId: Long) {
+            resetSessionIds.add(sessionId)
+            onResetHook?.invoke(sessionId)
         }
     }
 
@@ -61,29 +54,59 @@ class NativeImeControllerTest {
         initialSelection: TextRange = TextRange(initialText.length),
         override val imeOptions: ImeOptions = ImeOptions.Default,
         initialRect: Rect = Rect(120f, 80f, 122f, 104f),
+        private val forbidTextRead: Boolean = false,
     ) : PlatformTextInputMethodRequest {
         private var textState by mutableStateOf(initialText)
         private var selectionState by mutableStateOf(initialSelection)
         private var compositionState by mutableStateOf<TextRange?>(null)
         var focusedRect by mutableStateOf(initialRect)
 
+        var textReadCount = 0
+        var editBatchCount = 0
+        var setComposingTextCallCount = 0
+
         val text: String get() = textState
         val selection: TextRange get() = selectionState
         val composition: TextRange? get() = compositionState
 
-        fun clearCompositionExternally() {
+        fun clearCompositionExternally(moveCaretTo: Int? = null) {
             compositionState = null
+            if (moveCaretTo != null) {
+                selectionState = TextRange(moveCaretTo, moveCaretTo)
+            }
+            Snapshot.sendApplyNotifications()
+        }
+
+        fun setSelectionExternally(range: TextRange) {
+            selectionState = range
             Snapshot.sendApplyNotifications()
         }
 
         private val editorStateImpl = object : TextEditorState {
             override val selection: TextRange get() = selectionState
             override val composition: TextRange? get() = compositionState
-            override val text: String get() = textState
-            override val length: Int get() = textState.length
-            override fun get(index: Int): Char = textState[index]
-            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
-                textState.subSequence(startIndex, endIndex)
+            override val text: String
+                get() {
+                    textReadCount++
+                    if (forbidTextRead) error("Secure password field plaintext must never be read by IME controller")
+                    return textState
+                }
+            override val length: Int
+                get() {
+                    textReadCount++
+                    if (forbidTextRead) error("Secure password field length must never be read by IME controller")
+                    return textState.length
+                }
+            override fun get(index: Int): Char {
+                textReadCount++
+                if (forbidTextRead) error("Secure password field char must never be read by IME controller")
+                return textState[index]
+            }
+            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+                textReadCount++
+                if (forbidTextRead) error("Secure password field subSequence must never be read by IME controller")
+                return textState.subSequence(startIndex, endIndex)
+            }
         }
 
         @Deprecated("Legacy")
@@ -99,6 +122,7 @@ class NativeImeControllerTest {
         override val unclippedTextOffsetInRoot: () -> Offset? = { focusedRect.topLeft }
 
         override val editText: (TextEditingScope.() -> Unit) -> Unit = { block ->
+            editBatchCount++
             val sb = StringBuilder(textState)
             var selStart = selectionState.start
             var selEnd = selectionState.end
@@ -138,8 +162,8 @@ class NativeImeControllerTest {
                     if (sMin > beforePos) {
                         val removed = sMin - beforePos
                         sb.delete(beforePos, sMin)
-                        selStart = beforePos
-                        selEnd = (sMax - removed).coerceIn(0, sb.length)
+                        selStart = (selStart - removed).coerceIn(0, sb.length)
+                        selEnd = (selEnd - removed).coerceIn(0, sb.length)
                     }
                     comp = null
                 }
@@ -166,6 +190,7 @@ class NativeImeControllerTest {
                 }
 
                 override fun setComposingText(text: CharSequence, newCursorPosition: Int) {
+                    setComposingTextCallCount++
                     val str = text.toString()
                     val start = comp?.min ?: minOf(selStart, selEnd)
                     val end = comp?.max ?: maxOf(selStart, selEnd)
@@ -189,103 +214,341 @@ class NativeImeControllerTest {
         }
     }
 
+    private fun preeditUpdate(
+        sid: Long,
+        text: String,
+        cStart: Int = text.length,
+        cEnd: Int = cStart,
+    ) = NativeImeUpdateData(
+        flags = DcompAbi.IME_FLAG_PREEDIT or (if (cStart >= 0) DcompAbi.IME_FLAG_PREEDIT_CURSOR else 0),
+        sessionId = sid,
+        commitText = "",
+        preeditText = text,
+        deleteBeforeU16 = 0,
+        deleteAfterU16 = 0,
+        preeditCursorStart = cStart,
+        preeditCursorEnd = cEnd,
+    )
+
+    private fun commitUpdate(sid: Long, text: String) = NativeImeUpdateData(
+        flags = DcompAbi.IME_FLAG_COMMIT,
+        sessionId = sid,
+        commitText = text,
+        preeditText = "",
+        deleteBeforeU16 = 0,
+        deleteAfterU16 = 0,
+        preeditCursorStart = -1,
+        preeditCursorEnd = -1,
+    )
+
+    private fun clearUpdate(sid: Long) = NativeImeUpdateData(
+        flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT,
+        sessionId = sid,
+        commitText = "",
+        preeditText = "",
+        deleteBeforeU16 = 0,
+        deleteAfterU16 = 0,
+        preeditCursorStart = -1,
+        preeditCursorEnd = -1,
+    )
+
     @Test
-    fun `modern TextField2 handles Chinese Japanese Korean CJK composition commit and cancel cleanly`() = runBlocking {
+    fun `modern TextField2 handles atomic multi-event CJK composition commit cancel and cursor-only update`() = runBlocking {
         val backend = FakeImeBackend()
         var dirtyCount = 0
         val controller = NativeImeController(backend, onCompositionDirty = { dirtyCount++ })
-        val field = FakeModernField(initialText = "Hi ")
+        val field = FakeModernField(initialText = "a漢b", initialSelection = TextRange(2, 2))
 
         val job = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(field) }
         try {
             yield()
             assertTrue(controller.isSessionActive)
-            assertEquals(listOf(true to DcompAbi.IME_PURPOSE_NORMAL), backend.enabledCalls)
-            assertEquals(listOf(listOf(120, 80, 2, 24)), backend.cursorRects)
+            val sid = controller.currentSessionId
+            assertTrue(sid > 0L)
+            // Initial enable sends complete initial state (rect + surrounding) in ONE call
+            assertEquals(1, backend.stateCalls.size)
+            val init = backend.stateCalls[0]
+            assertTrue(init.enabled && init.hasCursorRect && init.hasSurrounding && !init.fromIme)
+            assertEquals("a漢b", init.surroundingText)
+            assertEquals(2, init.surroundingCursor)
+            assertEquals(2, init.surroundingAnchor)
 
-            // 1. Chinese Pinyin preedit -> candidate update -> commit -> trailing WM_IME_ENDCOMPOSITION must NOT erase commit
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "ni'hao", 6, 6)
-            assertEquals("Hi ni'hao", field.text)
-            assertEquals(TextRange(3, 9), field.composition)
+            // 1. Preedit "か" inserted at caret 2 -> text "a漢かb", but collapsed surrounding stays "a漢b"@2:2 (no spam!)
+            val callsBeforePreedit = backend.stateCalls.size
+            controller.onNativeImeUpdate(preeditUpdate(sid, "か", 1, 1))
+            assertEquals("a漢かb", field.text)
+            assertEquals(TextRange(2, 3), field.composition)
+            assertEquals(callsBeforePreedit, backend.stateCalls.size)
 
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "你好", 2, 2)
-            assertEquals("Hi 你好", field.text)
-            assertEquals(TextRange(3, 5), field.composition)
-
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_COMMIT, "你好世界", -1, -1)
-            assertEquals("Hi 你好世界", field.text)
-            assertNull(field.composition)
-            assertEquals(TextRange(7, 7), field.selection)
-
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_END, "", -1, -1)
-            assertEquals("Hi 你好世界", field.text)
-
-            // 2. Japanese multi-clause preedit with mid-preedit caret + simultaneous clause commit & remaining preedit
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "にほんご", 2, 2)
-            assertEquals("Hi 你好世界にほんご", field.text)
-            assertEquals(TextRange(7, 11), field.composition)
-            assertEquals(TextRange(9, 9), field.selection)
-
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_COMMIT, "日本", -1, -1)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "ご", 1, 1)
-            assertEquals("Hi 你好世界日本ご", field.text)
-            assertEquals(TextRange(9, 10), field.composition)
-
-            // 3. Cancel uncommitted preedit via direct END (e.g. Escape / focus leave)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_END, "", -1, -1)
-            assertEquals("Hi 你好世界日本", field.text)
-            assertNull(field.composition)
-
-            // 4. Korean Hangul jamo -> syllable -> empty preedit cancel -> commit
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "ㅎ", 1, 1)
-            assertEquals("Hi 你好世界日本ㅎ", field.text)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "한", 1, 1)
-            assertEquals("Hi 你好世界日本한", field.text)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "", -1, -1)
-            assertEquals("Hi 你好世界日本", field.text)
-            assertNull(field.composition)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_COMMIT, "한글", -1, -1)
-            assertEquals("Hi 你好世界日本한글", field.text)
-
-            // 5. Supplementary CJK Extension B surrogate pair + DELETE_SURROUND
-            val extB = "\uD840\uDC00" // U+20000 (2 UTF-16 code units, 1 code point)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_COMMIT, extB, -1, -1)
-            assertEquals("Hi 你好世界日本한글$extB", field.text)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_DELETE_SURROUND, "", 2, 0)
-            assertEquals("Hi 你好世界日本한글", field.text)
-
-            // 6. Cursor rect move forwards updated rect; identical rect is deduplicated
-            field.focusedRect = Rect(200f, 140f, 202f, 168f)
-            Snapshot.sendApplyNotifications()
+            // 2. Atomic multi-event batch: CLEAR_PREEDIT + DELETE_SURROUND(before=1:'漢') + COMMIT("字") + PREEDIT("ねご", cur=1)
+            val batchesBefore = field.editBatchCount
+            controller.onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT or
+                        DcompAbi.IME_FLAG_DELETE_SURROUND or
+                        DcompAbi.IME_FLAG_COMMIT or
+                        DcompAbi.IME_FLAG_PREEDIT or
+                        DcompAbi.IME_FLAG_PREEDIT_CURSOR,
+                    sessionId = sid,
+                    commitText = "字",
+                    preeditText = "ねご",
+                    deleteBeforeU16 = 1,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = 1,
+                    preeditCursorEnd = 1,
+                )
+            )
+            // Must apply in ONE single atomic editText call, then publish ONCE with fromIme = true and collapsed preedit
+            assertEquals(batchesBefore + 1, field.editBatchCount)
+            assertEquals("a字ねごb", field.text)
+            assertEquals(TextRange(2, 4), field.composition)
+            assertEquals(TextRange(3, 3), field.selection)
+            val published = backend.stateCalls.last()
+            assertTrue(published.hasSurrounding && published.fromIme)
+            assertEquals("a字b", published.surroundingText)
+            assertEquals(2, published.surroundingCursor)
+            assertEquals(2, published.surroundingAnchor)
+            // Snapshot collector firing asynchronously must NOT emit a duplicate OTHER publish!
+            val countAfterBatch = backend.stateCalls.size
             yield()
-            assertEquals(listOf(200, 140, 2, 28), backend.cursorRects.last())
+            assertEquals(countAfterBatch, backend.stateCalls.size)
 
-            // 7. External composition clear resets OS IME (while internal IME edits did not!)
-            assertEquals(0, backend.resetCount)
-            controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "かな", 2, 2)
+            // 3. Cursor-only GCS_CURSORPOS update moves inline caret inside "ねご" WITHOUT calling setComposingText
+            val setCompBefore = field.setComposingTextCallCount
+            controller.onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_PREEDIT_CURSOR,
+                    sessionId = sid,
+                    commitText = "",
+                    preeditText = "",
+                    deleteBeforeU16 = 0,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = 0,
+                    preeditCursorEnd = 0,
+                )
+            )
+            assertEquals(setCompBefore, field.setComposingTextCallCount)
+            assertEquals("a字ねごb", field.text)
+            assertEquals(TextRange(2, 4), field.composition)
+            assertEquals(TextRange(2, 2), field.selection)
+
+            // 4. Cancel composition -> removes "ねご", leaves "a字b", composition=null
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            assertEquals("a字b", field.text)
+            assertNull(field.composition)
+            assertEquals(TextRange(2, 2), field.selection)
+
+            // 5. Spurious empty preedit & CLEAR_PREEDIT when NOT composing must NOT delete a normal selection!
+            field.setSelectionExternally(TextRange(1, 2)) // select "字"
             yield()
-            assertEquals(0, backend.resetCount)
-            field.clearCompositionExternally()
-            yield()
-            assertEquals(1, backend.resetCount)
+            controller.onNativeImeUpdate(preeditUpdate(sid, "", -1, -1))
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            assertEquals("a字b", field.text)
+            assertEquals(TextRange(1, 2), field.selection)
+
+            // 6. a[字]b with selection [1, 2]: DELETE_SURROUND(before=1:'a') + COMMIT("新") -> "新b"
+            controller.onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_DELETE_SURROUND or DcompAbi.IME_FLAG_COMMIT,
+                    sessionId = sid,
+                    commitText = "新",
+                    preeditText = "",
+                    deleteBeforeU16 = 1,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = -1,
+                    preeditCursorEnd = -1,
+                )
+            )
+            assertEquals("新b", field.text)
+            assertEquals(TextRange(1, 1), field.selection)
+
+            // 7. Supplementary CJK Ext B surrogate pair + DELETE_SURROUND(2 UTF-16 units = 1 code point)
+            val extB = "\uD840\uDC00"
+            controller.onNativeImeUpdate(commitUpdate(sid, extB))
+            assertEquals("新${extB}b", field.text)
+            controller.onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_DELETE_SURROUND,
+                    sessionId = sid,
+                    commitText = "",
+                    preeditText = "",
+                    deleteBeforeU16 = 2,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = -1,
+                    preeditCursorEnd = -1,
+                )
+            )
+            assertEquals("新b", field.text)
             assertTrue(dirtyCount > 0)
         } finally {
             job.cancelAndJoin()
         }
 
         assertFalse(controller.isSessionActive)
-        assertEquals(false to DcompAbi.IME_PURPOSE_NORMAL, backend.enabledCalls.last())
+        assertFalse(backend.stateCalls.last().enabled)
     }
 
     @Test
-    fun `legacy PlatformTextInputService handles CJK composition commit cancel and delete surrounding`() {
+    fun `password fields never read cache or export plaintext and cleanly transition to ordinary fields`() = runBlocking {
+        val backend = FakeImeBackend()
+        val controller = NativeImeController(backend)
+
+        // Password field with strict read-tripwire
+        val pwField = FakeModernField(
+            initialText = "TopSecretPassword!42",
+            imeOptions = ImeOptions(keyboardType = KeyboardType.Password),
+            forbidTextRead = true,
+        )
+        val pwJob = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(pwField) }
+        try {
+            yield()
+            assertEquals(0, pwField.textReadCount)
+            assertEquals(1, backend.stateCalls.size)
+            assertEquals(DcompAbi.IME_PURPOSE_PASSWORD, backend.stateCalls[0].purpose)
+            assertFalse(backend.stateCalls[0].hasSurrounding)
+            assertEquals("", backend.stateCalls[0].surroundingText)
+        } finally {
+            pwJob.cancelAndJoin()
+        }
+        assertEquals(0, pwField.textReadCount)
+
+        // NumberPassword field with strict read-tripwire
+        val pinField = FakeModernField(
+            initialText = "847291",
+            imeOptions = ImeOptions(keyboardType = KeyboardType.NumberPassword),
+            forbidTextRead = true,
+        )
+        val pinJob = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(pinField) }
+        try {
+            yield()
+            assertEquals(0, pinField.textReadCount)
+            assertEquals(DcompAbi.IME_PURPOSE_PASSWORD, backend.stateCalls.last().purpose)
+            assertFalse(backend.stateCalls.last().hasSurrounding)
+        } finally {
+            pinJob.cancelAndJoin()
+        }
+        assertEquals(0, pinField.textReadCount)
+
+        // Transition to an ordinary field: must only export ordinary field's own text
+        val ordinaryField = FakeModernField(initialText = "hello world")
+        val ordJob = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(ordinaryField) }
+        try {
+            yield()
+            val last = backend.stateCalls.last()
+            assertTrue(last.enabled && last.hasSurrounding)
+            assertEquals(DcompAbi.IME_PURPOSE_NORMAL, last.purpose)
+            assertEquals("hello world", last.surroundingText)
+            assertTrue(backend.stateCalls.none { it.surroundingText.contains("Secret") || it.surroundingText.contains("847291") })
+        } finally {
+            ordJob.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `stale input-method session batches are dropped on editor switch`() = runBlocking {
+        val backend = FakeImeBackend()
+        val controller = NativeImeController(backend)
+
+        val field1 = FakeModernField(initialText = "one")
+        val job1 = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(field1) }
+        val sid1 = controller.currentSessionId
+        controller.onNativeImeUpdate(preeditUpdate(sid1, "か", 1, 1))
+        assertEquals("oneか", field1.text)
+        job1.cancelAndJoin()
+
+        val field2 = FakeModernField(initialText = "two")
+        val job2 = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(field2) }
+        try {
+            yield()
+            val sid2 = controller.currentSessionId
+            assertTrue(sid2 > sid1)
+
+            // Late commit & preedit stamped with earlier session ID (or 0) must be dropped!
+            controller.onNativeImeUpdate(commitUpdate(sid1, "STALE"))
+            controller.onNativeImeUpdate(preeditUpdate(sid1, "STALE_PRE", 1, 1))
+            controller.onNativeImeUpdate(commitUpdate(0L, "ZERO_SID"))
+            assertEquals("two", field2.text)
+            assertNull(field2.composition)
+
+            // Valid batch stamped with sid2 applies cleanly
+            controller.onNativeImeUpdate(commitUpdate(sid2, "!"))
+            assertEquals("two!", field2.text)
+        } finally {
+            job2.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `Windows external composition end triggers reset without duplicating committed text`() = runBlocking {
+        // Simulate Windows bug regression: Compose ends composition externally -> controller calls
+        // resetIme(sid). With CPS_CANCEL + callback suppression, native does NOT emit GCS_RESULTSTR.
+        // Also verify normal COMMIT + trailing CLEAR_PREEDIT never calls resetIme or duplicates text.
+        var lateResultDelivered = false
+        lateinit var controller: NativeImeController
+        val backend = FakeImeBackend(onResetHook = { resetSid ->
+            // Verify reset targets the exact active session and that no commit is re-emitted
+            assertEquals(controller.currentSessionId, resetSid)
+            // Even if a stale session somehow fired a late commit, it cannot duplicate
+            controller.onNativeImeUpdate(commitUpdate(resetSid - 1L, "漢字"))
+            lateResultDelivered = true
+        })
+        controller = NativeImeController(backend)
+        val field = FakeModernField(initialText = "Hi ")
+
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(field) }
+        try {
+            yield()
+            val sid = controller.currentSessionId
+            // Normal IME commit + trailing WM_IME_ENDCOMPOSITION -> no reset, inserted once
+            controller.onNativeImeUpdate(preeditUpdate(sid, "かんじ", 3, 3))
+            controller.onNativeImeUpdate(commitUpdate(sid, "漢字"))
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            yield()
+            assertEquals("Hi 漢字", field.text)
+            assertTrue(backend.resetSessionIds.isEmpty())
+
+            // External composition clear while composing (e.g. user clicked elsewhere in TextField):
+            // Compose keeps "か" and clears composition -> resetIme(sid) cancels OS IME without re-inserting "か"
+            controller.onNativeImeUpdate(preeditUpdate(sid, "か", 1, 1))
+            yield()
+            assertEquals("Hi 漢字か", field.text)
+            field.clearCompositionExternally(moveCaretTo = 0)
+            yield()
+            assertTrue(lateResultDelivered)
+            assertEquals(listOf(sid), backend.resetSessionIds)
+            assertEquals("Hi 漢字か", field.text)
+            assertEquals(TextRange(0, 0), field.selection)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `legacy PlatformTextInputService shares atomic edit logic cursor-only move and password isolation`() {
         val backend = FakeImeBackend()
         val controller = NativeImeController(backend)
         val processor = EditProcessor()
-        var currentValue = TextFieldValue("A", TextRange(1))
+
+        // 1. Legacy password field never exports plaintext
+        val pwValue = TextFieldValue("LegacySecret99", TextRange(14))
+        controller.legacyTextInputService.startInput(
+            value = pwValue,
+            imeOptions = ImeOptions(keyboardType = KeyboardType.Password),
+            onEditCommand = {},
+            onImeActionPerformed = {},
+        )
+        assertEquals(DcompAbi.IME_PURPOSE_PASSWORD, backend.stateCalls.last().purpose)
+        assertFalse(backend.stateCalls.last().hasSurrounding)
+        assertEquals("", backend.stateCalls.last().surroundingText)
+        controller.legacyTextInputService.stopInput()
+
+        // 2. Ordinary legacy field with atomic multi-event batch, cursor-only update, and selection safety
+        var currentValue = TextFieldValue("a漢b", TextRange(2))
         processor.reset(currentValue, null)
+        var editBatchCount = 0
 
         fun applyCommands(cmds: List<EditCommand>) {
+            editBatchCount++
             currentValue = processor.apply(cmds)
             controller.legacyTextInputService.updateState(null, currentValue)
         }
@@ -296,37 +559,83 @@ class NativeImeControllerTest {
             onEditCommand = ::applyCommands,
             onImeActionPerformed = {},
         )
-        assertEquals(listOf(true to DcompAbi.IME_PURPOSE_NORMAL), backend.enabledCalls)
+        val sid = controller.currentSessionId
+        assertEquals("a漢b", backend.stateCalls.last().surroundingText)
 
         controller.legacyTextInputService.notifyFocusedRect(Rect(50f, 60f, 52f, 84f))
-        assertEquals(listOf(listOf(50, 60, 2, 24)), backend.cursorRects)
+        assertTrue(backend.stateCalls.last().hasCursorRect)
 
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "かんじ", 2, 2)
-        assertEquals("Aかんじ", currentValue.text)
-        assertEquals(TextRange(1, 4), currentValue.composition)
+        // Preedit + atomic clear/delete/commit/preedit
+        controller.onNativeImeUpdate(preeditUpdate(sid, "か", 1, 1))
+        assertEquals("a漢かb", currentValue.text)
+
+        val batchesBefore = editBatchCount
+        controller.onNativeImeUpdate(
+            NativeImeUpdateData(
+                flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT or
+                    DcompAbi.IME_FLAG_DELETE_SURROUND or
+                    DcompAbi.IME_FLAG_COMMIT or
+                    DcompAbi.IME_FLAG_PREEDIT or
+                    DcompAbi.IME_FLAG_PREEDIT_CURSOR,
+                sessionId = sid,
+                commitText = "字",
+                preeditText = "てすと",
+                deleteBeforeU16 = 1,
+                deleteAfterU16 = 0,
+                preeditCursorStart = 2,
+                preeditCursorEnd = 2,
+            )
+        )
+        assertEquals(batchesBefore + 1, editBatchCount)
+        assertEquals("a字てすとb", currentValue.text)
+        assertEquals(TextRange(2, 5), currentValue.composition)
+        assertEquals(TextRange(4, 4), currentValue.selection)
+        assertTrue(backend.stateCalls.last().fromIme)
+        assertEquals("a字b", backend.stateCalls.last().surroundingText)
+
+        // Cursor-only update moves caret inside "てすと" without replacing text
+        controller.onNativeImeUpdate(
+            NativeImeUpdateData(
+                flags = DcompAbi.IME_FLAG_PREEDIT_CURSOR,
+                sessionId = sid,
+                commitText = "",
+                preeditText = "",
+                deleteBeforeU16 = 0,
+                deleteAfterU16 = 0,
+                preeditCursorStart = 1,
+                preeditCursorEnd = 1,
+            )
+        )
+        assertEquals("a字てすとb", currentValue.text)
+        assertEquals(TextRange(2, 5), currentValue.composition)
         assertEquals(TextRange(3, 3), currentValue.selection)
 
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_COMMIT, "漢字", -1, -1)
-        assertEquals("A漢字", currentValue.text)
+        // Cancel composition, then verify spurious empty preedit preserves a normal selection
+        controller.onNativeImeUpdate(clearUpdate(sid))
+        assertEquals("a字b", currentValue.text)
         assertNull(currentValue.composition)
 
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_END, "", -1, -1)
-        assertEquals("A漢字", currentValue.text)
-
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_PREEDIT, "てすと", 3, 3)
-        assertEquals("A漢字てすと", currentValue.text)
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_END, "", -1, -1)
-        assertEquals("A漢字", currentValue.text)
-
-        controller.onNativeImeEvent(DcompAbi.IME_EVENT_DELETE_SURROUND, "", 1, 0)
-        assertEquals("A漢", currentValue.text)
+        currentValue = TextFieldValue("a字b", TextRange(1, 2))
+        processor.reset(currentValue, null)
+        controller.legacyTextInputService.updateState(null, currentValue)
+        controller.onNativeImeUpdate(preeditUpdate(sid, "", -1, -1))
+        assertEquals("a字b", currentValue.text)
+        assertEquals(TextRange(1, 2), currentValue.selection)
 
         controller.legacyTextInputService.stopInput()
-        assertEquals(false to DcompAbi.IME_PURPOSE_NORMAL, backend.enabledCalls.last())
+        assertFalse(backend.stateCalls.last().enabled)
+        assertTrue(backend.stateCalls.none { it.surroundingText.contains("LegacySecret") })
     }
 
     @Test
-    fun `password keyboard type maps to IME_PURPOSE_PASSWORD and surrounding snippet never splits surrogate pairs`() {
+    fun `extractSurroundingSnippet collapses active composition and preserves surrogate boundaries`() {
+        val collapsed = extractSurroundingSnippet(
+            fullText = "a漢かb",
+            selection = TextRange(3, 3),
+            composition = TextRange(2, 3),
+        )
+        assertEquals(SurroundingSnippet("a漢b", 2, 2), collapsed)
+
         assertEquals(DcompAbi.IME_PURPOSE_PASSWORD, mapImePurpose(ImeOptions(keyboardType = KeyboardType.Password)))
         assertEquals(DcompAbi.IME_PURPOSE_PASSWORD, mapImePurpose(ImeOptions(keyboardType = KeyboardType.NumberPassword)))
         assertEquals(DcompAbi.IME_PURPOSE_NUMBER, mapImePurpose(ImeOptions(keyboardType = KeyboardType.Number)))
@@ -336,7 +645,7 @@ class NativeImeControllerTest {
 
         val extB = "\uD840\uDC00"
         val big = extB.repeat(100)
-        val snippet = extractSurroundingSnippet(big, TextRange(100, 100), maxHalfChars = 5)
+        val snippet = extractSurroundingSnippet(big, TextRange(100, 100), composition = null, maxHalfChars = 5)
         assertFalse(Character.isLowSurrogate(snippet.text.first()))
         assertFalse(Character.isHighSurrogate(snippet.text.last()))
         assertEquals(0, snippet.text.length % 2)

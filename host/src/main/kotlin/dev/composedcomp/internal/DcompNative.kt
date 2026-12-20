@@ -1,0 +1,721 @@
+package dev.composedcomp.internal
+
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
+import java.lang.foreign.MemoryLayout
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.StructLayout
+import java.lang.foreign.SymbolLookup
+import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
+
+internal object DcompAbi {
+    const val ABI_VERSION: Int = 1
+
+    const val OK: Int = 0
+    const val ERR_INVALID_ARG: Int = 1
+    const val ERR_ABI_MISMATCH: Int = 2
+    const val ERR_WIN32: Int = 3
+    const val ERR_D3D12: Int = 4
+    const val ERR_DXGI: Int = 5
+    const val ERR_DCOMP: Int = 6
+    const val ERR_DEVICE_LOST: Int = 7
+    const val ERR_OUT_OF_MEMORY: Int = 8
+    const val ERR_BUFFER_TOO_SMALL: Int = 9
+    const val ERR_NOT_FOUND: Int = 10
+
+    const val INIT_FLAG_DEBUG_LAYER: Int = 0x1
+    const val INIT_FLAG_PREFER_WARP: Int = 0x2
+
+    const val MOD_SHIFT: Int = 0x0001
+    const val MOD_CTRL: Int = 0x0002
+    const val MOD_ALT: Int = 0x0004
+    const val MOD_META: Int = 0x0008
+    const val MOD_ALT_GRAPH: Int = 0x0010
+    const val MOD_CAPS_LOCK: Int = 0x0020
+    const val MOD_NUM_LOCK: Int = 0x0040
+    const val MOD_SCROLL_LOCK: Int = 0x0080
+
+    const val BTN_PRIMARY: Int = 0x0001
+    const val BTN_SECONDARY: Int = 0x0002
+    const val BTN_TERTIARY: Int = 0x0004
+    const val BTN_BACK: Int = 0x0008
+    const val BTN_FORWARD: Int = 0x0010
+
+    const val MOUSE_BUTTON_PRIMARY: Int = 0
+    const val MOUSE_BUTTON_SECONDARY: Int = 1
+    const val MOUSE_BUTTON_TERTIARY: Int = 2
+    const val MOUSE_BUTTON_BACK: Int = 3
+    const val MOUSE_BUTTON_FORWARD: Int = 4
+
+    const val PLACEMENT_NORMAL: Int = 0
+    const val PLACEMENT_MINIMIZED: Int = 1
+    const val PLACEMENT_MAXIMIZED: Int = 2
+    const val PLACEMENT_FULLSCREEN: Int = 3
+
+    const val EVENT_NONE: Int = 0
+    const val EVENT_CLOSE_REQUESTED: Int = 1
+    const val EVENT_RESIZED: Int = 2
+    const val EVENT_DPI_CHANGED: Int = 3
+    const val EVENT_FOCUS_CHANGED: Int = 4
+    const val EVENT_STATE_CHANGED: Int = 5
+    const val EVENT_THEME_CHANGED: Int = 6
+    const val EVENT_MOUSE_MOVE: Int = 10
+    const val EVENT_MOUSE_LEAVE: Int = 11
+    const val EVENT_MOUSE_BUTTON: Int = 12
+    const val EVENT_MOUSE_WHEEL: Int = 13
+    const val EVENT_KEY: Int = 14
+    const val EVENT_CHAR: Int = 15
+    const val EVENT_POINTER_TOUCH: Int = 16
+    const val EVENT_POINTER_CANCEL: Int = 17
+    const val EVENT_WAKE: Int = 20
+    const val EVENT_ENTER_SIZE_MOVE: Int = 21
+    const val EVENT_EXIT_SIZE_MOVE: Int = 22
+
+    const val PLANE_UNDERLAY: Int = 0
+    const val PLANE_OVERLAY: Int = 1
+
+    val EVENT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("type"),
+        ValueLayout.JAVA_INT.withName("modifiers"),
+        ValueLayout.JAVA_INT.withName("buttons_mask"),
+        ValueLayout.JAVA_INT.withName("i0"),
+        ValueLayout.JAVA_INT.withName("i1"),
+        ValueLayout.JAVA_INT.withName("i2"),
+        ValueLayout.JAVA_INT.withName("i3"),
+        ValueLayout.JAVA_INT.withName("flags"),
+        ValueLayout.JAVA_FLOAT.withName("f0"),
+        ValueLayout.JAVA_FLOAT.withName("f1"),
+        ValueLayout.JAVA_FLOAT.withName("f2"),
+        ValueLayout.JAVA_FLOAT.withName("f3"),
+        ValueLayout.JAVA_LONG.withName("timestamp_ms"),
+        ValueLayout.JAVA_LONG.withName("reserved"),
+    )
+
+    val WINDOW_CONFIG_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("width_dp"),
+        ValueLayout.JAVA_INT.withName("height_dp"),
+        ValueLayout.JAVA_INT.withName("x"),
+        ValueLayout.JAVA_INT.withName("y"),
+        ValueLayout.JAVA_INT.withName("resizable"),
+        ValueLayout.JAVA_INT.withName("decorated"),
+        ValueLayout.JAVA_INT.withName("visible"),
+        ValueLayout.JAVA_INT.withName("dark_titlebar"),
+        ValueLayout.JAVA_INT.withName("always_on_top"),
+        ValueLayout.JAVA_INT.withName("prefer_warp"),
+        ValueLayout.JAVA_INT.withName("debug_layer"),
+        ValueLayout.ADDRESS.withName("title_utf16"),
+    )
+
+    val D3D12_HANDLES_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("buffer_count"),
+        ValueLayout.JAVA_INT.withName("dxgi_format"),
+        ValueLayout.JAVA_INT.withName("is_warp"),
+        ValueLayout.JAVA_INT.withName("width_px"),
+        ValueLayout.JAVA_INT.withName("height_px"),
+        ValueLayout.JAVA_FLOAT.withName("dpi_scale"),
+        ValueLayout.JAVA_INT.withName("reserved"),
+        ValueLayout.JAVA_LONG.withName("adapter_ptr"),
+        ValueLayout.JAVA_LONG.withName("device_ptr"),
+        ValueLayout.JAVA_LONG.withName("command_queue_ptr"),
+    )
+
+    val WINDOW_PLACEMENT_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("x"),
+        ValueLayout.JAVA_INT.withName("y"),
+        ValueLayout.JAVA_INT.withName("width"),
+        ValueLayout.JAVA_INT.withName("height"),
+        ValueLayout.JAVA_INT.withName("mode"),
+    )
+
+    fun resultName(code: Int): String = when (code) {
+        OK -> "DCOMP_OK"
+        ERR_INVALID_ARG -> "DCOMP_ERR_INVALID_ARG"
+        ERR_ABI_MISMATCH -> "DCOMP_ERR_ABI_MISMATCH"
+        ERR_WIN32 -> "DCOMP_ERR_WIN32"
+        ERR_D3D12 -> "DCOMP_ERR_D3D12"
+        ERR_DXGI -> "DCOMP_ERR_DXGI"
+        ERR_DCOMP -> "DCOMP_ERR_DCOMP"
+        ERR_DEVICE_LOST -> "DCOMP_ERR_DEVICE_LOST"
+        ERR_OUT_OF_MEMORY -> "DCOMP_ERR_OUT_OF_MEMORY"
+        ERR_BUFFER_TOO_SMALL -> "DCOMP_ERR_BUFFER_TOO_SMALL"
+        ERR_NOT_FOUND -> "DCOMP_ERR_NOT_FOUND"
+        else -> "DCOMP_ERR($code)"
+    }
+}
+
+internal data class NativeEventData(
+    val type: Int,
+    val modifiers: Int,
+    val buttonsMask: Int,
+    val i0: Int,
+    val i1: Int,
+    val i2: Int,
+    val i3: Int,
+    val flags: Int,
+    val f0: Float,
+    val f1: Float,
+    val f2: Float,
+    val f3: Float,
+    val timestampMs: Long,
+)
+
+internal data class NativeD3D12Handles(
+    val bufferCount: Int,
+    val dxgiFormat: Int,
+    val isWarp: Boolean,
+    val widthPx: Int,
+    val heightPx: Int,
+    val dpiScale: Float,
+    val adapterPtr: Long,
+    val devicePtr: Long,
+    val commandQueuePtr: Long,
+)
+
+internal data class NativePlacement(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val mode: Int,
+)
+
+internal class DcompNative private constructor(private val lookup: SymbolLookup) {
+    private val linker: Linker = Linker.nativeLinker()
+
+    private fun lazyDowncall(name: String, desc: FunctionDescriptor): Lazy<MethodHandle> =
+        lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val sym = lookup.find(name).orElseThrow {
+                UnsatisfiedLinkError("Symbol '$name' not found in dcomp_host.dll")
+            }
+            linker.downcallHandle(sym, desc)
+        }
+
+    // All downcalls bind lazily on first use so startup does not generate ~50 unused hidden FFM stub classes
+    // before dcomp_prewarm_d3d12_async() can launch the GPU driver thread.
+    private val mhGetAbiVersion by lazyDowncall("dcomp_get_abi_version", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhGlobalInit by lazyDowncall("dcomp_global_init", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhPrewarmD3D12Async by lazyDowncall("dcomp_prewarm_d3d12_async", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhGlobalShutdown by lazyDowncall("dcomp_global_shutdown", FunctionDescriptor.ofVoid())
+    private val mhReportLiveObjects by lazyDowncall("dcomp_report_live_objects", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhGetDebugErrorCount by lazyDowncall("dcomp_get_debug_error_count", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhResetDebugErrorCount by lazyDowncall("dcomp_reset_debug_error_count", FunctionDescriptor.ofVoid())
+    private val mhIsDxgiDebugAvailable by lazyDowncall("dcomp_is_dxgi_debug_available", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+
+    private val mhWindowCreate by lazyDowncall("dcomp_window_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhWindowDestroy by lazyDowncall("dcomp_window_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    private val mhWindowShow by lazyDowncall("dcomp_window_show", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhWindowSetCallbacks by lazyDowncall(
+        "dcomp_window_set_callbacks",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+    )
+    private val mhWindowPollEvents by lazyDowncall("dcomp_window_poll_events", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhWindowWaitEvents by lazyDowncall(
+        "dcomp_window_wait_events",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+    )
+    private val mhWindowWake by lazyDowncall("dcomp_window_wake", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+
+    private val mhGetD3D12Handles by lazyDowncall("dcomp_window_get_d3d12_handles", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhGetSkiaDevice by lazyDowncall("dcomp_window_get_skia_device", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    private val mhGetBackbuffer by lazyDowncall("dcomp_window_get_backbuffer", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhGetCurrentBackbufferIndex by lazyDowncall("dcomp_window_get_current_backbuffer_index", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhWaitForBackbuffer by lazyDowncall("dcomp_window_wait_for_backbuffer", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhPrepareBackbuffer by lazyDowncall("dcomp_window_prepare_backbuffer", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhDrainGpu by lazyDowncall("dcomp_window_drain_gpu", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhResizeSwapchain by lazyDowncall("dcomp_window_resize_swapchain", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhPresentAndCommit by lazyDowncall("dcomp_window_present_and_commit", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhCommitVisuals by lazyDowncall("dcomp_window_commit_visuals", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhRecreateGraphics by lazyDowncall("dcomp_window_recreate_graphics", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhGetAdapterName by lazyDowncall("dcomp_window_get_adapter_name", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhPollDebugErrors by lazyDowncall("dcomp_window_poll_debug_errors", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhGetPresentCount by lazyDowncall("dcomp_window_get_present_count", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    private val mhIsDebugLayerActive by lazyDowncall("dcomp_window_is_debug_layer_active", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+
+    private val mhPlaneCreate by lazyDowncall("dcomp_plane_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhPlaneDestroy by lazyDowncall("dcomp_plane_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    private val mhPlaneSetSwapchain by lazyDowncall("dcomp_plane_set_content_swapchain", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    private val mhPlaneSetVisual by lazyDowncall("dcomp_plane_set_content_visual", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
+    private val mhPlaneSetBounds by lazyDowncall(
+        "dcomp_plane_set_bounds",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+            ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT,
+        )
+    )
+    private val mhPlaneSetVisible by lazyDowncall("dcomp_plane_set_visible", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhPlaneGetNativeVisual by lazyDowncall("dcomp_plane_get_native_visual", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+
+    private val mhSetTitle by lazyDowncall("dcomp_window_set_title", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhSetCursor by lazyDowncall("dcomp_window_set_cursor", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhSetPlacementMode by lazyDowncall("dcomp_window_set_placement_mode", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhSetAlwaysOnTop by lazyDowncall("dcomp_window_set_always_on_top", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhSetMinMaxSize by lazyDowncall("dcomp_window_set_min_max_size", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhSetDarkTitlebar by lazyDowncall("dcomp_window_set_dark_titlebar", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhSetIconBgra by lazyDowncall("dcomp_window_set_icon_bgra", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhGetPlacement by lazyDowncall("dcomp_window_get_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhSetPlacement by lazyDowncall("dcomp_window_set_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhSetBoundsPx by lazyDowncall("dcomp_window_set_bounds_px", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhGetClientRectScreen by lazyDowncall("dcomp_window_get_client_rect_screen", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhClipboardGetText by lazyDowncall("dcomp_clipboard_get_text", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhClipboardSetText by lazyDowncall("dcomp_clipboard_set_text", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
+    private val mhOpenUri by lazyDowncall("dcomp_open_uri", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhGetHwnd by lazyDowncall("dcomp_window_get_hwnd", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    private val mhGetWheelScrollLines by lazyDowncall("dcomp_get_wheel_scroll_lines", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+
+    private val mhSynthCreate by lazyDowncall("dcomp_synth_underlay_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhSynthDestroy by lazyDowncall("dcomp_synth_underlay_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    private val mhSynthGetSwapchain by lazyDowncall("dcomp_synth_underlay_get_swapchain", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+    private val mhSynthResize by lazyDowncall("dcomp_synth_underlay_resize", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhSynthRenderFrame by lazyDowncall("dcomp_synth_underlay_render_frame", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_FLOAT))
+    private val mhSynthGetPresentCount by lazyDowncall("dcomp_synth_underlay_get_present_count", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
+
+    fun getAbiVersion(): Int = mhGetAbiVersion.invokeExact() as Int
+    fun globalInit(flags: Int): Int = mhGlobalInit.invokeExact(DcompAbi.ABI_VERSION, flags) as Int
+    fun prewarmD3D12Async(flags: Int): Int = mhPrewarmD3D12Async.invokeExact(flags) as Int
+    fun globalShutdown() { mhGlobalShutdown.invokeExact() }
+    fun getDebugErrorCount(): Int = mhGetDebugErrorCount.invokeExact() as Int
+    fun resetDebugErrorCount() { mhResetDebugErrorCount.invokeExact() }
+    fun isDxgiDebugAvailable(): Boolean = (mhIsDxgiDebugAvailable.invokeExact() as Int) != 0
+
+    fun reportLiveObjects(): Int = Arena.ofConfined().use { arena ->
+        val out = arena.allocate(ValueLayout.JAVA_INT)
+        val res = mhReportLiveObjects.invokeExact(out) as Int
+        checkOk(res, "dcomp_report_live_objects")
+        out.get(ValueLayout.JAVA_INT, 0)
+    }
+
+    fun createWindow(
+        widthDp: Int,
+        heightDp: Int,
+        x: Int,
+        y: Int,
+        resizable: Boolean,
+        decorated: Boolean,
+        visible: Boolean,
+        darkTitlebar: Boolean,
+        alwaysOnTop: Boolean,
+        preferWarp: Boolean,
+        debugLayer: Boolean,
+        title: String,
+    ): MemorySegment = Arena.ofConfined().use { arena ->
+        val cfg = arena.allocate(DcompAbi.WINDOW_CONFIG_LAYOUT)
+        val titleSeg = allocateUtf16(arena, title)
+        cfg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteSize().toInt())
+        cfg.set(ValueLayout.JAVA_INT, 4L, widthDp)
+        cfg.set(ValueLayout.JAVA_INT, 8L, heightDp)
+        cfg.set(ValueLayout.JAVA_INT, 12L, x)
+        cfg.set(ValueLayout.JAVA_INT, 16L, y)
+        cfg.set(ValueLayout.JAVA_INT, 20L, if (resizable) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 24L, if (decorated) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 28L, if (visible) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 32L, if (darkTitlebar) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 36L, if (alwaysOnTop) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 40L, if (preferWarp) 1 else 0)
+        cfg.set(ValueLayout.JAVA_INT, 44L, if (debugLayer) 1 else 0)
+        cfg.set(ValueLayout.ADDRESS, 48L, titleSeg)
+
+        val outWin = arena.allocate(ValueLayout.ADDRESS)
+        val res = mhWindowCreate.invokeExact(cfg, outWin) as Int
+        checkOk(res, "dcomp_window_create")
+        outWin.get(ValueLayout.ADDRESS, 0L)
+    }
+
+    fun destroyWindow(win: MemorySegment) { mhWindowDestroy.invokeExact(win) }
+    fun showWindow(win: MemorySegment, visible: Boolean) { mhWindowShow.invokeExact(win, if (visible) 1 else 0) }
+    fun wakeWindow(win: MemorySegment) { mhWindowWake.invokeExact(win) }
+
+    fun setCallbacks(
+        arena: Arena,
+        win: MemorySegment,
+        onEvent: (NativeEventData) -> Unit,
+        onSyncResize: (Int, Int, Float) -> Unit,
+    ) {
+        val eventBridge = EventUpcallBridge(onEvent)
+        val resizeBridge = SyncResizeUpcallBridge(onSyncResize)
+
+        val eventHandle = MethodHandles.lookup().bind(
+            eventBridge,
+            "invoke",
+            MethodType.methodType(Void.TYPE, MemorySegment::class.java, MemorySegment::class.java),
+        )
+        val eventStub = linker.upcallStub(
+            eventHandle,
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+            arena,
+        )
+
+        val resizeHandle = MethodHandles.lookup().bind(
+            resizeBridge,
+            "invoke",
+            MethodType.methodType(Void.TYPE, MemorySegment::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Float::class.javaPrimitiveType),
+        )
+        val resizeStub = linker.upcallStub(
+            resizeHandle,
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_FLOAT),
+            arena,
+        )
+
+        mhWindowSetCallbacks.invokeExact(win, eventStub, resizeStub, MemorySegment.NULL)
+    }
+
+    fun clearCallbacks(win: MemorySegment) {
+        mhWindowSetCallbacks.invokeExact(win, MemorySegment.NULL, MemorySegment.NULL, MemorySegment.NULL)
+    }
+
+    fun pollEvents(win: MemorySegment, quitOut: MemorySegment): Boolean {
+        val res = mhWindowPollEvents.invokeExact(win, quitOut) as Int
+        checkOk(res, "dcomp_window_poll_events")
+        return quitOut.get(ValueLayout.JAVA_INT, 0L) != 0
+    }
+
+    fun waitEvents(win: MemorySegment, timeoutMs: Int, waitForFrameLatency: Boolean, frameReadyOut: MemorySegment): Boolean {
+        val res = mhWindowWaitEvents.invokeExact(win, timeoutMs, if (waitForFrameLatency) 1 else 0, frameReadyOut) as Int
+        checkOk(res, "dcomp_window_wait_events")
+        return frameReadyOut.get(ValueLayout.JAVA_INT, 0L) != 0
+    }
+
+    fun getD3D12Handles(win: MemorySegment): NativeD3D12Handles = Arena.ofConfined().use { arena ->
+        val seg = arena.allocate(DcompAbi.D3D12_HANDLES_LAYOUT)
+        seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.D3D12_HANDLES_LAYOUT.byteSize().toInt())
+        val res = mhGetD3D12Handles.invokeExact(win, seg) as Int
+        checkOk(res, "dcomp_window_get_d3d12_handles")
+        NativeD3D12Handles(
+            bufferCount = seg.get(ValueLayout.JAVA_INT, 4L),
+            dxgiFormat = seg.get(ValueLayout.JAVA_INT, 8L),
+            isWarp = seg.get(ValueLayout.JAVA_INT, 12L) != 0,
+            widthPx = seg.get(ValueLayout.JAVA_INT, 16L),
+            heightPx = seg.get(ValueLayout.JAVA_INT, 20L),
+            dpiScale = seg.get(ValueLayout.JAVA_FLOAT, 24L),
+            adapterPtr = seg.get(ValueLayout.JAVA_LONG, 32L),
+            devicePtr = seg.get(ValueLayout.JAVA_LONG, 40L),
+            commandQueuePtr = seg.get(ValueLayout.JAVA_LONG, 48L),
+        )
+    }
+
+    fun getBackbuffer(win: MemorySegment, index: Int): Long = Arena.ofConfined().use { arena ->
+        val out = arena.allocate(ValueLayout.JAVA_LONG)
+        val res = mhGetBackbuffer.invokeExact(win, index, out) as Int
+        checkOk(res, "dcomp_window_get_backbuffer")
+        out.get(ValueLayout.JAVA_LONG, 0L)
+    }
+
+    fun getSkiaDevice(win: MemorySegment): Long = mhGetSkiaDevice.invokeExact(win) as Long
+    fun getCurrentBackbufferIndex(win: MemorySegment): Int = mhGetCurrentBackbufferIndex.invokeExact(win) as Int
+    fun waitForBackbuffer(win: MemorySegment, index: Int): Int = mhWaitForBackbuffer.invokeExact(win, index) as Int
+    fun prepareBackbuffer(win: MemorySegment, index: Int): Int = mhPrepareBackbuffer.invokeExact(win, index) as Int
+    fun drainGpu(win: MemorySegment): Int = mhDrainGpu.invokeExact(win) as Int
+    fun resizeSwapchain(win: MemorySegment, widthPx: Int, heightPx: Int): Int = mhResizeSwapchain.invokeExact(win, widthPx, heightPx) as Int
+    fun presentAndCommit(win: MemorySegment, syncInterval: Int, flags: Int): Int = mhPresentAndCommit.invokeExact(win, syncInterval, flags) as Int
+    fun commitVisuals(win: MemorySegment): Int = mhCommitVisuals.invokeExact(win) as Int
+    fun recreateGraphics(win: MemorySegment, preferWarp: Boolean): Int = mhRecreateGraphics.invokeExact(win, if (preferWarp) 1 else 0) as Int
+    fun pollDebugErrors(win: MemorySegment): Int = mhPollDebugErrors.invokeExact(win) as Int
+    fun getPresentCount(win: MemorySegment): Long = mhGetPresentCount.invokeExact(win) as Long
+    fun isDebugLayerActive(win: MemorySegment): Boolean = (mhIsDebugLayerActive.invokeExact(win) as Int) != 0
+
+    fun getAdapterName(win: MemorySegment): String = Arena.ofConfined().use { arena ->
+        val outChars = arena.allocate(ValueLayout.JAVA_INT)
+        val res1 = mhGetAdapterName.invokeExact(win, MemorySegment.NULL, 0, outChars) as Int
+        if (res1 != DcompAbi.OK) return ""
+        val chars = outChars.get(ValueLayout.JAVA_INT, 0L)
+        if (chars <= 0) return ""
+        val buf = arena.allocate((chars.toLong() + 1L) * 2L, 2L)
+        val res2 = mhGetAdapterName.invokeExact(win, buf, chars + 1, outChars) as Int
+        if (res2 != DcompAbi.OK) return ""
+        val actual = outChars.get(ValueLayout.JAVA_INT, 0L).coerceIn(0, chars)
+        readUtf16(buf, actual)
+    }
+
+    fun createPlane(win: MemorySegment, layer: Int, zOrder: Int): MemorySegment = Arena.ofConfined().use { arena ->
+        val out = arena.allocate(ValueLayout.ADDRESS)
+        val res = mhPlaneCreate.invokeExact(win, layer, zOrder, out) as Int
+        checkOk(res, "dcomp_plane_create")
+        out.get(ValueLayout.ADDRESS, 0L)
+    }
+
+    fun destroyPlane(plane: MemorySegment) { mhPlaneDestroy.invokeExact(plane) }
+    fun setPlaneSwapchain(plane: MemorySegment, swapChainPtr: Long): Int = mhPlaneSetSwapchain.invokeExact(plane, swapChainPtr) as Int
+    fun setPlaneVisual(plane: MemorySegment, visualPtr: Long): Int = mhPlaneSetVisual.invokeExact(plane, visualPtr) as Int
+    fun setPlaneBounds(
+        plane: MemorySegment,
+        x: Float, y: Float, width: Float, height: Float,
+        clipLeft: Float, clipTop: Float, clipRight: Float, clipBottom: Float,
+    ): Int = mhPlaneSetBounds.invokeExact(plane, x, y, width, height, clipLeft, clipTop, clipRight, clipBottom) as Int
+    fun setPlaneVisible(plane: MemorySegment, visible: Boolean): Int = mhPlaneSetVisible.invokeExact(plane, if (visible) 1 else 0) as Int
+    fun getPlaneNativeVisual(plane: MemorySegment): Long = mhPlaneGetNativeVisual.invokeExact(plane) as Long
+
+    fun setTitle(win: MemorySegment, title: String) {
+        Arena.ofConfined().use { arena ->
+            mhSetTitle.invokeExact(win, allocateUtf16(arena, title))
+            Unit
+        }
+    }
+
+    fun setCursor(win: MemorySegment, cursorId: Int) { mhSetCursor.invokeExact(win, cursorId) }
+    fun setPlacementMode(win: MemorySegment, mode: Int) { mhSetPlacementMode.invokeExact(win, mode) }
+    fun setAlwaysOnTop(win: MemorySegment, enabled: Boolean) { mhSetAlwaysOnTop.invokeExact(win, if (enabled) 1 else 0) }
+    fun setMinMaxSize(win: MemorySegment, minW: Int, minH: Int, maxW: Int, maxH: Int) { mhSetMinMaxSize.invokeExact(win, minW, minH, maxW, maxH) }
+    fun setDarkTitlebar(win: MemorySegment, enabled: Boolean) { mhSetDarkTitlebar.invokeExact(win, if (enabled) 1 else 0) }
+
+    fun setIconBgra(win: MemorySegment, bgra: ByteArray, width: Int, height: Int): Int {
+        if (width !in 1..4096 || height !in 1..4096) return DcompAbi.ERR_INVALID_ARG
+        val requiredBytes = width.toLong() * height.toLong() * 4L
+        if (bgra.size.toLong() < requiredBytes) return DcompAbi.ERR_INVALID_ARG
+        return Arena.ofConfined().use { arena ->
+            val seg = arena.allocate(requiredBytes)
+            MemorySegment.copy(bgra, 0, seg, ValueLayout.JAVA_BYTE, 0L, requiredBytes.toInt())
+            mhSetIconBgra.invokeExact(win, seg, width, height) as Int
+        }
+    }
+
+    fun getPlacement(win: MemorySegment): NativePlacement = Arena.ofConfined().use { arena ->
+        val seg = arena.allocate(DcompAbi.WINDOW_PLACEMENT_LAYOUT)
+        seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.WINDOW_PLACEMENT_LAYOUT.byteSize().toInt())
+        val res = mhGetPlacement.invokeExact(win, seg) as Int
+        checkOk(res, "dcomp_window_get_placement")
+        NativePlacement(
+            x = seg.get(ValueLayout.JAVA_INT, 4L),
+            y = seg.get(ValueLayout.JAVA_INT, 8L),
+            width = seg.get(ValueLayout.JAVA_INT, 12L),
+            height = seg.get(ValueLayout.JAVA_INT, 16L),
+            mode = seg.get(ValueLayout.JAVA_INT, 20L),
+        )
+    }
+
+    fun setPlacement(win: MemorySegment, placement: NativePlacement): Int = Arena.ofConfined().use { arena ->
+        val seg = arena.allocate(DcompAbi.WINDOW_PLACEMENT_LAYOUT)
+        seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.WINDOW_PLACEMENT_LAYOUT.byteSize().toInt())
+        seg.set(ValueLayout.JAVA_INT, 4L, placement.x)
+        seg.set(ValueLayout.JAVA_INT, 8L, placement.y)
+        seg.set(ValueLayout.JAVA_INT, 12L, placement.width)
+        seg.set(ValueLayout.JAVA_INT, 16L, placement.height)
+        seg.set(ValueLayout.JAVA_INT, 20L, placement.mode)
+        mhSetPlacement.invokeExact(win, seg) as Int
+    }
+
+    fun setBoundsPx(win: MemorySegment, x: Int, y: Int, widthPx: Int, heightPx: Int): Int =
+        mhSetBoundsPx.invokeExact(win, x, y, widthPx, heightPx) as Int
+
+    fun getClientRectScreen(win: MemorySegment): IntArray = Arena.ofConfined().use { arena ->
+        val l = arena.allocate(ValueLayout.JAVA_INT)
+        val t = arena.allocate(ValueLayout.JAVA_INT)
+        val r = arena.allocate(ValueLayout.JAVA_INT)
+        val b = arena.allocate(ValueLayout.JAVA_INT)
+        val res = mhGetClientRectScreen.invokeExact(win, l, t, r, b) as Int
+        checkOk(res, "dcomp_window_get_client_rect_screen")
+        intArrayOf(
+            l.get(ValueLayout.JAVA_INT, 0L),
+            t.get(ValueLayout.JAVA_INT, 0L),
+            r.get(ValueLayout.JAVA_INT, 0L),
+            b.get(ValueLayout.JAVA_INT, 0L),
+        )
+    }
+
+    fun clipboardGetText(win: MemorySegment): String? {
+        repeat(3) {
+            Arena.ofConfined().use { arena ->
+                val outChars = arena.allocate(ValueLayout.JAVA_INT)
+                val res1 = mhClipboardGetText.invokeExact(win, MemorySegment.NULL, 0, outChars) as Int
+                if (res1 == DcompAbi.ERR_NOT_FOUND) return null
+                if (res1 != DcompAbi.OK) return null
+                val probed = outChars.get(ValueLayout.JAVA_INT, 0L)
+                if (probed < 0) return null
+                if (probed == 0) return ""
+                val cap = probed.toLong() + 1L
+                val buf = arena.allocate(cap * 2L, 2L)
+                val res2 = mhClipboardGetText.invokeExact(win, buf, cap.toInt(), outChars) as Int
+                when (res2) {
+                    DcompAbi.OK -> {
+                        val actual = outChars.get(ValueLayout.JAVA_INT, 0L).coerceIn(0, probed)
+                        return readUtf16(buf, actual)
+                    }
+                    DcompAbi.ERR_BUFFER_TOO_SMALL -> {
+                        // Another process replaced clipboard with longer text between calls; retry.
+                    }
+                    else -> return null
+                }
+            }
+        }
+        return null
+    }
+
+    fun clipboardSetText(win: MemorySegment, text: String): Int = Arena.ofConfined().use { arena ->
+        val seg = allocateUtf16(arena, text)
+        mhClipboardSetText.invokeExact(win, seg, text.length) as Int
+    }
+
+    fun openUri(uri: String): Int = Arena.ofConfined().use { arena ->
+        mhOpenUri.invokeExact(allocateUtf16(arena, uri)) as Int
+    }
+
+    fun getHwnd(win: MemorySegment): Long = mhGetHwnd.invokeExact(win) as Long
+    fun getWheelScrollLines(): Int = mhGetWheelScrollLines.invokeExact() as Int
+
+    fun synthCreate(win: MemorySegment, width: Int, height: Int): MemorySegment = Arena.ofConfined().use { arena ->
+        val out = arena.allocate(ValueLayout.ADDRESS)
+        val res = mhSynthCreate.invokeExact(win, width, height, out) as Int
+        checkOk(res, "dcomp_synth_underlay_create")
+        out.get(ValueLayout.ADDRESS, 0L)
+    }
+
+    fun synthDestroy(synth: MemorySegment) { mhSynthDestroy.invokeExact(synth) }
+    fun synthGetSwapchain(synth: MemorySegment): Long = mhSynthGetSwapchain.invokeExact(synth) as Long
+    fun synthResize(synth: MemorySegment, width: Int, height: Int): Int = mhSynthResize.invokeExact(synth, width, height) as Int
+    fun synthRenderFrame(synth: MemorySegment, phaseSeconds: Float): Int = mhSynthRenderFrame.invokeExact(synth, phaseSeconds) as Int
+    fun synthGetPresentCount(synth: MemorySegment): Long = mhSynthGetPresentCount.invokeExact(synth) as Long
+
+    private class EventUpcallBridge(private val callback: (NativeEventData) -> Unit) {
+        @Suppress("unused")
+        fun invoke(userData: MemorySegment, eventPtr: MemorySegment) {
+            try {
+                if (eventPtr == MemorySegment.NULL) return
+                val ev = eventPtr.reinterpret(DcompAbi.EVENT_LAYOUT.byteSize())
+                callback(
+                    NativeEventData(
+                        type = ev.get(ValueLayout.JAVA_INT, 0L),
+                        modifiers = ev.get(ValueLayout.JAVA_INT, 4L),
+                        buttonsMask = ev.get(ValueLayout.JAVA_INT, 8L),
+                        i0 = ev.get(ValueLayout.JAVA_INT, 12L),
+                        i1 = ev.get(ValueLayout.JAVA_INT, 16L),
+                        i2 = ev.get(ValueLayout.JAVA_INT, 20L),
+                        i3 = ev.get(ValueLayout.JAVA_INT, 24L),
+                        flags = ev.get(ValueLayout.JAVA_INT, 28L),
+                        f0 = ev.get(ValueLayout.JAVA_FLOAT, 32L),
+                        f1 = ev.get(ValueLayout.JAVA_FLOAT, 36L),
+                        f2 = ev.get(ValueLayout.JAVA_FLOAT, 40L),
+                        f3 = ev.get(ValueLayout.JAVA_FLOAT, 44L),
+                        timestampMs = ev.get(ValueLayout.JAVA_LONG, 48L),
+                    )
+                )
+            } catch (t: Throwable) {
+                System.err.println("[compose-dcomp] Uncaught exception at native event upcall boundary: ${t.stackTraceToString()}")
+            }
+        }
+    }
+
+    private class SyncResizeUpcallBridge(private val callback: (Int, Int, Float) -> Unit) {
+        @Suppress("unused")
+        fun invoke(userData: MemorySegment, widthPx: Int, heightPx: Int, dpiScale: Float) {
+            try {
+                callback(widthPx, heightPx, dpiScale)
+            } catch (t: Throwable) {
+                System.err.println("[compose-dcomp] Uncaught exception at native sync-resize upcall boundary: ${t.stackTraceToString()}")
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: DcompNative? = null
+
+        fun load(explicitPath: Path? = null): DcompNative {
+            instance?.let { return it }
+            synchronized(this) {
+                instance?.let { return it }
+                val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
+                check(os.contains("win")) { "compose-dcomp requires Windows, found os.name='$os'" }
+                val dllPath = resolveDllPath(explicitPath)
+                val lookup = SymbolLookup.libraryLookup(dllPath, Arena.global())
+                val native = DcompNative(lookup)
+                val ver = native.getAbiVersion()
+                check(ver == DcompAbi.ABI_VERSION) {
+                    "dcomp_host.dll ABI mismatch: expected ${DcompAbi.ABI_VERSION}, got $ver"
+                }
+                instance = native
+                return native
+            }
+        }
+
+        internal fun currentArchTag(): String {
+            val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
+            return if (arch.contains("aarch64") || arch.contains("arm64")) "windows-arm64" else "windows-x64"
+        }
+
+        private fun resolveDllPath(explicitPath: Path?): Path {
+            if (explicitPath != null) {
+                require(Files.isRegularFile(explicitPath)) {
+                    "Explicit nativeLibraryPath does not exist: ${explicitPath.toAbsolutePath()}"
+                }
+                return explicitPath.toAbsolutePath()
+            }
+            System.getProperty("compose.dcomp.native.path")?.takeIf { it.isNotBlank() }?.let { prop ->
+                val p = Path.of(prop)
+                require(Files.isRegularFile(p)) {
+                    "-Dcompose.dcomp.native.path does not exist: ${p.toAbsolutePath()}"
+                }
+                return p.toAbsolutePath()
+            }
+
+            // 1. Prefer packaged classpath resource (content-hashed cache dir avoids Windows temp-dir leaks)
+            val archTag = currentArchTag()
+            val resourcePath = "/natives/$archTag/dcomp_host.dll"
+            DcompNative::class.java.getResourceAsStream(resourcePath)?.use { input ->
+                val bytes = input.readAllBytes()
+                val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }.take(16)
+                val baseCache = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
+                    ?.let { Path.of(it, "compose-dcomp", "natives", "$archTag-$sha") }
+                    ?: Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives", "$archTag-$sha")
+                Files.createDirectories(baseCache)
+                val out = baseCache.resolve("dcomp_host.dll")
+                if (!Files.isRegularFile(out) || Files.size(out) != bytes.size.toLong()) {
+                    val tmp = Files.createTempFile(baseCache, "dcomp_host_", ".tmp")
+                    try {
+                        Files.write(tmp, bytes)
+                        Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING)
+                    } finally {
+                        Files.deleteIfExists(tmp)
+                    }
+                }
+                return out.toAbsolutePath()
+            }
+
+            // 2. Local development build locations
+            val devCandidates = listOf(
+                Path.of("native/build/dcomp_host.dll"),
+                Path.of("../native/build/dcomp_host.dll"),
+            )
+            for (c in devCandidates) {
+                if (Files.isRegularFile(c)) return c.toAbsolutePath()
+            }
+            error(
+                "Could not locate dcomp_host.dll (checked resource '$resourcePath' and local native/build/). " +
+                    "Set -Dcompose.dcomp.native.path=<path> or build native/ first."
+            )
+        }
+
+        private fun allocateUtf16(arena: Arena, text: String): MemorySegment {
+            val bytes = (text + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+            val seg = arena.allocate(bytes.size.toLong(), 2L)
+            MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0L, bytes.size)
+            return seg
+        }
+
+        private fun readUtf16(seg: MemorySegment, charCount: Int): String {
+            if (charCount <= 0) return ""
+            val bytes = ByteArray(charCount * 2)
+            MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, 0L, bytes, 0, bytes.size)
+            return String(bytes, StandardCharsets.UTF_16LE)
+        }
+
+        private fun checkOk(code: Int, call: String) {
+            if (code != DcompAbi.OK) {
+                error("$call failed: ${DcompAbi.resultName(code)} ($code)")
+            }
+        }
+    }
+}

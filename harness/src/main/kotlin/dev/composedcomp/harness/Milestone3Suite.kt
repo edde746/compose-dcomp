@@ -1,0 +1,847 @@
+package dev.composedcomp.harness
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onLayoutRectChanged
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.composedcomp.CompositionPlane
+import dev.composedcomp.CompositionPlaneLayer
+import dev.composedcomp.DirectCompositionConfig
+import dev.composedcomp.DirectCompositionExceptionHandler
+import dev.composedcomp.DirectCompositionWindowState
+import dev.composedcomp.NativeUnderlayPlane
+import dev.composedcomp.SyntheticUnderlaySurface
+import dev.composedcomp.UnsafeNativeHandleApi
+import dev.composedcomp.Win32PointerIcons
+import dev.composedcomp.WindowPlacementMode
+import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
+
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runMilestone3Suite() {
+    runM3DesktopFeaturesHardening()
+    runM3ExceptionHandlerResilience()
+    runM3MultiThreadedRectManagerStress()
+    runM3WarpSoftwareFallback()
+    runM3InteractiveNoDesktopModuleProof()
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runM3DesktopFeaturesHardening() {
+    println("[M3-1] Testing desktop input, double-click, WM_SYSCHAR rejection, Dispatchers.Main, TextField/shortcuts, wheel scroll, real Win32 cursors, clipboard, WM_DPICHANGED, and real Win32 window states...")
+    val uiThreadId = Thread.currentThread().threadId()
+    val winState = DirectCompositionWindowState(
+        initialTitle = "compose-dcomp M3 Desktop Features",
+        initialDarkTitleBar = true,
+    )
+
+    val textFieldRectRef = AtomicReference<Rect?>(null)
+    val handBoxRectRef = AtomicReference<Rect?>(null)
+    val resizeCursorBoxRectRef = AtomicReference<Rect?>(null)
+    val doubleClickBtnRectRef = AtomicReference<Rect?>(null)
+    val listRectRef = AtomicReference<Rect?>(null)
+
+    val typedResultRef = AtomicReference("")
+    val copiedClipboardRef = AtomicReference<String?>(null)
+    val pastedResultRef = AtomicReference("")
+    val wheelScrolledIndexRef = AtomicInteger(0)
+    val doubleClickCountRef = AtomicInteger(0)
+    val clipboardRoundTripOk = AtomicBoolean(false)
+    val dispatchersMainOk = AtomicBoolean(false)
+    val topmostOk = AtomicBoolean(false)
+    val placementLifecycleOk = AtomicBoolean(false)
+    val minMaxClampOk = AtomicBoolean(false)
+    val cursorHandExactOk = AtomicBoolean(false)
+    val cursorResizeExactOk = AtomicBoolean(false)
+    val titleWin32Ok = AtomicBoolean(false)
+    val iconWin32Ok = AtomicBoolean(false)
+    val darkTitleBarWin32Ok = AtomicBoolean(false)
+    val dpiChangedOk = AtomicBoolean(false)
+
+    val runRes = runDirectCompositionWindow(
+        state = winState,
+        config = DirectCompositionConfig(
+            title = winState.title,
+            widthDp = 920,
+            heightDp = 620,
+            x = 80,
+            y = 80,
+            darkTitleBar = true,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onCloseRequest = { winState.close() },
+    ) {
+        val textFieldState = rememberTextFieldState("")
+        val listState = rememberLazyListState()
+
+        LaunchedEffect(Unit) {
+            try {
+                Win32TestBridge.setForeground(hwnd)
+                delay(180L)
+
+                // 0. Verify Dispatchers.Main resolves cleanly to our Win32 UI thread with ZERO AWT!
+                val mainThreadId = withContext(Dispatchers.Default) {
+                    withContext(Dispatchers.Main) {
+                        Thread.currentThread().threadId()
+                    }
+                }
+                dispatchersMainOk.set(mainThreadId == uiThreadId)
+
+                // 1. UTF-16 Clipboard round-trip (including non-BMP emoji surrogate pair + CJK + accents)
+                val probeText = "compose-dcomp \uD83D\uDE80 café 日本語 123"
+                setClipboardText(probeText)
+                val gotClip = getClipboardText()
+                clipboardRoundTripOk.set(gotClip == probeText)
+
+                // 2. Focus BasicTextField, type via WM_CHAR, verify VK_BACK, verify WM_SYSCHAR (Alt+F) is NOT typed!
+                val tfRect = textFieldRectRef.get()
+                if (tfRect != null) {
+                    val tx = ((tfRect.left + tfRect.right) * 0.5f).roundToInt()
+                    val ty = ((tfRect.top + tfRect.bottom) * 0.5f).roundToInt()
+                    Win32TestBridge.postClick(hwnd, tx, ty)
+                    delay(120L)
+                    Win32TestBridge.postTypedText(hwnd, "ZeroAWT!X")
+                    Win32TestBridge.postKeyTap(hwnd, 0x08 /* VK_BACK */)
+                    // Alt+F generates WM_SYSCHAR('f') — must NOT insert 'f' into BasicTextField!
+                    Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_SYSCHAR, 'f'.code.toLong(), 0x20000001L)
+                    delay(150L)
+                    typedResultRef.set(textFieldState.text.toString())
+
+                    // Ctrl+A + Ctrl+C shortcut -> verify Win32 clipboard gets "ZeroAWT!"
+                    setClipboardText("stale")
+                    Win32TestBridge.sendKeyWithCtrl(hwnd, 0x41 /* A */)
+                    delay(60L)
+                    Win32TestBridge.sendKeyWithCtrl(hwnd, 0x43 /* C */)
+                    delay(100L)
+                    copiedClipboardRef.set(getClipboardText())
+
+                    // Ctrl+A + Ctrl+V paste into BasicTextField
+                    setClipboardText("PastedViaWin32")
+                    Win32TestBridge.sendKeyWithCtrl(hwnd, 0x41 /* A */)
+                    delay(60L)
+                    Win32TestBridge.sendKeyWithCtrl(hwnd, 0x56 /* V */)
+                    delay(120L)
+                    pastedResultRef.set(textFieldState.text.toString())
+                }
+
+                // 3. Rapid double-click test (proving CS_DBLCLKS bug is fixed: BOTH presses reach Compose!)
+                doubleClickBtnRectRef.get()?.let { r ->
+                    val bx = ((r.left + r.right) * 0.5f).roundToInt()
+                    val by = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32TestBridge.postClick(hwnd, bx, by)
+                    Win32TestBridge.postClick(hwnd, bx, by)
+                    delay(120L)
+                }
+
+                // 4. Hover over PointerIcon.Hand & Win32PointerIcons.ResizeHorizontal -> verify EXACT HCURSOR handle match!
+                val expectedHand = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_HAND)
+                val expectedSizeWe = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_SIZEWE)
+                handBoxRectRef.get()?.let { r ->
+                    val hx = ((r.left + r.right) * 0.5f).roundToInt()
+                    val hy = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(hx, hy))
+                    delay(80L)
+                    // Also trigger WM_SETCURSOR(HTCLIENT=1) as Win32 does when pointer moves in client area
+                    Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 0x02000001L)
+                    cursorHandExactOk.set(Win32TestBridge.getCurrentCursorHandle() == expectedHand)
+                }
+                resizeCursorBoxRectRef.get()?.let { r ->
+                    val rx = ((r.left + r.right) * 0.5f).roundToInt()
+                    val ry = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(rx, ry))
+                    delay(80L)
+                    Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 0x02000001L)
+                    cursorResizeExactOk.set(Win32TestBridge.getCurrentCursorHandle() == expectedSizeWe)
+                }
+
+                // 5. Mouse wheel scrolling in LazyColumn
+                listRectRef.get()?.let { lRect ->
+                    val clientScreen = getClientRectScreenPx()
+                    val sx = clientScreen[0] + ((lRect.left + lRect.right) * 0.5f).roundToInt()
+                    val sy = clientScreen[1] + ((lRect.top + lRect.bottom) * 0.5f).roundToInt()
+                    repeat(6) {
+                        Win32TestBridge.postWheel(hwnd, sx, sy, -120)
+                        delay(20L)
+                    }
+                    delay(180L)
+                    wheelScrolledIndexRef.set(listState.firstVisibleItemIndex)
+                }
+
+                // 6. Real Win32 truth verification for icon, title, darkTitleBar, alwaysOnTop, min/max clamp, WM_DPICHANGED & placement
+                val iconBytes = ByteArray(32 * 32 * 4)
+                for (i in 0 until 32 * 32) {
+                    iconBytes[i * 4] = 0xF7.toByte()
+                    iconBytes[i * 4 + 1] = 0xC3.toByte()
+                    iconBytes[i * 4 + 2] = 0x4F.toByte()
+                    iconBytes[i * 4 + 3] = 0xFF.toByte()
+                }
+                windowState.setIconBgra(iconBytes, 32, 32)
+                windowState.title = "compose-dcomp M3 Updated Title"
+                windowState.darkTitleBar = false
+                windowState.darkTitleBar = true
+                delay(40L)
+                iconWin32Ok.set(Win32TestBridge.getWindowIcon(hwnd) != 0L)
+                titleWin32Ok.set(Win32TestBridge.getWindowText(hwnd) == "compose-dcomp M3 Updated Title")
+                darkTitleBarWin32Ok.set(Win32TestBridge.isDarkTitleBarEnabled(hwnd))
+
+                // alwaysOnTop -> verify real WS_EX_TOPMOST bit toggled on and off
+                windowState.alwaysOnTop = true
+                delay(40L)
+                val exOn = Win32TestBridge.getWindowExStyle(hwnd)
+                windowState.alwaysOnTop = false
+                delay(40L)
+                val exOff = Win32TestBridge.getWindowExStyle(hwnd)
+                topmostOk.set(((exOn and Win32TestBridge.WS_EX_TOPMOST) != 0L) && ((exOff and Win32TestBridge.WS_EX_TOPMOST) == 0L))
+
+                // Real min & max clamping check BEFORE restoring placement!
+                val savedPlacement = windowState.capturePlacement()
+                windowState.setMinMaxSizePx(minWidthPx = 440, minHeightPx = 320, maxWidthPx = 1200, maxHeightPx = 820)
+                windowState.setClientBoundsPx(widthPx = 200, heightPx = 150)
+                delay(60L)
+                val minClamped = windowState.sizePx.width >= 440 && windowState.sizePx.height >= 320
+                windowState.setClientBoundsPx(widthPx = 1500, heightPx = 1000)
+                delay(60L)
+                val maxClamped = windowState.sizePx.width <= 1200 && windowState.sizePx.height <= 820
+                minMaxClampOk.set(minClamped && maxClamped)
+
+                // Clear max limit before testing Maximized / Fullscreen
+                windowState.setMinMaxSizePx(minWidthPx = 0, minHeightPx = 0, maxWidthPx = 0, maxHeightPx = 0)
+                windowState.restorePlacement(savedPlacement)
+                delay(80L)
+
+                // WM_DPICHANGED verification (simulate moving to 150% DPI = 144 DPI monitor, then back)
+                val origDpi = windowState.dpiScale
+                Win32TestBridge.sendDpiChanged(hwnd, 144, 80, 80, 1000, 700)
+                delay(60L)
+                val saw150 = kotlin.math.abs(windowState.dpiScale - 1.5f) < 0.01f
+                Win32TestBridge.sendDpiChanged(hwnd, (origDpi * 96f).roundToInt(), 80, 80, 1000, 700)
+                delay(60L)
+                dpiChangedOk.set(saw150)
+
+                windowState.restorePlacement(savedPlacement)
+                delay(80L)
+
+                // Placement lifecycle verified against REAL Win32 HWND flags (IsZoomed, WS_CAPTION, IsIconic)
+                val normalW = windowState.sizePx.width
+                windowState.placementMode = WindowPlacementMode.Maximized
+                delay(120L)
+                val sawMax = Win32TestBridge.isZoomed(hwnd) && windowState.sizePx.width > normalW
+
+                windowState.placementMode = WindowPlacementMode.Fullscreen
+                delay(120L)
+                val sawFs = (Win32TestBridge.getWindowStyle(hwnd) and Win32TestBridge.WS_CAPTION) == 0L
+
+                windowState.placementMode = WindowPlacementMode.Minimized
+                delay(120L)
+                val sawMin = Win32TestBridge.isIconic(hwnd)
+
+                windowState.restorePlacement(savedPlacement)
+                delay(140L)
+                val sawRestored = !Win32TestBridge.isIconic(hwnd) &&
+                    !Win32TestBridge.isZoomed(hwnd) &&
+                    (Win32TestBridge.getWindowStyle(hwnd) and Win32TestBridge.WS_CAPTION) == Win32TestBridge.WS_CAPTION &&
+                    kotlin.math.abs(windowState.sizePx.width - normalW) <= 4
+                placementLifecycleOk.set(sawMax && sawFs && sawMin && sawRestored)
+            } finally {
+                windowState.close()
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF141B29))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText(
+                text = "Milestone 3 Desktop Hardening Suite",
+                style = TextStyle(color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold),
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0C101B))
+                    .border(1.dp, Color(0xFF4FC3F7), RoundedCornerShape(8.dp))
+                    .onGloballyPositioned { textFieldRectRef.set(it.boundsInWindow()) }
+                    .padding(12.dp)
+            ) {
+                BasicTextField(
+                    state = textFieldState,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                    cursorBrush = SolidColor(Color(0xFF4FC3F7)),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF26A69A))
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .onGloballyPositioned { handBoxRectRef.set(it.boundsInWindow()) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    BasicText("Hand Cursor Target", style = TextStyle(color = Color.White, fontSize = 14.sp))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF5C6BC0))
+                        .pointerHoverIcon(Win32PointerIcons.ResizeHorizontal)
+                        .onGloballyPositioned { resizeCursorBoxRectRef.set(it.boundsInWindow()) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    BasicText("Resize Cursor Target", style = TextStyle(color = Color.White, fontSize = 14.sp))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF7C4DFF))
+                        .clickable { doubleClickCountRef.incrementAndGet() }
+                        .onGloballyPositioned { doubleClickBtnRectRef.set(it.boundsInWindow()) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    BasicText("Double-Click Target", style = TextStyle(color = Color.White, fontSize = 14.sp))
+                }
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0E1422))
+                    .onGloballyPositioned { listRectRef.set(it.boundsInWindow()) }
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(80) { idx ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .background(if (idx % 2 == 0) Color(0xFF1A2438) else Color(0xFF202D45))
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        BasicText("Scrollable Row #$idx", style = TextStyle(color = Color.White, fontSize = 13.sp))
+                    }
+                }
+            }
+        }
+    }
+
+    println(
+        "  dispatchersMain=${dispatchersMainOk.get()} clipboard=${clipboardRoundTripOk.get()} " +
+            "typed=\"${typedResultRef.get()}\" ctrlC=\"${copiedClipboardRef.get()}\" ctrlV=\"${pastedResultRef.get()}\" " +
+            "dblClicks=${doubleClickCountRef.get()} wheelIdx=${wheelScrolledIndexRef.get()} " +
+            "handCur=${cursorHandExactOk.get()} resizeCur=${cursorResizeExactOk.get()} " +
+            "title=${titleWin32Ok.get()} icon=${iconWin32Ok.get()} darkBar=${darkTitleBarWin32Ok.get()} " +
+            "topmost=${topmostOk.get()} minMax=${minMaxClampOk.get()} dpi=${dpiChangedOk.get()} placement=${placementLifecycleOk.get()} " +
+            "debugErrors=${runRes.debugErrorCount} liveObjects=${runRes.liveObjectCount}"
+    )
+    check(dispatchersMainOk.get()) { "M3-1 failed: Dispatchers.Main did not dispatch onto the Win32 UI thread!" }
+    check(clipboardRoundTripOk.get()) { "M3-1 failed: UTF-16 clipboard round-trip mismatch" }
+    check(typedResultRef.get() == "ZeroAWT!") { "M3-1 failed: BasicTextField typing/VK_BACK/WM_SYSCHAR mismatch: '${typedResultRef.get()}'" }
+    check(copiedClipboardRef.get() == "ZeroAWT!") { "M3-1 failed: Ctrl+A / Ctrl+C shortcut mismatch: '${copiedClipboardRef.get()}'" }
+    check(pastedResultRef.get() == "PastedViaWin32") { "M3-1 failed: Ctrl+V shortcut mismatch: '${pastedResultRef.get()}'" }
+    check(doubleClickCountRef.get() == 2) { "M3-1 failed: rapid double-click dropped a press (clicks=${doubleClickCountRef.get()})" }
+    check(wheelScrolledIndexRef.get() > 0) { "M3-1 failed: mouse wheel did not scroll LazyColumn (index=${wheelScrolledIndexRef.get()})" }
+    check(cursorHandExactOk.get()) { "M3-1 failed: HCURSOR did not match exact IDC_HAND handle!" }
+    check(cursorResizeExactOk.get()) { "M3-1 failed: HCURSOR did not match exact IDC_SIZEWE handle!" }
+    check(titleWin32Ok.get()) { "M3-1 failed: GetWindowTextW did not match updated title!" }
+    check(iconWin32Ok.get()) { "M3-1 failed: WM_GETICON returned 0 after setIconBgra!" }
+    check(darkTitleBarWin32Ok.get()) { "M3-1 failed: DwmGetWindowAttribute dark titlebar not enabled!" }
+    check(topmostOk.get()) { "M3-1 failed: alwaysOnTop WS_EX_TOPMOST toggle failed" }
+    check(minMaxClampOk.get()) { "M3-1 failed: min/max size clamping failed!" }
+    check(dpiChangedOk.get()) { "M3-1 failed: WM_DPICHANGED did not update dpiScale!" }
+    check(placementLifecycleOk.get()) { "M3-1 failed: real Win32 placement lifecycle (Max->FS->Min->Restore) failed" }
+    check(runRes.debugErrorCount == 0) { "M3-1 failed: debugErrorCount=${runRes.debugErrorCount}" }
+    check(runRes.liveObjectCount == 0) { "M3-1 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    println("  PASS: all desktop features verified against real Win32 truth with 0 errors/leaks!")
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun runM3ExceptionHandlerResilience() {
+    println("[M3-2] Testing DirectCompositionExceptionHandler resilience (draw, click, and LaunchedEffect exceptions)...")
+    val caughtMessages = CopyOnWriteArrayList<String>()
+    val postRecoveryClicks = AtomicInteger(0)
+    val postRecoveryFrames = AtomicInteger(0)
+    val throwClickBtnRect = AtomicReference<Rect?>(null)
+    val okClickBtnRect = AtomicReference<Rect?>(null)
+    val triggerDrawThrow = mutableStateOf(false)
+    val triggerCoroutineThrow = mutableStateOf(false)
+    val winState = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 Exception Handler Test")
+
+    val handler = DirectCompositionExceptionHandler { t ->
+        caughtMessages.add(t.message ?: t::class.simpleName.orEmpty())
+    }
+
+    var driverThread: Thread? = null
+    val runRes = runDirectCompositionWindow(
+        state = winState,
+        config = DirectCompositionConfig(
+            title = winState.title,
+            widthDp = 640,
+            heightDp = 420,
+            x = 120,
+            y = 120,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        exceptionHandler = handler,
+        onCloseRequest = { winState.close() },
+        onReady = { scope ->
+            driverThread = Thread({
+                try {
+                    Win32TestBridge.setForeground(scope.hwnd)
+                    Thread.sleep(150L)
+
+                    scope.runOnUiThread { triggerDrawThrow.value = true }
+                    Thread.sleep(80L)
+                    scope.runOnUiThread { triggerDrawThrow.value = false }
+                    Thread.sleep(80L)
+
+                    throwClickBtnRect.get()?.let { r ->
+                        Win32TestBridge.postClick(
+                            scope.hwnd,
+                            ((r.left + r.right) * 0.5f).roundToInt(),
+                            ((r.top + r.bottom) * 0.5f).roundToInt(),
+                        )
+                    }
+                    Thread.sleep(100L)
+
+                    val before = winState.composePresentCount
+                    okClickBtnRect.get()?.let { r ->
+                        Win32TestBridge.postClick(
+                            scope.hwnd,
+                            ((r.left + r.right) * 0.5f).roundToInt(),
+                            ((r.top + r.bottom) * 0.5f).roundToInt(),
+                        )
+                    }
+                    Thread.sleep(140L)
+                    postRecoveryFrames.set((winState.composePresentCount - before).toInt())
+
+                    scope.runOnUiThread { triggerCoroutineThrow.value = true }
+                    Thread.sleep(120L)
+                } finally {
+                    winState.close()
+                }
+            }, "m3-exception-driver").apply {
+                isDaemon = true
+                start()
+            }
+        },
+    ) {
+        var recoveredCount by remember { mutableIntStateOf(0) }
+
+        if (triggerCoroutineThrow.value) {
+            LaunchedEffect(Unit) {
+                throw IllegalStateException("M3_COROUTINE_BOOM")
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF151C2B))
+                .drawBehind {
+                    if (triggerDrawThrow.value) {
+                        throw RuntimeException("M3_DRAW_BOOM")
+                    }
+                }
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFE53935))
+                    .clickable { throw IllegalArgumentException("M3_CLICK_BOOM") }
+                    .onGloballyPositioned { throwClickBtnRect.set(it.boundsInWindow()) }
+                    .padding(14.dp)
+            ) {
+                BasicText("Faulty Click Button", style = TextStyle(color = Color.White, fontSize = 14.sp))
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF43A047))
+                    .clickable {
+                        recoveredCount++
+                        postRecoveryClicks.incrementAndGet()
+                    }
+                    .onGloballyPositioned { okClickBtnRect.set(it.boundsInWindow()) }
+                    .padding(14.dp)
+            ) {
+                BasicText("Healthy Recovery Button ($recoveredCount)", style = TextStyle(color = Color.White, fontSize = 14.sp))
+            }
+        }
+    }
+    driverThread?.join(2000L)
+
+    val hasDraw = caughtMessages.any { it.contains("M3_DRAW_BOOM") }
+    val hasCoro = caughtMessages.any { it.contains("M3_COROUTINE_BOOM") }
+    val hasClick = caughtMessages.any { it.contains("M3_CLICK_BOOM") }
+    println(
+        "  caught=${caughtMessages.size} (draw=$hasDraw, coroutine=$hasCoro, click=$hasClick) " +
+            "postRecoveryClicks=${postRecoveryClicks.get()} postRecoveryFrames=${postRecoveryFrames.get()} " +
+            "debugErrors=${runRes.debugErrorCount} liveObjects=${runRes.liveObjectCount}"
+    )
+    check(hasDraw && hasCoro && hasClick) {
+        "M3-2 failed: expected draw/coroutine/click exceptions to reach handler, got $caughtMessages"
+    }
+    check(postRecoveryClicks.get() >= 1) { "M3-2 failed: render/event loop wedged after exceptions!" }
+    check(postRecoveryFrames.get() >= 1) { "M3-2 failed: Compose did not render after exception recovery!" }
+    check(runRes.debugErrorCount == 0) { "M3-2 failed: debugErrorCount=${runRes.debugErrorCount}" }
+    check(runRes.liveObjectCount == 0) { "M3-2 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    println("  PASS: all 3 exception classes caught cleanly, render loop stayed responsive, 0 errors/leaks!")
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun runM3MultiThreadedRectManagerStress() {
+    println("[M3-3] Running 8-thread Compose recomposition + RectManager debounce stress test (off-EDT)...")
+    val uiThreadId = Thread.currentThread().threadId()
+    val wrongThreadViolations = AtomicInteger(0)
+    val rectCallbacks = AtomicInteger(0)
+    val backgroundWrites = AtomicInteger(0)
+    val caughtExceptions = CopyOnWriteArrayList<Throwable>()
+
+    val sharedCounter = mutableIntStateOf(0)
+    val sharedOffsetX = mutableIntStateOf(0)
+    val sharedWidthDp = mutableIntStateOf(160)
+    val sharedItemCount = mutableIntStateOf(10)
+
+    val winState = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 Multi-Thread Stress")
+
+    val runRes = runDirectCompositionWindow(
+        state = winState,
+        config = DirectCompositionConfig(
+            title = winState.title,
+            widthDp = 820,
+            heightDp = 540,
+            x = 110,
+            y = 110,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        exceptionHandler = DirectCompositionExceptionHandler { t -> caughtExceptions.add(t) },
+        onCloseRequest = { winState.close() },
+    ) {
+        DisposableEffect(Unit) {
+            val running = AtomicBoolean(true)
+            val workers = (0 until 8).map { workerIdx ->
+                Thread({
+                    var iter = 0
+                    while (running.get()) {
+                        iter++
+                        when (workerIdx % 4) {
+                            0 -> sharedCounter.intValue = iter + workerIdx * 10000
+                            1 -> sharedOffsetX.intValue = (iter * 7 + workerIdx * 13) % 240
+                            2 -> sharedWidthDp.intValue = 120 + ((iter * 11 + workerIdx * 17) % 220)
+                            3 -> sharedItemCount.intValue = 6 + ((iter + workerIdx) % 18)
+                        }
+                        backgroundWrites.incrementAndGet()
+                        if (iter % 4 == 0) {
+                            try {
+                                Thread.sleep(1L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                }, "m3-stress-worker-$workerIdx").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+
+            onDispose {
+                running.set(false)
+                workers.forEach { it.interrupt() }
+                workers.forEach { it.join(1000L) }
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            delay(1600L)
+            windowState.close()
+        }
+
+        if (Thread.currentThread().threadId() != uiThreadId) {
+            wrongThreadViolations.incrementAndGet()
+        }
+
+        val c = sharedCounter.intValue
+        val ox = sharedOffsetX.intValue
+        val wDp = sharedWidthDp.intValue
+        val nItems = sharedItemCount.intValue
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF101724))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            BasicText(
+                text = "Multi-thread stress: counter=$c offset=$ox width=${wDp}dp items=$nItems",
+                style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            )
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(ox, 0) }
+                    .width(wDp.dp)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF7C4DFF))
+                    .onLayoutRectChanged(debounceMillis = 8L) {
+                        if (Thread.currentThread().threadId() != uiThreadId) {
+                            wrongThreadViolations.incrementAndGet()
+                        }
+                        rectCallbacks.incrementAndGet()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText("Moving Rect #$c", style = TextStyle(color = Color.White, fontSize = 13.sp))
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color(0xFF172033))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                repeat(nItems) { idx ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(22.dp)
+                            .background(if (idx % 2 == 0) Color(0xFF22304A) else Color(0xFF1B273C))
+                            .onLayoutRectChanged(debounceMillis = 12L) {
+                                if (Thread.currentThread().threadId() != uiThreadId) {
+                                    wrongThreadViolations.incrementAndGet()
+                                }
+                                rectCallbacks.incrementAndGet()
+                            }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        BasicText("Dynamic Node #$idx (tick=$c)", style = TextStyle(color = Color(0xFFCFD8DC), fontSize = 11.sp))
+                    }
+                }
+            }
+        }
+    }
+
+    println(
+        "  backgroundWrites=${backgroundWrites.get()} composePresents=${runRes.composePresentCount} " +
+            "rectCallbacks=${rectCallbacks.get()} wrongThreadViolations=${wrongThreadViolations.get()} " +
+            "exceptions=${caughtExceptions.size} debugErrors=${runRes.debugErrorCount} liveObjects=${runRes.liveObjectCount}"
+    )
+    check(backgroundWrites.get() >= 2000) { "M3-3 failed: expected >= 2000 off-thread state mutations, got ${backgroundWrites.get()}" }
+    check(rectCallbacks.get() >= 20) { "M3-3 failed: expected >= 20 debounced RectManager callbacks, got ${rectCallbacks.get()}" }
+    check(wrongThreadViolations.get() == 0) { "M3-3 failed: ${wrongThreadViolations.get()} callbacks ran off the Win32 UI thread!" }
+    check(caughtExceptions.isEmpty()) { "M3-3 failed: unexpected exceptions during stress test: $caughtExceptions" }
+    check(runRes.debugErrorCount == 0) { "M3-3 failed: debugErrorCount=${runRes.debugErrorCount}" }
+    check(runRes.liveObjectCount == 0) { "M3-3 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    println("  PASS: 8-thread recomposition + RectManager stress test passed with 0 races, 0 exceptions, 0 errors/leaks!")
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun runM3WarpSoftwareFallback() {
+    println("[M3-4] Verifying WARP software D3D12 fallback (SampleApp subprocess + visual capture + 0 AWT/errors/leaks)...")
+
+    val sub = runSampleSubprocess(
+        extraJvmArgs = listOf("-Xlog:class+load"),
+        appArgs = listOf("--prefer-warp", "--debug-layer", "--auto-exit-frames", "20"),
+    )
+    val summaryLine = sub.output.lineSequence().lastOrNull { it.startsWith("RESULT_SUMMARY ") }
+    println("  subprocess exitCode=${sub.exitCode} summary=$summaryLine awtClasses=${sub.awtClasses.size}")
+    check(sub.exitCode == 0) { "M3-4 subprocess failed: exitCode=${sub.exitCode}\n${sub.output.takeLast(3000)}" }
+    check(sub.summary["isWarp"] == "true") { "M3-4 failed: expected isWarp=true, got ${sub.summary["isWarp"]}" }
+    check(sub.summary["adapter"]?.contains("Microsoft Basic Render Driver", ignoreCase = true) == true) {
+        "M3-4 failed: expected Microsoft Basic Render Driver, got ${sub.summary["adapter"]}"
+    }
+    check((sub.summary["debugErrors"]?.toIntOrNull() ?: -1) == 0) { "M3-4 failed: WARP debugErrors=${sub.summary["debugErrors"]}" }
+    check((sub.summary["liveObjects"]?.toIntOrNull() ?: -1) == 0) { "M3-4 failed: WARP liveObjects=${sub.summary["liveObjects"]}" }
+    check(sub.awtClasses.isEmpty()) { "M3-4 failed: ${sub.awtClasses.size} AWT classes loaded under WARP" }
+
+    val capRef = AtomicReference<CapturedFrame?>(null)
+    val underlayRectRef = AtomicReference<Rect?>(null)
+    val warpState = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 WARP Fallback Capture")
+    val warpRes = runDirectCompositionWindow(
+        state = warpState,
+        config = DirectCompositionConfig(
+            title = warpState.title,
+            widthDp = 820,
+            heightDp = 500,
+            x = 100,
+            y = 100,
+            darkTitleBar = true,
+            preferWarp = true,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onCloseRequest = { warpState.close() },
+    ) {
+        var planeState by remember { mutableStateOf<CompositionPlane?>(null) }
+        val synthRef = remember { AtomicReference<SyntheticUnderlaySurface?>(null) }
+
+        DisposableEffect(Unit) {
+            val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
+            val synth = createSyntheticUnderlay(480, 360)
+            plane.attachDxgiSwapChain(synth.swapChainHandle)
+            synth.renderFrame(1.4f)
+            synthRef.set(synth)
+            planeState = plane
+            onDispose {
+                planeState = null
+                synthRef.getAndSet(null)?.close()
+                plane.close()
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            try {
+                Win32TestBridge.setForeground(hwnd)
+                delay(200L)
+                Win32TestBridge.dwmFlush()
+                val cap = Win32TestBridge.captureClient(hwnd)
+                capRef.set(cap)
+                if (cap != null) {
+                    PngWriter.writeBgraPng(Win32TestBridge.capturesDir.resolve("m3_warp_capture.png"), cap.bgra, cap.width, cap.height)
+                }
+            } finally {
+                windowState.close()
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(Color(0xF0151C2C), Color(0xF0202A40))))
+                .padding(16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(2.dp, Color(0xFFFFB74D), RoundedCornerShape(10.dp))
+            ) {
+                planeState?.let { p ->
+                    NativeUnderlayPlane(
+                        plane = p,
+                        modifier = Modifier.fillMaxSize(),
+                        punchTransparentHole = true,
+                        onBoundsPxChanged = { r ->
+                            underlayRectRef.set(r)
+                            synthRef.get()?.resize(r.width.roundToInt().coerceAtLeast(1), r.height.roundToInt().coerceAtLeast(1))
+                        },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(14.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xB80B101C))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    BasicText(
+                        text = "WARP Software Fallback: ${windowState.adapterName}",
+                        style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    )
+                }
+            }
+        }
+    }
+
+    val cap = checkNotNull(capRef.get()) { "M3-4 failed: WARP capture returned null" }
+    check(!cap.isUniformWhiteOrBlank()) { "M3-4 failed: WARP capture was blank!" }
+    val uRect = checkNotNull(underlayRectRef.get()) { "M3-4 failed: underlay bounds missing" }
+    val greenHits = cap.countGreenBorderPixels(
+        uRect.left.roundToInt(), uRect.top.roundToInt(), uRect.right.roundToInt(), uRect.bottom.roundToInt()
+    )
+    println(
+        "  WARP capture=${cap.width}x${cap.height}, blank=false, greenHits=$greenHits, " +
+            "adapter=\"${warpRes.adapterName}\", debugErrors=${warpRes.debugErrorCount}, liveObjects=${warpRes.liveObjectCount}"
+    )
+    check(warpRes.isWarpAdapter) { "M3-4 failed: expected isWarpAdapter=true" }
+    check(greenHits >= 50) { "M3-4 failed: expected WARP underlay green border pixels >= 50, got $greenHits" }
+    check(warpRes.debugErrorCount == 0) { "M3-4 failed: WARP debugErrorCount=${warpRes.debugErrorCount}" }
+    check(warpRes.liveObjectCount == 0) { "M3-4 failed: WARP liveObjectCount=${warpRes.liveObjectCount}" }
+    println("  PASS: WARP software fallback rendered cleanly with 2-plane compositing, 0 AWT classes, 0 errors/leaks!")
+}
+
+private fun runM3InteractiveNoDesktopModuleProof() {
+    println("[M3-5] Running full interactive M3-1 suite (BasicTextField, clipboard, wheel, cursors, Dispatchers.Main, placement) under --limit-modules WITHOUT java.desktop...")
+    val sub = runSubprocess(
+        mainClass = "dev.composedcomp.harness.HarnessMainKt",
+        extraJvmArgs = listOf("--limit-modules", "java.base,java.logging,jdk.unsupported"),
+        appArgs = listOf("m3-interactive-only"),
+        timeoutSeconds = 60L,
+    )
+    println("  exitCode=${sub.exitCode}")
+    check(sub.exitCode == 0) { "M3-5 failed under --limit-modules without java.desktop:\n${sub.output.takeLast(3000)}" }
+    println("  PASS: full interactive desktop feature suite passed with java.desktop & java.datatransfer excluded from the JVM!")
+}

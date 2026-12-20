@@ -1,0 +1,1226 @@
+package dev.composedcomp
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asComposeCanvas
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.FrameRecomposer
+import androidx.compose.ui.platform.PlatformContext
+import androidx.compose.ui.platform.PlatformOutOfFrameExecutor
+import androidx.compose.ui.platform.TaskDispatchers
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.platform.ViewConfiguration
+import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.platform.registerSkikoComposeImplementation
+import androidx.compose.ui.scene.CanvasLayersComposeScene
+import androidx.compose.ui.scene.ComposeScene
+import androidx.compose.ui.scene.ComposeScenePointer
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import dev.composedcomp.internal.ComposeStartupPreloader
+import dev.composedcomp.internal.DcompAbi
+import dev.composedcomp.internal.DcompNative
+import dev.composedcomp.internal.NativeEventData
+import dev.composedcomp.internal.NativePlacement
+import dev.composedcomp.internal.SkikoD3D12SurfaceHost
+import dev.composedcomp.internal.Win32InputTranslator
+import dev.composedcomp.internal.Win32OutOfFrameExecutor
+import dev.composedcomp.internal.Win32UiDispatcher
+import dev.composedcomp.shims.Win32ClipText
+import dev.composedcomp.shims.Win32PointerIcon
+import dev.composedcomp.shims.Win32RuntimeHooks
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
+import org.jetbrains.skiko.MainUIDispatcher
+import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+private val activeHostWindowGate = AtomicBoolean(false)
+
+/**
+ * Diagnostics summary returned when [runDirectCompositionWindow] exits cleanly.
+ */
+public data class DirectCompositionRunResult(
+    public val composePresentCount: Long,
+    public val syncResizeCount: Long,
+    public val debugErrorCount: Int,
+    public val liveObjectCount: Int,
+    public val adapterName: String,
+    public val isWarpAdapter: Boolean,
+    public val frameTimestampsNanos: List<Long>,
+    public val debugLayerActive: Boolean = false,
+    public val dxgiDebugAvailable: Boolean = false,
+)
+
+/**
+ * Scope available inside a DirectComposition window's Compose content tree.
+ */
+public interface DirectCompositionWindowScope {
+    public val windowState: DirectCompositionWindowState
+
+    /**
+     * Creates a hardware DirectComposition visual plane behind ([CompositionPlaneLayer.Underlay])
+     * or above ([CompositionPlaneLayer.Overlay]) the Compose visual.
+     */
+    public fun createPlane(
+        layer: CompositionPlaneLayer = CompositionPlaneLayer.Underlay,
+        zOrder: Int = 0,
+    ): CompositionPlane
+
+    /**
+     * Creates a built-in D3D12/DXGI synthetic underlay surface (independent command queue & swapchain)
+     * useful for demos and multi-plane verification.
+     */
+    public fun createSyntheticUnderlay(widthPx: Int, heightPx: Int): SyntheticUnderlaySurface
+
+    /**
+     * Triggers full graphics device & swapchain recreation (also invoked automatically on
+     * `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET`).
+     */
+    public fun recreateGraphics(preferWarp: Boolean = false)
+
+    /**
+     * Registers callbacks invoked around D3D12/DXGI/DirectComposition graphics recreation.
+     * [onBeforeRelease] runs before the old D3D12 device is destroyed so device-dependent swapchains
+     * can be closed with zero leaks; [onAfterRecreate] runs once the new device is ready.
+     */
+    public fun addGraphicsLifecycleListener(
+        onBeforeRelease: () -> Unit = {},
+        onAfterRecreate: () -> Unit = {},
+    ): AutoCloseable
+
+    /**
+     * Registers a listener invoked after D3D12/DXGI/DirectComposition graphics are recreated.
+     */
+    public fun addOnGraphicsRecreatedListener(listener: () -> Unit): AutoCloseable
+
+    /**
+     * Reads UTF-16 plain text from the Win32 system clipboard (`null` if clipboard has no text).
+     */
+    public fun getClipboardText(): String?
+
+    /**
+     * Writes UTF-16 plain text to the Win32 system clipboard.
+     */
+    public fun setClipboardText(text: String)
+
+    /**
+     * Returns the current client area rectangle in screen physical pixels (`[left, top, right, bottom]`).
+     */
+    public fun getClientRectScreenPx(): IntArray
+
+    /**
+     * Runs [block] on the single Win32 UI thread (immediately if already on it, otherwise queued).
+     */
+    public fun runOnUiThread(block: () -> Unit)
+
+    /**
+     * Raw Win32 `HWND` pointer.
+     */
+    @UnsafeNativeHandleApi
+    public val hwnd: Long
+
+    /**
+     * Raw unwrapped `ID3D12Device*` pointer suitable for external renderers (e.g. `libmpv`).
+     */
+    @UnsafeNativeHandleApi
+    public val d3d12DeviceHandle: Long
+
+    /**
+     * Raw `ID3D12CommandQueue*` pointer.
+     */
+    @UnsafeNativeHandleApi
+    public val d3d12CommandQueueHandle: Long
+}
+
+private class Win32WindowInfo : WindowInfo {
+    override var isWindowFocused: Boolean by mutableStateOf(false)
+    override var containerSize: IntSize by mutableStateOf(IntSize.Zero)
+    override var containerDpSize: DpSize by mutableStateOf(DpSize.Zero)
+    override var keyboardModifiers: PointerKeyboardModifiers by mutableStateOf(PointerKeyboardModifiers())
+}
+
+private class Win32DpiViewConfiguration(
+    private val densityProvider: () -> Float,
+) : ViewConfiguration {
+    override val longPressTimeoutMillis: Long get() = 500L
+    override val doubleTapTimeoutMillis: Long get() = 300L
+    override val doubleTapMinTimeMillis: Long get() = 40L
+    override val touchSlop: Float get() = 18f * densityProvider()
+}
+
+private class Win32HostClipboard(
+    private val getText: () -> String?,
+    private val setText: (String) -> Unit,
+) : Clipboard {
+    override suspend fun getClipEntry(): ClipEntry? =
+        getText()?.let { ClipEntry(Win32ClipText(it)) }
+
+    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+        val text = when (val v = clipEntry?.nativeClipEntry) {
+            is Win32ClipText -> v.text
+            is CharSequence -> v.toString()
+            else -> ""
+        }
+        setText(text)
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override val nativeClipboard: Any
+        get() = this
+}
+
+private class Win32HostUriHandler(private val native: DcompNative) : UriHandler {
+    override fun openUri(uri: String) {
+        native.openUri(uri)
+    }
+}
+
+private class Win32HostPlatformContext(
+    override val windowInfo: WindowInfo,
+    override val clipboard: Clipboard,
+    override val uriHandler: UriHandler,
+    override val outOfFrameExecutor: PlatformOutOfFrameExecutor,
+    densityProvider: () -> Float,
+    private val onSetCursorId: (Int) -> Unit,
+) : PlatformContext {
+    override val taskDispatchers: TaskDispatchers = object : TaskDispatchers {
+        override val Default: CoroutineDispatcher = Dispatchers.Default
+        override val IO: CoroutineDispatcher = Dispatchers.IO
+    }
+
+    override val inputModeManager: InputModeManager = object : InputModeManager {
+        override var inputMode: InputMode by mutableStateOf(InputMode.Keyboard)
+        override fun requestInputMode(inputMode: InputMode): Boolean {
+            this.inputMode = inputMode
+            return true
+        }
+    }
+
+    override val viewConfiguration: ViewConfiguration = Win32DpiViewConfiguration(densityProvider)
+
+    override val fontFamilyResolver: FontFamily.Resolver = createFontFamilyResolver()
+
+    override val isWindowTransparent: Boolean = true
+
+    override fun setPointerIcon(pointerIcon: PointerIcon) {
+        val cursorId = when (pointerIcon) {
+            is Win32PointerIcon -> pointerIcon.cursorId
+            PointerIcon.Text -> Win32RuntimeHooks.CURSOR_IBEAM
+            PointerIcon.Hand -> Win32RuntimeHooks.CURSOR_HAND
+            PointerIcon.Crosshair -> Win32RuntimeHooks.CURSOR_CROSS
+            else -> Win32RuntimeHooks.CURSOR_ARROW
+        }
+        onSetCursorId(cursorId)
+    }
+}
+
+/**
+ * Verifies at startup that `:shims` preceded upstream `ui-desktop` / `foundation-desktop` / `skiko-awt`
+ * on the runtime classpath so AWT/Swing cannot be silently loaded.
+ */
+private fun verifyZeroAwtShimsActive(dispatcher: Win32UiDispatcher) {
+    check(PointerIcon.Default is Win32PointerIcon) {
+        "compose-dcomp zero-AWT shims are not active on the runtime classpath (PointerIcon.Default=${PointerIcon.Default::class.java.name}). " +
+            "Ensure the ':shims' JAR precedes 'ui-desktop' and 'foundation-desktop' on the JVM classpath."
+    }
+    check(MainUIDispatcher === dispatcher) {
+        "compose-dcomp MainUIDispatcher shim is shadowed on the runtime classpath (got ${MainUIDispatcher::class.java.name}). " +
+            "Ensure the ':shims' JAR precedes 'skiko-awt' on the JVM classpath."
+    }
+    val postDelayed = try {
+        val cls = Class.forName("androidx.compose.ui.Actuals_desktopKt")
+        cls.getDeclaredMethod("getPostDelayedDispatcher").invoke(null)
+    } catch (t: Throwable) {
+        error("Failed to verify Actuals_desktopKt zero-AWT shim: ${t.message}")
+    }
+    check(postDelayed === dispatcher) {
+        "compose-dcomp Actuals_desktopKt (CMP-10678) shim is shadowed on the runtime classpath (got $postDelayed). " +
+            "Ensure the ':shims' JAR precedes 'ui-desktop' on the JVM classpath."
+    }
+}
+
+/**
+ * Creates and runs a standalone, zero-AWT Win32 + DirectComposition + Skiko D3D12 window
+ * hosting Compose Multiplatform on the calling thread (which becomes the dedicated Win32 UI thread).
+ *
+ * Currently supports one active window per JVM process (sequential calls are supported).
+ *
+ * Returns a [DirectCompositionRunResult] once the window closes and all GPU/COM/DComp resources
+ * have been deterministically torn down.
+ */
+public fun runDirectCompositionWindow(
+    state: DirectCompositionWindowState = DirectCompositionWindowState(),
+    config: DirectCompositionConfig = DirectCompositionConfig(),
+    exceptionHandler: DirectCompositionExceptionHandler = DirectCompositionExceptionHandler.Default,
+    recordFrameTimestamps: Boolean = false,
+    onFramePresented: ((FrameTelemetry) -> Unit)? = null,
+    onCloseRequest: () -> Unit = { state.close() },
+    onReady: ((DirectCompositionWindowScope) -> Unit)? = null,
+    content: @Composable DirectCompositionWindowScope.() -> Unit,
+): DirectCompositionRunResult {
+    check(activeHostWindowGate.compareAndSet(false, true)) {
+        "Another DirectComposition window is already active in this JVM process. " +
+            "compose-dcomp currently supports one active window at a time (sequential windows are supported)."
+    }
+
+    val native = DcompNative.load(config.nativeLibraryPath)
+    var globalInitDone = false
+    var winHandle: MemorySegment? = null
+    var callbackArena: Arena? = null
+    var loopArena: Arena? = null
+
+    val handleLock = ReentrantReadWriteLock()
+    val handleAlive = AtomicBoolean(false)
+
+    val running = AtomicBoolean(true)
+    val shouldClose = AtomicBoolean(false)
+    val dirtyCompose = AtomicBoolean(true)
+    val dirtyVisuals = AtomicBoolean(true)
+    val isMinimized = AtomicBoolean(false)
+    val isVisible = AtomicBoolean(false)
+
+    var frameSlotAcquired = false
+    var inRenderFrame = false
+    var inSyncResize = false
+    var pendingResize: Triple<Int, Int, Float>? = null
+    var mouseEntered = false
+    var lastMousePos = Offset.Zero
+    var currentDpiScale = 1f
+    var currentPreferWarp = config.preferWarp
+    var consecutiveDeviceLost = 0
+    var syncResizeCount = 0L
+    var composePresentCount = 0L
+    var debugLayerActive = false
+    var dxgiDebugAvailable = false
+    var debugErrors = 0
+    var liveObjects = 0
+    val frameTimestamps = if (recordFrameTimestamps) ArrayList<Long>(2048) else null
+    val activeTouchPointers = LinkedHashMap<Int, ComposeScenePointer>()
+
+    val trackedPlanes = mutableListOf<NativeCompositionPlane>()
+    val trackedSynths = mutableListOf<SyntheticUnderlaySurface>()
+    val graphicsBeforeReleaseListeners = CopyOnWriteArrayList<() -> Unit>()
+    val graphicsRecreatedListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    var skikoHost: SkikoD3D12SurfaceHost? = null
+    var frameRecomposer: FrameRecomposer? = null
+    var scene: ComposeScene? = null
+    var outOfFrameExecutor: Win32OutOfFrameExecutor? = null
+    var dispatcher: Win32UiDispatcher? = null
+    var adapterName = ""
+    var isWarp = false
+
+    val prevUiDispatcher = Win32RuntimeHooks.uiDispatcher
+    val prevIsOnUiThread = Win32RuntimeHooks.isOnUiThread
+    val prevClipGet = Win32RuntimeHooks.clipboardGetText
+    val prevClipSet = Win32RuntimeHooks.clipboardSetText
+    val prevWheelLines = Win32RuntimeHooks.wheelScrollLinesProvider
+    var hooksInstalled = false
+
+    val safeHandleException: (Throwable) -> Unit = { throwable ->
+        try {
+            exceptionHandler.onException(throwable)
+        } catch (nested: Throwable) {
+            System.err.println("[compose-dcomp] Exception inside exceptionHandler: ${nested.stackTraceToString()}")
+        }
+    }
+
+    fun safeWakeWindow() {
+        handleLock.read {
+            val wh = winHandle
+            if (handleAlive.get() && wh != null) {
+                native.wakeWindow(wh)
+            }
+        }
+    }
+
+    try {
+        val initFlags =
+            (if (config.enableDebugLayer) DcompAbi.INIT_FLAG_DEBUG_LAYER else 0) or
+            (if (config.preferWarp) DcompAbi.INIT_FLAG_PREFER_WARP else 0)
+        val initRes = native.globalInit(initFlags)
+        check(initRes == DcompAbi.OK) { "dcomp_global_init failed: ${DcompAbi.resultName(initRes)}" }
+        globalInitDone = true
+
+        // Launch DXGI + D3D12 device/queue/fence creation asynchronously on a native worker thread,
+        // and simultaneously pre-load Skiko native + DirectWrite FontMgr + framework classes across cores.
+        native.prewarmD3D12Async(initFlags)
+        ComposeStartupPreloader.startAsync()
+        if (config.enableDebugLayer) {
+            native.resetDebugErrorCount()
+        }
+
+        // Initialize Compose UI runtime on the UI thread IN PARALLEL with background D3D12 + Skiko/FontMgr warmup.
+        registerSkikoComposeImplementation()
+
+        val uiDispatcher = Win32UiDispatcher(
+            uiThreadId = Thread.currentThread().threadId(),
+            wakeWindow = ::safeWakeWindow,
+        )
+        dispatcher = uiDispatcher
+
+        val safeClipboardGet: () -> String? = {
+            handleLock.read {
+                val cur = winHandle
+                if (handleAlive.get() && cur != null) native.clipboardGetText(cur) else null
+            }
+        }
+        val safeClipboardSet: (String) -> Unit = { text ->
+            handleLock.read {
+                val cur = winHandle
+                if (handleAlive.get() && cur != null) {
+                    native.clipboardSetText(cur, text)
+                }
+            }
+        }
+
+        Win32RuntimeHooks.uiDispatcher = uiDispatcher
+        Win32RuntimeHooks.isOnUiThread = { uiDispatcher.isOnUiThread() }
+        Win32RuntimeHooks.clipboardGetText = safeClipboardGet
+        Win32RuntimeHooks.clipboardSetText = safeClipboardSet
+        Win32RuntimeHooks.wheelScrollLinesProvider = { native.getWheelScrollLines() }
+        hooksInstalled = true
+
+        // Fail fast if upstream Compose/Skiko JARs shadowed our zero-AWT shims
+        verifyZeroAwtShimsActive(uiDispatcher)
+
+        val windowInfo = Win32WindowInfo().apply {
+            containerSize = IntSize(config.widthDp, config.heightDp)
+            containerDpSize = DpSize(config.widthDp.dp, config.heightDp.dp)
+            isWindowFocused = false
+        }
+
+        val oofe = Win32OutOfFrameExecutor(uiDispatcher, safeHandleException)
+        outOfFrameExecutor = oofe
+
+        val platformContext = Win32HostPlatformContext(
+            windowInfo = windowInfo,
+            clipboard = Win32HostClipboard(safeClipboardGet, safeClipboardSet),
+            uriHandler = Win32HostUriHandler(native),
+            outOfFrameExecutor = oofe,
+            densityProvider = { currentDpiScale },
+            onSetCursorId = { cursorId ->
+                val cur = winHandle
+                if (handleAlive.get() && cur != null) native.setCursor(cur, cursorId)
+            },
+        )
+
+        val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+            safeHandleException(throwable)
+        }
+
+        val markComposeDirty = {
+            dirtyCompose.set(true)
+            safeWakeWindow()
+        }
+
+        val recomposer = FrameRecomposer(uiDispatcher + coroutineExceptionHandler) {
+            markComposeDirty()
+        }
+        frameRecomposer = recomposer
+
+        val composeScene = CanvasLayersComposeScene(
+            frameRecomposer = recomposer,
+            density = Density(1f),
+            layoutDirection = LayoutDirection.Ltr,
+            size = IntSize(config.widthDp, config.heightDp),
+            platformContext = platformContext,
+            invalidateLayout = markComposeDirty,
+            invalidateDraw = markComposeDirty,
+        )
+        scene = composeScene
+
+        val effectiveTitle = if (state.title.isNotEmpty()) state.title else config.title
+        val effectiveDarkTitleBar = state.darkTitleBar && config.darkTitleBar
+        val effectiveAlwaysOnTop = state.alwaysOnTop || config.alwaysOnTop
+        state.syncInitialFlags(darkTitleBar = effectiveDarkTitleBar, alwaysOnTop = effectiveAlwaysOnTop)
+
+        // Claim the prewarmed D3D12 device, create hidden HWND, composition swapchain, and DirectComposition tree.
+        val wh = native.createWindow(
+            widthDp = config.widthDp,
+            heightDp = config.heightDp,
+            x = config.x,
+            y = config.y,
+            resizable = config.resizable,
+            decorated = config.decorated,
+            visible = false, // show ONLY after Frame 0 is presented & committed -> zero flash!
+            darkTitlebar = effectiveDarkTitleBar,
+            alwaysOnTop = effectiveAlwaysOnTop,
+            preferWarp = config.preferWarp,
+            debugLayer = config.enableDebugLayer,
+            title = effectiveTitle,
+        )
+        winHandle = wh
+        handleAlive.set(true)
+        debugLayerActive = if (config.enableDebugLayer) native.isDebugLayerActive(wh) else false
+
+        val cbArena = Arena.ofConfined()
+        callbackArena = cbArena
+        val lpArena = Arena.ofConfined()
+        loopArena = lpArena
+        val quitOut = lpArena.allocate(ValueLayout.JAVA_INT)
+        val frameReadyOut = lpArena.allocate(ValueLayout.JAVA_INT)
+
+        // Wait for background Skiko DLL + DirectWrite FontMgr prewarm (typically already finished during D3D12 init)
+        ComposeStartupPreloader.awaitSkikoReady()
+
+        val host = SkikoD3D12SurfaceHost(native, wh)
+        skikoHost = host
+        var d3dHandles = native.getD3D12Handles(wh)
+        adapterName = native.getAdapterName(wh)
+        isWarp = d3dHandles.isWarp
+        currentDpiScale = d3dHandles.dpiScale
+
+        // Reconcile actual monitor DPI and client pixel size before first composition/layout
+        if (d3dHandles.dpiScale != 1f) {
+            composeScene.density = Density(d3dHandles.dpiScale)
+        }
+        val actualSize = IntSize(d3dHandles.widthPx, d3dHandles.heightPx)
+        if (composeScene.size != actualSize) {
+            composeScene.size = actualSize
+        }
+        windowInfo.containerSize = actualSize
+        windowInfo.containerDpSize = DpSize(
+            (d3dHandles.widthPx / d3dHandles.dpiScale).dp,
+            (d3dHandles.heightPx / d3dHandles.dpiScale).dp,
+        )
+        state.updateNativeMetrics(d3dHandles.widthPx, d3dHandles.heightPx, d3dHandles.dpiScale)
+        state.updateAdapterInfo(adapterName, isWarp)
+        state.updateSyncResizeCount(0L)
+        state.updateTelemetry(
+            FrameTelemetry(
+                composePresentCount = 0L,
+                syncResizeCount = 0L,
+                lastFrameNanos = 0L,
+                isWarpAdapter = isWarp,
+                adapterName = adapterName,
+            )
+        )
+
+        fun assertOnUiThread(apiName: String) {
+            check(uiDispatcher.isOnUiThread()) { "$apiName must be called on the Win32 UI thread" }
+        }
+
+        fun runOnUiThreadSafe(block: () -> Unit) {
+            if (uiDispatcher.isOnUiThread()) {
+                block()
+            } else {
+                uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable { block() })
+            }
+        }
+
+        fun recoverGraphics(preferWarp: Boolean) {
+            assertOnUiThread("recreateGraphics")
+            currentPreferWarp = preferWarp
+            for (listener in graphicsBeforeReleaseListeners) {
+                try {
+                    listener()
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                }
+            }
+            for (p in trackedPlanes) {
+                p.resetCachedBounds()
+            }
+            val res = host.recreateAfterDeviceLost(preferWarp)
+            check(res == DcompAbi.OK) { "Failed to recreate D3D12/DComp graphics: ${DcompAbi.resultName(res)}" }
+            d3dHandles = native.getD3D12Handles(wh)
+            adapterName = native.getAdapterName(wh)
+            isWarp = d3dHandles.isWarp
+            debugLayerActive = native.isDebugLayerActive(wh)
+            state.updateAdapterInfo(adapterName, isWarp)
+            frameSlotAcquired = false
+            dirtyCompose.set(true)
+            dirtyVisuals.set(true)
+            for (listener in graphicsRecreatedListeners) {
+                try {
+                    listener()
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                }
+            }
+        }
+
+        fun handleDeviceLost(): Boolean {
+            consecutiveDeviceLost++
+            if (consecutiveDeviceLost > 3) {
+                error("Unrecoverable D3D12 device loss after 3 consecutive recovery attempts")
+            }
+            // Fall back to WARP automatically if repeated hardware TDR occurs
+            val useWarp = currentPreferWarp || (consecutiveDeviceLost >= 2)
+            recoverGraphics(useWarp)
+            return true
+        }
+
+        fun renderComposeFrame(syncInterval: Int) {
+            if (inRenderFrame || !running.get()) return
+            inRenderFrame = true
+            try {
+                if (!host.hasValidSurfaces()) {
+                    recoverGraphics(currentPreferWarp)
+                    return
+                }
+                // Clear dirtyCompose BEFORE performFrame so background invalidations during frame are never lost
+                dirtyCompose.set(false)
+
+                val now = System.nanoTime()
+                try {
+                    uiDispatcher.drainDueTasks(safeHandleException)
+                    oofe.drain()
+                    recomposer.performFrame(now)
+                    uiDispatcher.drainDueTasks(safeHandleException)
+                    composeScene.measureAndLayout()
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                }
+
+                val bbIdx = native.getCurrentBackbufferIndex(wh)
+                val prepRes = native.prepareBackbuffer(wh, bbIdx)
+                if (prepRes == DcompAbi.ERR_DEVICE_LOST) {
+                    handleDeviceLost()
+                    return
+                }
+                check(prepRes == DcompAbi.OK) { "dcomp_window_prepare_backbuffer failed: ${DcompAbi.resultName(prepRes)}" }
+
+                val surface = host.surfaceForBackbuffer(bbIdx)
+                val skiaCanvas = surface.canvas
+                val saveCount = skiaCanvas.save()
+                try {
+                    // Clear to fully transparent premultiplied black so underlay planes shine through alpha areas
+                    skiaCanvas.clear(0x00000000)
+                    composeScene.draw(skiaCanvas.asComposeCanvas())
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                } finally {
+                    skiaCanvas.restoreToCount(saveCount)
+                }
+
+                surface.flushAndSubmit(syncCpu = false)
+                val presentRes = native.presentAndCommit(wh, syncInterval, 0)
+                if (presentRes == DcompAbi.ERR_DEVICE_LOST) {
+                    handleDeviceLost()
+                    return
+                }
+                check(presentRes == DcompAbi.OK) { "dcomp_window_present_and_commit failed: ${DcompAbi.resultName(presentRes)}" }
+
+                consecutiveDeviceLost = 0
+                composePresentCount++
+                dirtyVisuals.set(false)
+                if (recomposer.hasPendingWork() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw) {
+                    dirtyCompose.set(true)
+                }
+                val finishNs = System.nanoTime()
+                frameTimestamps?.add(finishNs)
+                val telemetry = FrameTelemetry(
+                    composePresentCount = composePresentCount,
+                    syncResizeCount = syncResizeCount,
+                    lastFrameNanos = finishNs,
+                    isWarpAdapter = isWarp,
+                    adapterName = adapterName,
+                )
+                state.updateTelemetry(telemetry)
+                onFramePresented?.invoke(telemetry)
+            } finally {
+                inRenderFrame = false
+            }
+        }
+
+        fun applySyncResize(initialW: Int, initialH: Int, initialDpi: Float) {
+            if (!running.get() || initialW <= 0 || initialH <= 0) return
+            // Never close/reallocate Skia surfaces mid-draw; latch and apply immediately after frame finishes.
+            if (inRenderFrame || inSyncResize) {
+                pendingResize = Triple(initialW, initialH, initialDpi)
+                return
+            }
+            inSyncResize = true
+            try {
+                var target: Triple<Int, Int, Float>? = Triple(initialW, initialH, initialDpi)
+                while (target != null && running.get()) {
+                    val (newW, newH, newDpi) = target
+                    pendingResize = null
+
+                    val scale = if (newDpi > 0f) newDpi else 1f
+                    currentDpiScale = scale
+                    val sizeChanged = (host.widthPx != newW || host.heightPx != newH)
+
+                    state.updateNativeMetrics(newW, newH, scale)
+                    windowInfo.containerSize = IntSize(newW, newH)
+                    windowInfo.containerDpSize = DpSize((newW / scale).dp, (newH / scale).dp)
+                    composeScene.density = Density(scale)
+                    composeScene.size = IntSize(newW, newH)
+
+                    if (sizeChanged) {
+                        val resizeRes = host.resize(newW, newH)
+                        if (resizeRes == DcompAbi.ERR_DEVICE_LOST) {
+                            handleDeviceLost()
+                        } else if (resizeRes != DcompAbi.OK) {
+                            recoverGraphics(currentPreferWarp)
+                        }
+                        syncResizeCount++
+                        state.updateSyncResizeCount(syncResizeCount)
+                        frameSlotAcquired = false
+                        // Present synchronously inside WM_SIZE with syncInterval=0 + atomic DComp::Commit for zero-flash live resize
+                        renderComposeFrame(syncInterval = 0)
+                    }
+                    target = pendingResize
+                }
+            } catch (t: Throwable) {
+                safeHandleException(t)
+            } finally {
+                inSyncResize = false
+            }
+        }
+
+        fun handleNativeEvent(ev: NativeEventData) {
+            try {
+                when (ev.type) {
+                    DcompAbi.EVENT_CLOSE_REQUESTED -> {
+                        onCloseRequest()
+                    }
+                    DcompAbi.EVENT_FOCUS_CHANGED -> {
+                        val focused = ev.i0 != 0
+                        windowInfo.isWindowFocused = focused
+                        state.updateFocus(focused)
+                        windowInfo.keyboardModifiers = Win32InputTranslator.toModifiers(ev.modifiers)
+                        if (!focused) {
+                            activeTouchPointers.clear()
+                            composeScene.cancelPointerInput()
+                        }
+                    }
+                    DcompAbi.EVENT_STATE_CHANGED -> {
+                        val mode = when (ev.i0) {
+                            DcompAbi.PLACEMENT_MINIMIZED -> WindowPlacementMode.Minimized
+                            DcompAbi.PLACEMENT_MAXIMIZED -> WindowPlacementMode.Maximized
+                            DcompAbi.PLACEMENT_FULLSCREEN -> WindowPlacementMode.Fullscreen
+                            else -> WindowPlacementMode.Normal
+                        }
+                        val wasMinimized = isMinimized.getAndSet(mode == WindowPlacementMode.Minimized)
+                        state.updatePlacementModeFromNative(mode)
+                        if (wasMinimized && mode != WindowPlacementMode.Minimized) {
+                            frameSlotAcquired = false
+                            dirtyCompose.set(true)
+                        }
+                    }
+                    DcompAbi.EVENT_THEME_CHANGED -> {
+                        dirtyCompose.set(true)
+                    }
+                    DcompAbi.EVENT_DPI_CHANGED -> {
+                        val scale = if (ev.f0 > 0f) ev.f0 else 1f
+                        currentDpiScale = scale
+                        composeScene.density = Density(scale)
+                        windowInfo.containerDpSize = DpSize((host.widthPx / scale).dp, (host.heightPx / scale).dp)
+                        state.updateNativeMetrics(host.widthPx, host.heightPx, scale)
+                        dirtyCompose.set(true)
+                    }
+                    DcompAbi.EVENT_RESIZED -> {
+                        applySyncResize(ev.i0, ev.i1, ev.f0)
+                    }
+                    DcompAbi.EVENT_MOUSE_MOVE -> {
+                        val pos = Offset(ev.f0, ev.f1)
+                        lastMousePos = pos
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        val btns = Win32InputTranslator.toPointerButtons(ev.buttonsMask)
+                        windowInfo.keyboardModifiers = mods
+                        if (!mouseEntered) {
+                            mouseEntered = true
+                            composeScene.sendPointerEvent(
+                                eventType = PointerEventType.Enter,
+                                position = pos,
+                                timeMillis = ev.timestampMs,
+                                type = PointerType.Mouse,
+                                buttons = btns,
+                                keyboardModifiers = mods,
+                            )
+                        }
+                        composeScene.sendPointerEvent(
+                            eventType = PointerEventType.Move,
+                            position = pos,
+                            timeMillis = ev.timestampMs,
+                            type = PointerType.Mouse,
+                            buttons = btns,
+                            keyboardModifiers = mods,
+                        )
+                    }
+                    DcompAbi.EVENT_MOUSE_LEAVE -> {
+                        mouseEntered = false
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        composeScene.sendPointerEvent(
+                            eventType = PointerEventType.Exit,
+                            position = lastMousePos,
+                            timeMillis = ev.timestampMs,
+                            type = PointerType.Mouse,
+                            buttons = PointerButtons(),
+                            keyboardModifiers = mods,
+                        )
+                    }
+                    DcompAbi.EVENT_MOUSE_BUTTON -> {
+                        val pos = Offset(ev.f0, ev.f1)
+                        lastMousePos = pos
+                        val down = ev.i1 != 0
+                        val btn = Win32InputTranslator.toPointerButton(ev.i0)
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        val btns = Win32InputTranslator.toPointerButtons(ev.buttonsMask)
+                        windowInfo.keyboardModifiers = mods
+                        composeScene.sendPointerEvent(
+                            eventType = if (down) PointerEventType.Press else PointerEventType.Release,
+                            position = pos,
+                            timeMillis = ev.timestampMs,
+                            type = PointerType.Mouse,
+                            buttons = btns,
+                            keyboardModifiers = mods,
+                            button = btn,
+                        )
+                    }
+                    DcompAbi.EVENT_MOUSE_WHEEL -> {
+                        val pos = Offset(ev.f0, ev.f1)
+                        lastMousePos = pos
+                        Win32RuntimeHooks.lastWheelScrollLines = ev.i1
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        val btns = Win32InputTranslator.toPointerButtons(ev.buttonsMask)
+                        // Shift + vertical wheel maps to horizontal scroll (matching Windows UX)
+                        val scrollDelta = if (mods.isShiftPressed && ev.f2 == 0f && ev.f3 != 0f) {
+                            Offset(ev.f3, 0f)
+                        } else {
+                            Offset(ev.f2, ev.f3)
+                        }
+                        windowInfo.keyboardModifiers = mods
+                        composeScene.sendPointerEvent(
+                            eventType = PointerEventType.Scroll,
+                            position = pos,
+                            scrollDelta = scrollDelta,
+                            timeMillis = ev.timestampMs,
+                            type = PointerType.Mouse,
+                            buttons = btns,
+                            keyboardModifiers = mods,
+                        )
+                    }
+                    DcompAbi.EVENT_KEY -> {
+                        platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
+                        val down = ev.i3 != 0
+                        val key = Win32InputTranslator.toComposeKey(ev.i0, ev.i2)
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        windowInfo.keyboardModifiers = mods
+                        val keyEvent = KeyEvent(
+                            key = key,
+                            type = if (down) KeyEventType.KeyDown else KeyEventType.KeyUp,
+                            codePoint = 0,
+                            isCtrlPressed = mods.isCtrlPressed,
+                            isMetaPressed = mods.isMetaPressed,
+                            isAltPressed = mods.isAltPressed,
+                            isShiftPressed = mods.isShiftPressed,
+                        )
+                        composeScene.sendKeyEvent(keyEvent)
+                    }
+                    DcompAbi.EVENT_CHAR -> {
+                        val cp = ev.i2
+                        if (cp > 0) {
+                            val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                            val keyEvent = KeyEvent(
+                                key = Key.Unknown,
+                                type = KeyEventType.Unknown,
+                                codePoint = cp,
+                                isCtrlPressed = mods.isCtrlPressed,
+                                isMetaPressed = mods.isMetaPressed,
+                                isAltPressed = mods.isAltPressed,
+                                isShiftPressed = mods.isShiftPressed,
+                            )
+                            composeScene.sendKeyEvent(keyEvent)
+                        }
+                    }
+                    DcompAbi.EVENT_POINTER_TOUCH -> {
+                        platformContext.inputModeManager.requestInputMode(InputMode.Touch)
+                        val rawId = ev.i0
+                        val pid = PointerId(rawId.toUInt().toLong())
+                        val pos = Offset(ev.f0, ev.f1)
+                        val phase = ev.i1 // 1=down, 2=move, 3=up, 4=cancel
+                        val mods = Win32InputTranslator.toModifiers(ev.modifiers)
+                        windowInfo.keyboardModifiers = mods
+
+                        if (phase == 4) {
+                            activeTouchPointers.remove(rawId)
+                            composeScene.cancelPointerInput()
+                        } else {
+                            val pressed = (phase != 3)
+                            val ptr = ComposeScenePointer(
+                                id = pid,
+                                position = pos,
+                                pressed = pressed,
+                                type = PointerType.Touch,
+                                pressure = ev.f2,
+                            )
+                            activeTouchPointers[rawId] = ptr
+                            val etype = when (phase) {
+                                1 -> PointerEventType.Press
+                                3 -> PointerEventType.Release
+                                else -> PointerEventType.Move
+                            }
+                            // Pass ALL active touch contacts so Compose multi-touch gestures work cleanly
+                            composeScene.sendPointerEvent(
+                                eventType = etype,
+                                pointers = activeTouchPointers.values.toList(),
+                                timeMillis = ev.timestampMs,
+                                keyboardModifiers = mods,
+                            )
+                            if (phase == 3) {
+                                activeTouchPointers.remove(rawId)
+                            }
+                        }
+                    }
+                    DcompAbi.EVENT_POINTER_CANCEL -> {
+                        if ((ev.flags and 0x1) != 0) {
+                            activeTouchPointers.remove(ev.i0)
+                        } else {
+                            activeTouchPointers.clear()
+                        }
+                        composeScene.cancelPointerInput()
+                    }
+                    DcompAbi.EVENT_WAKE -> {
+                        uiDispatcher.clearWakeFlag()
+                    }
+                }
+            } catch (t: Throwable) {
+                safeHandleException(t)
+            }
+        }
+
+        // Bind state mutators cleanly (marshaling off-UI-thread mutations onto Win32 UI thread;
+        // deferring bounds/placement changes if currently inside a frame to avoid re-entrant surface destruction)
+        fun runWindowMutationSafe(deferIfInFrame: Boolean = false, action: () -> Unit) {
+            if (!handleAlive.get()) return
+            if (uiDispatcher.isOnUiThread() && !(deferIfInFrame && (inRenderFrame || inSyncResize))) {
+                action()
+            } else {
+                uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
+                    if (handleAlive.get()) action()
+                })
+            }
+        }
+
+        state.onTitleChanged = { title -> runWindowMutationSafe { native.setTitle(wh, title) } }
+        state.onPlacementModeChanged = { mode ->
+            runWindowMutationSafe(deferIfInFrame = true) {
+                val m = when (mode) {
+                    WindowPlacementMode.Normal -> DcompAbi.PLACEMENT_NORMAL
+                    WindowPlacementMode.Minimized -> DcompAbi.PLACEMENT_MINIMIZED
+                    WindowPlacementMode.Maximized -> DcompAbi.PLACEMENT_MAXIMIZED
+                    WindowPlacementMode.Fullscreen -> DcompAbi.PLACEMENT_FULLSCREEN
+                }
+                native.setPlacementMode(wh, m)
+            }
+        }
+        state.onAlwaysOnTopChanged = { enabled -> runWindowMutationSafe { native.setAlwaysOnTop(wh, enabled) } }
+        state.onDarkTitleBarChanged = { enabled -> runWindowMutationSafe { native.setDarkTitlebar(wh, enabled) } }
+        state.onMinMaxSizeChanged = { minW, minH, maxW, maxH ->
+            runWindowMutationSafe(deferIfInFrame = true) { native.setMinMaxSize(wh, minW, minH, maxW, maxH) }
+        }
+        state.onSetIconBgra = { pixels, w, h ->
+            runWindowMutationSafe {
+                val res = native.setIconBgra(wh, pixels, w, h)
+                check(res == DcompAbi.OK) { "dcomp_window_set_icon_bgra failed: ${DcompAbi.resultName(res)}" }
+            }
+        }
+        state.onCapturePlacement = {
+            assertOnUiThread("capturePlacement")
+            val p = native.getPlacement(wh)
+            val m = when (p.mode) {
+                DcompAbi.PLACEMENT_MINIMIZED -> WindowPlacementMode.Minimized
+                DcompAbi.PLACEMENT_MAXIMIZED -> WindowPlacementMode.Maximized
+                DcompAbi.PLACEMENT_FULLSCREEN -> WindowPlacementMode.Fullscreen
+                else -> WindowPlacementMode.Normal
+            }
+            WindowPlacementSnapshot(p.x, p.y, p.width, p.height, m)
+        }
+        state.onRestorePlacement = { snap ->
+            runWindowMutationSafe(deferIfInFrame = true) {
+                val m = when (snap.mode) {
+                    WindowPlacementMode.Normal -> DcompAbi.PLACEMENT_NORMAL
+                    WindowPlacementMode.Minimized -> DcompAbi.PLACEMENT_MINIMIZED
+                    WindowPlacementMode.Maximized -> DcompAbi.PLACEMENT_MAXIMIZED
+                    WindowPlacementMode.Fullscreen -> DcompAbi.PLACEMENT_FULLSCREEN
+                }
+                val res = native.setPlacement(wh, NativePlacement(snap.x, snap.y, snap.width, snap.height, m))
+                check(res == DcompAbi.OK) { "dcomp_window_set_placement failed: ${DcompAbi.resultName(res)}" }
+            }
+        }
+        state.onSetBoundsPx = { x, y, w, h ->
+            runWindowMutationSafe(deferIfInFrame = true) {
+                val res = native.setBoundsPx(wh, x, y, w, h)
+                check(res == DcompAbi.OK) { "dcomp_window_set_bounds_px failed: ${DcompAbi.resultName(res)}" }
+            }
+        }
+        state.onRequestClose = {
+            shouldClose.set(true)
+            safeWakeWindow()
+        }
+
+        val scope = object : DirectCompositionWindowScope {
+            override val windowState: DirectCompositionWindowState = state
+
+            override fun createPlane(layer: CompositionPlaneLayer, zOrder: Int): CompositionPlane {
+                assertOnUiThread("createPlane")
+                check(handleAlive.get()) { "Window is closed" }
+                val nativeLayer = if (layer == CompositionPlaneLayer.Overlay) DcompAbi.PLANE_OVERLAY else DcompAbi.PLANE_UNDERLAY
+                val planeHandle = native.createPlane(wh, nativeLayer, zOrder)
+                val plane = NativeCompositionPlane(
+                    native = native,
+                    handle = planeHandle,
+                    layer = layer,
+                    assertUiThread = { assertOnUiThread("CompositionPlane") },
+                    onVisualDirty = { dirtyVisuals.set(true) },
+                    onClosed = { trackedPlanes.remove(it) },
+                )
+                trackedPlanes.add(plane)
+                dirtyVisuals.set(true)
+                return plane
+            }
+
+            override fun createSyntheticUnderlay(widthPx: Int, heightPx: Int): SyntheticUnderlaySurface {
+                assertOnUiThread("createSyntheticUnderlay")
+                check(handleAlive.get()) { "Window is closed" }
+                val synthHandle = native.synthCreate(wh, widthPx, heightPx)
+                val synth = SyntheticUnderlaySurface(native, synthHandle) { closedSynth ->
+                    trackedSynths.remove(closedSynth)
+                }
+                trackedSynths.add(synth)
+                return synth
+            }
+
+            override fun recreateGraphics(preferWarp: Boolean) {
+                recoverGraphics(preferWarp)
+            }
+
+            override fun addGraphicsLifecycleListener(
+                onBeforeRelease: () -> Unit,
+                onAfterRecreate: () -> Unit,
+            ): AutoCloseable {
+                graphicsBeforeReleaseListeners.add(onBeforeRelease)
+                graphicsRecreatedListeners.add(onAfterRecreate)
+                return AutoCloseable {
+                    graphicsBeforeReleaseListeners.remove(onBeforeRelease)
+                    graphicsRecreatedListeners.remove(onAfterRecreate)
+                }
+            }
+
+            override fun addOnGraphicsRecreatedListener(listener: () -> Unit): AutoCloseable {
+                graphicsRecreatedListeners.add(listener)
+                return AutoCloseable { graphicsRecreatedListeners.remove(listener) }
+            }
+
+            override fun getClipboardText(): String? = safeClipboardGet()
+
+            override fun setClipboardText(text: String) {
+                safeClipboardSet(text)
+            }
+
+            override fun getClientRectScreenPx(): IntArray {
+                check(handleAlive.get()) { "Window is closed" }
+                return native.getClientRectScreen(wh)
+            }
+
+            override fun runOnUiThread(block: () -> Unit) {
+                runOnUiThreadSafe(block)
+            }
+
+            @UnsafeNativeHandleApi
+            override val hwnd: Long
+                get() = if (handleAlive.get()) native.getHwnd(wh) else 0L
+
+            @UnsafeNativeHandleApi
+            override val d3d12DeviceHandle: Long
+                get() = if (handleAlive.get()) d3dHandles.devicePtr else 0L
+
+            @UnsafeNativeHandleApi
+            override val d3d12CommandQueueHandle: Long
+                get() = if (handleAlive.get()) d3dHandles.commandQueuePtr else 0L
+        }
+
+        native.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)
+
+        composeScene.setContent {
+            content(scope)
+        }
+
+        // Frame 0: render & commit while still hidden, then apply initial placement/show -> guaranteed flash-free startup!
+        renderComposeFrame(syncInterval = 0)
+        if (config.visibleOnStart) {
+            isVisible.set(true)
+            when (state.placementMode) {
+                WindowPlacementMode.Normal -> native.showWindow(wh, true)
+                WindowPlacementMode.Maximized -> native.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
+                WindowPlacementMode.Minimized -> {
+                    isMinimized.set(true)
+                    native.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
+                }
+                WindowPlacementMode.Fullscreen -> {
+                    native.showWindow(wh, true)
+                    native.setPlacementMode(wh, DcompAbi.PLACEMENT_FULLSCREEN)
+                }
+            }
+        }
+        onReady?.invoke(scope)
+
+        // Main Win32 + DirectComposition frame loop
+        var waitableTimeoutStreak = 0
+        while (running.get() && !shouldClose.get()) {
+            val quit = native.pollEvents(wh, quitOut)
+            if (quit || shouldClose.get()) break
+
+            // Apply any deferred resize latched while inside a frame
+            pendingResize?.let { (pw, ph, pdpi) ->
+                pendingResize = null
+                applySyncResize(pw, ph, pdpi)
+            }
+
+            uiDispatcher.drainDueTasks(safeHandleException)
+            oofe.drain()
+
+            val needsComposeFrame = dirtyCompose.get() ||
+                recomposer.hasPendingWork() ||
+                composeScene.hasPendingMeasureOrLayout ||
+                composeScene.hasPendingDraw
+
+            val canPresentNow = !isMinimized.get() && (isVisible.get() || composePresentCount == 0L)
+
+            if (needsComposeFrame && canPresentNow) {
+                if (config.vsync && !frameSlotAcquired) {
+                    if (uiDispatcher.hasReadyWork()) {
+                        continue
+                    }
+                    val waitMs = uiDispatcher.nextTimeoutMillis(maxWaitMs = 16L).coerceAtLeast(1)
+                    val ready = native.waitEvents(wh, waitMs, waitForFrameLatency = true, frameReadyOut)
+                    if (ready) {
+                        frameSlotAcquired = true
+                        waitableTimeoutStreak = 0
+                    } else {
+                        // Guard against livelock if DWM stops signaling frame_latency_waitable (e.g. RDP/null handle)
+                        waitableTimeoutStreak++
+                        if (waitableTimeoutStreak < 3) {
+                            continue
+                        }
+                        waitableTimeoutStreak = 0
+                    }
+                }
+                val syncInterval = if (config.vsync) 1 else 0
+                renderComposeFrame(syncInterval = syncInterval)
+                frameSlotAcquired = false
+            } else if (dirtyVisuals.getAndSet(false)) {
+                val cRes = native.commitVisuals(wh)
+                if (cRes == DcompAbi.ERR_DEVICE_LOST) {
+                    handleDeviceLost()
+                }
+            } else {
+                // Double-check readiness after clearing wake flag so no background wakeup can be lost before sleeping
+                uiDispatcher.clearWakeFlag()
+                if (shouldClose.get() || uiDispatcher.hasReadyWork() || dirtyVisuals.get() ||
+                    (canPresentNow && (dirtyCompose.get() || recomposer.hasPendingWork() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw))
+                ) {
+                    continue
+                }
+                val waitMs = uiDispatcher.nextTimeoutMillis(maxWaitMs = 250L)
+                native.waitEvents(wh, waitMs, waitForFrameLatency = false, frameReadyOut)
+            }
+        }
+    } finally {
+        running.set(false)
+        state.clearNativeHooks()
+
+        winHandle?.let { wh ->
+            try { native.clearCallbacks(wh) } catch (_: Throwable) {}
+        }
+
+        // Strict teardown order:
+        // 1. Close Compose scene & recomposer FIRST so DisposableEffect.onDispose stops any background underlay threads cleanly.
+        try { scene?.close() } catch (_: Throwable) {}
+        try { frameRecomposer?.close() } catch (_: Throwable) {}
+        try { outOfFrameExecutor?.dispose() } catch (_: Throwable) {}
+        try { dispatcher?.shutdown() } catch (_: Throwable) {}
+
+        // 2. Close any remaining caller planes & synthetic underlays before destroying D3D12 device.
+        for (p in trackedPlanes.toList()) {
+            try { p.close() } catch (_: Throwable) {}
+        }
+        trackedPlanes.clear()
+        for (s in trackedSynths.toList()) {
+            try { s.close() } catch (_: Throwable) {}
+        }
+        trackedSynths.clear()
+
+        // 3. Restore runtime shims hooks.
+        if (hooksInstalled) {
+            Win32RuntimeHooks.uiDispatcher = prevUiDispatcher
+            Win32RuntimeHooks.isOnUiThread = prevIsOnUiThread
+            Win32RuntimeHooks.clipboardGetText = prevClipGet
+            Win32RuntimeHooks.clipboardSetText = prevClipSet
+            Win32RuntimeHooks.wheelScrollLinesProvider = prevWheelLines
+        }
+
+        // 4. Release Skiko Surfaces + Targets + DirectContext BEFORE native D3D12 device teardown.
+        try { skikoHost?.close() } catch (_: Throwable) {}
+
+        // 5. Synchronize with any in-flight cross-thread wakeWindow() before destroying DcompWindow*.
+        handleLock.write {
+            handleAlive.set(false)
+            winHandle?.let { wh ->
+                try { native.destroyWindow(wh) } catch (_: Throwable) {}
+                winHandle = null
+            }
+        }
+        try { callbackArena?.close() } catch (_: Throwable) {}
+        try { loopArena?.close() } catch (_: Throwable) {}
+
+        // 6. Query debug/leak diagnostics AFTER full D3D12 teardown and ALWAYS shut down COM/global init.
+        dxgiDebugAvailable = try { native.isDxgiDebugAvailable() } catch (_: Throwable) { false }
+        debugErrors = try { native.getDebugErrorCount() } catch (_: Throwable) { 0 }
+        liveObjects = try { native.reportLiveObjects() } catch (_: Throwable) { 0 }
+        if (globalInitDone) {
+            try { native.globalShutdown() } catch (_: Throwable) {}
+        }
+
+        activeHostWindowGate.set(false)
+    }
+
+    return DirectCompositionRunResult(
+        composePresentCount = composePresentCount,
+        syncResizeCount = syncResizeCount,
+        debugErrorCount = debugErrors,
+        liveObjectCount = liveObjects,
+        adapterName = adapterName,
+        isWarpAdapter = isWarp,
+        frameTimestampsNanos = frameTimestamps ?: emptyList(),
+        debugLayerActive = debugLayerActive,
+        dxgiDebugAvailable = dxgiDebugAvailable,
+    )
+}

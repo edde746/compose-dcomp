@@ -1,0 +1,1221 @@
+#include "dcomp_host_internal.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+
+static constexpr wchar_t kWindowClassName[] = L"ComposeDcompHostWindowClass";
+
+static uint32_t query_modifiers() {
+    uint32_t mods = 0;
+    const bool lctrl = (GetKeyState(VK_LCONTROL) & 0x8000) != 0;
+    const bool rctrl = (GetKeyState(VK_RCONTROL) & 0x8000) != 0;
+    const bool lalt  = (GetKeyState(VK_LMENU) & 0x8000) != 0;
+    const bool ralt  = (GetKeyState(VK_RMENU) & 0x8000) != 0;
+    const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= DCOMP_MOD_SHIFT;
+    if (ctrl) mods |= DCOMP_MOD_CTRL;
+    if (alt)  mods |= DCOMP_MOD_ALT;
+    if (((GetKeyState(VK_LWIN) & 0x8000) != 0) || ((GetKeyState(VK_RWIN) & 0x8000) != 0)) {
+        mods |= DCOMP_MOD_META;
+    }
+    // Windows synthesizes LCTRL + RALT for AltGr on European keyboard layouts.
+    // Mark MOD_ALT_GRAPH and strip the synthetic CTRL/ALT bits unless RCTRL/LALT is separately held.
+    if (ralt && lctrl) {
+        mods |= DCOMP_MOD_ALT_GRAPH;
+        if (!rctrl) mods &= ~DCOMP_MOD_CTRL;
+        if (!lalt)  mods &= ~DCOMP_MOD_ALT;
+    }
+    if ((GetKeyState(VK_CAPITAL) & 0x0001) != 0) mods |= DCOMP_MOD_CAPS_LOCK;
+    if ((GetKeyState(VK_NUMLOCK) & 0x0001) != 0) mods |= DCOMP_MOD_NUM_LOCK;
+    if ((GetKeyState(VK_SCROLL) & 0x0001) != 0)  mods |= DCOMP_MOD_SCROLL_LCK;
+    return mods;
+}
+
+static uint32_t buttons_mask_from_wparam(WPARAM wParam) {
+    uint32_t mask = 0;
+    if ((wParam & MK_LBUTTON) != 0)  mask |= DCOMP_BTN_PRIMARY;
+    if ((wParam & MK_RBUTTON) != 0)  mask |= DCOMP_BTN_SECONDARY;
+    if ((wParam & MK_MBUTTON) != 0)  mask |= DCOMP_BTN_TERTIARY;
+    if ((wParam & MK_XBUTTON1) != 0) mask |= DCOMP_BTN_BACK;
+    if ((wParam & MK_XBUTTON2) != 0) mask |= DCOMP_BTN_FORWARD;
+    return mask;
+}
+
+static HCURSOR load_system_cursor(int32_t cursor_id) {
+    LPCWSTR idc = IDC_ARROW;
+    switch (cursor_id) {
+        case DCOMP_CURSOR_ARROW:     idc = IDC_ARROW; break;
+        case DCOMP_CURSOR_IBEAM:     idc = IDC_IBEAM; break;
+        case DCOMP_CURSOR_HAND:      idc = IDC_HAND; break;
+        case DCOMP_CURSOR_CROSS:     idc = IDC_CROSS; break;
+        case DCOMP_CURSOR_WAIT:      idc = IDC_WAIT; break;
+        case DCOMP_CURSOR_SIZE_NS:   idc = IDC_SIZENS; break;
+        case DCOMP_CURSOR_SIZE_WE:   idc = IDC_SIZEWE; break;
+        case DCOMP_CURSOR_SIZE_NWSE: idc = IDC_SIZENWSE; break;
+        case DCOMP_CURSOR_SIZE_NESW: idc = IDC_SIZENESW; break;
+        case DCOMP_CURSOR_SIZE_ALL:  idc = IDC_SIZEALL; break;
+        case DCOMP_CURSOR_NO:        idc = IDC_NO; break;
+        default:                     idc = IDC_ARROW; break;
+    }
+    return LoadCursorW(nullptr, idc);
+}
+
+static void emit_event(DcompWindow* win, DcompEvent& ev) {
+    if (!win || !win->on_event) return;
+    ev.timestamp_ms = GetTickCount64();
+    win->on_event(win->user_data, &ev);
+}
+
+static int32_t resolve_key_location(WPARAM vk, UINT scancode, bool extended) {
+    switch (vk) {
+        case VK_SHIFT: {
+            UINT mapped = MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX);
+            return (mapped == VK_RSHIFT) ? DCOMP_KEY_LOC_RIGHT : DCOMP_KEY_LOC_LEFT;
+        }
+        case VK_LSHIFT:   return DCOMP_KEY_LOC_LEFT;
+        case VK_RSHIFT:   return DCOMP_KEY_LOC_RIGHT;
+        case VK_CONTROL:  return extended ? DCOMP_KEY_LOC_RIGHT : DCOMP_KEY_LOC_LEFT;
+        case VK_LCONTROL: return DCOMP_KEY_LOC_LEFT;
+        case VK_RCONTROL: return DCOMP_KEY_LOC_RIGHT;
+        case VK_MENU:     return extended ? DCOMP_KEY_LOC_RIGHT : DCOMP_KEY_LOC_LEFT;
+        case VK_LMENU:    return DCOMP_KEY_LOC_LEFT;
+        case VK_RMENU:    return DCOMP_KEY_LOC_RIGHT;
+        case VK_LWIN:     return DCOMP_KEY_LOC_LEFT;
+        case VK_RWIN:     return DCOMP_KEY_LOC_RIGHT;
+        case VK_NUMPAD0: case VK_NUMPAD1: case VK_NUMPAD2: case VK_NUMPAD3:
+        case VK_NUMPAD4: case VK_NUMPAD5: case VK_NUMPAD6: case VK_NUMPAD7:
+        case VK_NUMPAD8: case VK_NUMPAD9: case VK_MULTIPLY: case VK_ADD:
+        case VK_SUBTRACT: case VK_DECIMAL: case VK_DIVIDE: case VK_SEPARATOR:
+            return DCOMP_KEY_LOC_NUMPAD;
+        case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END:
+        case VK_PRIOR: case VK_NEXT: case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+            return extended ? DCOMP_KEY_LOC_STANDARD : DCOMP_KEY_LOC_NUMPAD;
+        case VK_RETURN:
+            return extended ? DCOMP_KEY_LOC_NUMPAD : DCOMP_KEY_LOC_STANDARD;
+        default:
+            return DCOMP_KEY_LOC_STANDARD;
+    }
+}
+
+static bool open_clipboard_with_retry(HWND owner) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (OpenClipboard(owner)) {
+            return true;
+        }
+        if (attempt < 3) {
+            Sleep(5);
+        }
+    }
+    return false;
+}
+
+static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    DcompWindow* win = reinterpret_cast<DcompWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        win = reinterpret_cast<DcompWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(win));
+        if (win) {
+            win->hwnd = hwnd;
+            win->wake_hwnd.store(hwnd, std::memory_order_release);
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    if (!win) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    switch (msg) {
+        case WM_NCDESTROY: {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            win->wake_hwnd.store(nullptr, std::memory_order_release);
+            win->hwnd = nullptr;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+            ValidateRect(hwnd, nullptr);
+            return 0;
+
+        case kWmAppWake: {
+            win->wake_pending.store(false, std::memory_order_release);
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_WAKE;
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_CLOSE: {
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_CLOSE_REQUESTED;
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE: {
+            if (lParam != 0) {
+                const auto* param = reinterpret_cast<const wchar_t*>(lParam);
+                if (std::wcscmp(param, L"ImmersiveColorSet") == 0) {
+                    DcompEvent ev{};
+                    ev.type = DCOMP_EVENT_THEME_CHANGED;
+                    emit_event(win, ev);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS: {
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_FOCUS_CHANGED;
+            ev.i0 = (msg == WM_SETFOCUS) ? 1 : 0;
+            ev.modifiers = query_modifiers();
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_ENTERSIZEMOVE: {
+            win->in_size_move = true;
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_ENTER_SIZE_MOVE;
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_EXITSIZEMOVE: {
+            win->in_size_move = false;
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_EXIT_SIZE_MOVE;
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_SIZE: {
+            const uint32_t w = LOWORD(lParam);
+            const uint32_t h = HIWORD(lParam);
+            if (wParam == SIZE_MINIMIZED) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = DCOMP_PLACEMENT_MINIMIZED;
+                emit_event(win, ev);
+                return 0;
+            }
+            if (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = win->fullscreen
+                    ? DCOMP_PLACEMENT_FULLSCREEN
+                    : ((wParam == SIZE_MAXIMIZED) ? DCOMP_PLACEMENT_MAXIMIZED : DCOMP_PLACEMENT_NORMAL);
+                emit_event(win, ev);
+            }
+            if (w > 0 && h > 0) {
+                win->width_px = w;
+                win->height_px = h;
+                // Keep win->dpi_scale authoritative from CreateWindowExW and WM_DPICHANGED so
+                // nested SetWindowPos() inside WM_DPICHANGED cannot clobber the new DPI scale.
+                if (win->dpi_scale <= 0.0f) {
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    win->dpi_scale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+                }
+                if (win->on_sync_resize) {
+                    win->on_sync_resize(win->user_data, w, h, win->dpi_scale);
+                } else {
+                    DcompEvent ev{};
+                    ev.type = DCOMP_EVENT_RESIZED;
+                    ev.i0 = static_cast<int32_t>(w);
+                    ev.i1 = static_cast<int32_t>(h);
+                    ev.f0 = win->dpi_scale;
+                    emit_event(win, ev);
+                }
+            }
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            const UINT dpi_x = LOWORD(wParam);
+            const UINT dpi_y = HIWORD(wParam);
+            if (dpi_x > 0) {
+                win->dpi_scale = static_cast<float>(dpi_x) / 96.0f;
+            }
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_DPI_CHANGED;
+            ev.i2 = static_cast<int32_t>(dpi_x);
+            ev.i3 = static_cast<int32_t>(dpi_y);
+            ev.f0 = win->dpi_scale;
+            if (suggested) {
+                ev.i0 = suggested->right - suggested->left;
+                ev.i1 = suggested->bottom - suggested->top;
+            }
+            emit_event(win, ev);
+            // Do not override fullscreen monitor geometry with a suggested non-fullscreen rect
+            if (suggested && !win->fullscreen) {
+                SetWindowPos(
+                    hwnd, nullptr,
+                    suggested->left, suggested->top,
+                    suggested->right - suggested->left,
+                    suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                );
+            }
+            return 0;
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (win->fullscreen) {
+                return 0;
+            }
+            const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+            const DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+            const UINT dpi = GetDpiForWindow(hwnd);
+            if (win->min_width_px > 0 || win->min_height_px > 0) {
+                RECT rc{0, 0, static_cast<LONG>(win->min_width_px), static_cast<LONG>(win->min_height_px)};
+                AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi > 0 ? dpi : 96);
+                if (win->min_width_px > 0)  mmi->ptMinTrackSize.x = rc.right - rc.left;
+                if (win->min_height_px > 0) mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+            }
+            if (win->max_width_px > 0 || win->max_height_px > 0) {
+                RECT rc{0, 0, static_cast<LONG>(win->max_width_px), static_cast<LONG>(win->max_height_px)};
+                AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi > 0 ? dpi : 96);
+                if (win->max_width_px > 0)  mmi->ptMaxTrackSize.x = rc.right - rc.left;
+                if (win->max_height_px > 0) mmi->ptMaxTrackSize.y = rc.bottom - rc.top;
+            }
+            return 0;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(load_system_cursor(win->cursor_id));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_MOUSEMOVE: {
+            if (!win->mouse_inside) {
+                win->mouse_inside = true;
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+            }
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_MOUSE_MOVE;
+            ev.modifiers = query_modifiers();
+            ev.buttons_mask = buttons_mask_from_wparam(wParam);
+            ev.f0 = static_cast<float>(GET_X_LPARAM(lParam));
+            ev.f1 = static_cast<float>(GET_Y_LPARAM(lParam));
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE: {
+            win->mouse_inside = false;
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_MOUSE_LEAVE;
+            ev.modifiers = query_modifiers();
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
+            int32_t btn = DCOMP_MOUSE_BUTTON_PRIMARY;
+            bool down = false;
+            switch (msg) {
+                case WM_LBUTTONDOWN: btn = DCOMP_MOUSE_BUTTON_PRIMARY;   down = true;  break;
+                case WM_LBUTTONUP:   btn = DCOMP_MOUSE_BUTTON_PRIMARY;   down = false; break;
+                case WM_RBUTTONDOWN: btn = DCOMP_MOUSE_BUTTON_SECONDARY; down = true;  break;
+                case WM_RBUTTONUP:   btn = DCOMP_MOUSE_BUTTON_SECONDARY; down = false; break;
+                case WM_MBUTTONDOWN: btn = DCOMP_MOUSE_BUTTON_TERTIARY;  down = true;  break;
+                case WM_MBUTTONUP:   btn = DCOMP_MOUSE_BUTTON_TERTIARY;  down = false; break;
+                case WM_XBUTTONDOWN:
+                    btn = (GET_XBUTTON_WPARAM(wParam) == XBUTTON1) ? DCOMP_MOUSE_BUTTON_BACK : DCOMP_MOUSE_BUTTON_FORWARD;
+                    down = true;
+                    break;
+                case WM_XBUTTONUP:
+                    btn = (GET_XBUTTON_WPARAM(wParam) == XBUTTON1) ? DCOMP_MOUSE_BUTTON_BACK : DCOMP_MOUSE_BUTTON_FORWARD;
+                    down = false;
+                    break;
+                default: break;
+            }
+            const uint32_t mask = buttons_mask_from_wparam(wParam);
+            if (down) {
+                if (win->active_mouse_buttons == 0) {
+                    SetCapture(hwnd);
+                }
+                win->active_mouse_buttons |= (1u << btn);
+            } else {
+                win->active_mouse_buttons &= ~(1u << btn);
+                if (win->active_mouse_buttons == 0 && GetCapture() == hwnd) {
+                    ReleaseCapture();
+                }
+            }
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_MOUSE_BUTTON;
+            ev.modifiers = query_modifiers();
+            ev.buttons_mask = mask;
+            ev.i0 = btn;
+            ev.i1 = down ? 1 : 0;
+            ev.f0 = static_cast<float>(GET_X_LPARAM(lParam));
+            ev.f1 = static_cast<float>(GET_Y_LPARAM(lParam));
+            emit_event(win, ev);
+            return (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) ? TRUE : 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (win->active_mouse_buttons != 0) {
+                win->active_mouse_buttons = 0;
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_POINTER_CANCEL;
+                ev.flags = 0x2u; // mouse capture lost
+                emit_event(win, ev);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+            UINT scroll_lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0);
+
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_MOUSE_WHEEL;
+            ev.modifiers = query_modifiers();
+            ev.buttons_mask = buttons_mask_from_wparam(wParam);
+            // Preserve WHEEL_PAGESCROLL (0xFFFFFFFF -> -1) explicitly
+            ev.i1 = (scroll_lines == WHEEL_PAGESCROLL) ? -1 : static_cast<int32_t>(scroll_lines);
+            ev.f0 = static_cast<float>(pt.x);
+            ev.f1 = static_cast<float>(pt.y);
+            if (msg == WM_MOUSEWHEEL) {
+                // Positive WM_MOUSEWHEEL is wheel-up; Compose scrollDelta.y negative scrolls up.
+                ev.f2 = 0.0f;
+                ev.f3 = -delta;
+            } else {
+                ev.f2 = delta;
+                ev.f3 = 0.0f;
+            }
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+            const UINT scancode = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
+            const bool extended = ((lParam & (1LL << 24)) != 0);
+            const bool repeat = down && ((lParam & (1LL << 30)) != 0);
+            const int32_t loc = resolve_key_location(wParam, scancode, extended);
+
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_KEY;
+            ev.modifiers = query_modifiers();
+            ev.i0 = static_cast<int32_t>(wParam);
+            ev.i1 = static_cast<int32_t>(scancode);
+            ev.i2 = loc;
+            ev.i3 = down ? 1 : 0;
+            ev.flags = (repeat ? 1u : 0u) | (extended ? 2u : 0u);
+            emit_event(win, ev);
+
+            // Forward only true OS window-menu system combos (Alt+F4, Alt+Space); avoid DefWindowProc
+            // entering the hidden menu-bar modal loop on bare Alt or F10.
+            if (msg == WM_SYSKEYDOWN && (wParam == VK_F4 || wParam == VK_SPACE)) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            return 0;
+        }
+
+        case WM_SYSCHAR: {
+            // Do NOT emit DCOMP_EVENT_CHAR for Alt+<key> shortcuts (prevents typing letters into TextFields).
+            // Forward Alt+Space to DefWindowProc for the system window menu; suppress beep on other Alt combos.
+            if (wParam == VK_SPACE) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            return 0;
+        }
+
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wParam);
+            uint32_t codepoint = 0;
+            if (ch >= 0xD800 && ch <= 0xDBFF) {
+                win->high_surrogate = ch;
+                return 0;
+            } else if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                if (win->high_surrogate != 0) {
+                    codepoint = 0x10000u + (((static_cast<uint32_t>(win->high_surrogate) - 0xD800u) << 10) |
+                                            (static_cast<uint32_t>(ch) - 0xDC00u));
+                    win->high_surrogate = 0;
+                } else {
+                    return 0;
+                }
+            } else {
+                win->high_surrogate = 0;
+                codepoint = static_cast<uint32_t>(ch);
+            }
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_CHAR;
+            ev.modifiers = query_modifiers();
+            ev.i2 = static_cast<int32_t>(codepoint);
+            emit_event(win, ev);
+            return 0;
+        }
+
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP:
+        case WM_POINTERCAPTURECHANGED: {
+            const UINT32 pointer_id = GET_POINTERID_WPARAM(wParam);
+            if (msg == WM_POINTERCAPTURECHANGED) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_POINTER_CANCEL;
+                ev.i0 = static_cast<int32_t>(pointer_id);
+                ev.flags = 0x1u; // touch capture lost
+                emit_event(win, ev);
+                return 0;
+            }
+            POINTER_INPUT_TYPE ptype = PT_POINTER;
+            if (GetPointerType(pointer_id, &ptype) && ptype == PT_TOUCH) {
+                POINTER_TOUCH_INFO touch_info{};
+                if (GetPointerTouchInfo(pointer_id, &touch_info)) {
+                    if (msg == WM_POINTERDOWN && GetForegroundWindow() != hwnd) {
+                        SetFocus(hwnd);
+                    }
+                    POINT pt = touch_info.pointerInfo.ptPixelLocation;
+                    ScreenToClient(hwnd, &pt);
+                    const bool canceled = (touch_info.pointerInfo.pointerFlags & POINTER_FLAG_CANCELED) != 0;
+                    const float pressure = ((touch_info.touchMask & TOUCH_MASK_PRESSURE) != 0)
+                        ? (static_cast<float>(touch_info.pressure) / 1024.0f)
+                        : ((msg == WM_POINTERUP || canceled) ? 0.0f : 1.0f);
+
+                    DcompEvent ev{};
+                    ev.type = DCOMP_EVENT_POINTER_TOUCH;
+                    ev.modifiers = query_modifiers();
+                    ev.i0 = static_cast<int32_t>(pointer_id);
+                    ev.i1 = canceled ? 4 : ((msg == WM_POINTERDOWN) ? 1 : ((msg == WM_POINTERUP) ? 3 : 2));
+                    ev.f0 = static_cast<float>(pt.x);
+                    ev.f1 = static_cast<float>(pt.y);
+                    ev.f2 = pressure;
+                    emit_event(win, ev);
+                    return 0;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static bool ensure_window_class_registered() {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (g_state.window_class_atom != 0) {
+        return true;
+    }
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    // Intentionally omit CS_DBLCLKS: Compose detects double/triple taps from normal Press/Release
+    // sequences; enabling CS_DBLCLKS replaces the 2nd press with WM_*BUTTONDBLCLK.
+    wc.style = 0;
+    wc.lpfnWndProc = dcomp_wnd_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kWindowClassName;
+    ATOM atom = RegisterClassExW(&wc);
+    if (atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+    g_state.window_class_atom = atom != 0 ? atom : 1;
+    return true;
+}
+
+static void apply_dark_titlebar(HWND hwnd, bool enabled) {
+    BOOL val = enabled ? TRUE : FALSE;
+    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+ / Win11), fallback 19
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val)))) {
+        DwmSetWindowAttribute(hwnd, 19, &val, sizeof(val));
+    }
+}
+
+static uint32_t clamp_dim(uint32_t val, uint32_t min_v, uint32_t max_v) {
+    uint32_t out = std::max<uint32_t>(1u, val);
+    if (min_v > 0 && out < min_v) out = min_v;
+    if (max_v > 0 && out > max_v) out = max_v;
+    return out;
+}
+
+extern "C" {
+
+DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWindow** out_win) {
+    if (!cfg || !out_win || cfg->struct_size < sizeof(DcompWindowConfig)) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    if (cfg->width_dp == 0 || cfg->height_dp == 0) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    *out_win = nullptr;
+
+    if (!g_state.initialized.load(std::memory_order_acquire)) {
+        DcompResult init_res = dcomp_global_init(
+            DCOMP_HOST_ABI_VERSION,
+            (cfg->debug_layer ? DCOMP_INIT_FLAG_DEBUG_LAYER : 0u) |
+            (cfg->prefer_warp ? DCOMP_INIT_FLAG_PREFER_WARP : 0u)
+        );
+        if (init_res != DCOMP_OK) {
+            return init_res;
+        }
+    }
+
+    if (!ensure_window_class_registered()) {
+        return DCOMP_ERR_WIN32;
+    }
+
+    auto* win = new (std::nothrow) DcompWindow();
+    if (!win) {
+        return DCOMP_ERR_OUT_OF_MEMORY;
+    }
+
+    win->ui_thread_id = GetCurrentThreadId();
+    win->resizable = (cfg->resizable != 0);
+    win->decorated = (cfg->decorated != 0);
+    win->debug_layer = (cfg->debug_layer != 0);
+    win->prefer_warp = (cfg->prefer_warp != 0) || g_state.prefer_warp.load(std::memory_order_relaxed);
+
+    DWORD style = 0;
+    if (win->decorated) {
+        style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        if (win->resizable) {
+            style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+        }
+    } else {
+        style = WS_POPUP;
+    }
+
+    DWORD ex_style = WS_EX_NOREDIRECTIONBITMAP;
+    if (cfg->always_on_top != 0) {
+        ex_style |= WS_EX_TOPMOST;
+    }
+
+    UINT initial_dpi = GetDpiForSystem();
+    if (initial_dpi == 0) initial_dpi = 96;
+    const float initial_scale = static_cast<float>(initial_dpi) / 96.0f;
+
+    const uint32_t req_w_px = std::max<uint32_t>(1u, static_cast<uint32_t>(cfg->width_dp * initial_scale + 0.5f));
+    const uint32_t req_h_px = std::max<uint32_t>(1u, static_cast<uint32_t>(cfg->height_dp * initial_scale + 0.5f));
+
+    RECT rc{0, 0, static_cast<LONG>(req_w_px), static_cast<LONG>(req_h_px)};
+    AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, initial_dpi);
+
+    const int win_x = (cfg->x == INT32_MIN) ? CW_USEDEFAULT : cfg->x;
+    const int win_y = (cfg->y == INT32_MIN) ? CW_USEDEFAULT : cfg->y;
+    const wchar_t* title = cfg->title_utf16 ? reinterpret_cast<const wchar_t*>(cfg->title_utf16) : L"Compose DirectComposition";
+
+    HWND hwnd = CreateWindowExW(
+        ex_style,
+        kWindowClassName,
+        title,
+        style,
+        win_x,
+        win_y,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        nullptr,
+        nullptr,
+        GetModuleHandleW(nullptr),
+        win
+    );
+    if (!hwnd) {
+        delete win;
+        return DCOMP_ERR_WIN32;
+    }
+    win->hwnd = hwnd;
+    win->wake_hwnd.store(hwnd, std::memory_order_release);
+
+    // If created on a secondary monitor with different DPI than system primary, adjust to target DPI cleanly
+    const UINT actual_dpi = GetDpiForWindow(hwnd);
+    if (actual_dpi > 0 && actual_dpi != initial_dpi) {
+        const float actual_scale = static_cast<float>(actual_dpi) / 96.0f;
+        const uint32_t adj_w = std::max<uint32_t>(1u, static_cast<uint32_t>(cfg->width_dp * actual_scale + 0.5f));
+        const uint32_t adj_h = std::max<uint32_t>(1u, static_cast<uint32_t>(cfg->height_dp * actual_scale + 0.5f));
+        RECT adj_rc{0, 0, static_cast<LONG>(adj_w), static_cast<LONG>(adj_h)};
+        AdjustWindowRectExForDpi(&adj_rc, style, FALSE, ex_style, actual_dpi);
+        SetWindowPos(
+            hwnd, nullptr, 0, 0,
+            adj_rc.right - adj_rc.left, adj_rc.bottom - adj_rc.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        );
+    }
+    win->dpi_scale = (actual_dpi > 0) ? (static_cast<float>(actual_dpi) / 96.0f) : initial_scale;
+
+    RECT client_rc{};
+    GetClientRect(hwnd, &client_rc);
+    win->width_px = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.right - client_rc.left));
+    win->height_px = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.bottom - client_rc.top));
+
+    if (cfg->dark_titlebar != 0) {
+        apply_dark_titlebar(hwnd, true);
+    }
+
+    DcompResult gfx_res = dcomp_graphics_init(win);
+    if (gfx_res != DCOMP_OK) {
+        win->wake_hwnd.store(nullptr, std::memory_order_release);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+        delete win;
+        return gfx_res;
+    }
+
+    if (cfg->visible != 0) {
+        ShowWindow(hwnd, SW_SHOW);
+    }
+
+    *out_win = win;
+    return DCOMP_OK;
+}
+
+DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
+    if (!win) return;
+    win->closing = true;
+    win->wake_hwnd.store(nullptr, std::memory_order_release);
+    win->on_event = nullptr;
+    win->on_sync_resize = nullptr;
+
+    // Orphan any surviving caller-owned planes so they never hold dangling DcompWindow* pointers
+    dcomp_planes_orphan_all(win);
+    dcomp_graphics_destroy(win);
+
+    // Clear icons from HWND and destroy window BEFORE freeing HICON handles
+    if (win->hwnd) {
+        if (win->icon_big) {
+            SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, 0);
+        }
+        if (win->icon_small) {
+            SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, 0);
+        }
+        SetWindowLongPtrW(win->hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(win->hwnd);
+        win->hwnd = nullptr;
+    }
+    if (win->icon_big) {
+        DestroyIcon(win->icon_big);
+        win->icon_big = nullptr;
+    }
+    if (win->icon_small) {
+        DestroyIcon(win->icon_small);
+        win->icon_small = nullptr;
+    }
+    delete win;
+}
+
+DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
+    if (!win || !win->hwnd) return;
+    ShowWindow(win->hwnd, visible ? SW_SHOW : SW_HIDE);
+}
+
+DCOMP_API void dcomp_window_set_callbacks(
+    DcompWindow* win,
+    DcompEventCallback on_event,
+    DcompSyncResizeCallback on_sync_resize,
+    void* user_data
+) {
+    if (!win) return;
+    win->on_event = on_event;
+    win->on_sync_resize = on_sync_resize;
+    win->user_data = user_data;
+}
+
+DCOMP_API DcompResult dcomp_window_poll_events(DcompWindow* win, int32_t* out_quit) {
+    if (!win) return DCOMP_ERR_INVALID_ARG;
+    if (out_quit) *out_quit = 0;
+
+    MSG msg{};
+    // Cap messages drained per tick to prevent render starvation under high-rate pointer floods
+    for (int drained = 0; drained < 256 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++drained) {
+        if (msg.message == WM_QUIT) {
+            if (out_quit) *out_quit = 1;
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_window_wait_events(
+    DcompWindow* win,
+    uint32_t timeout_ms,
+    int32_t wait_for_frame_latency,
+    int32_t* out_frame_ready
+) {
+    if (!win) return DCOMP_ERR_INVALID_ARG;
+    if (out_frame_ready) *out_frame_ready = 0;
+
+    if (wait_for_frame_latency != 0 && win->frame_latency_waitable != nullptr) {
+        HANDLE h = win->frame_latency_waitable;
+        DWORD r = MsgWaitForMultipleObjectsEx(1, &h, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (r == WAIT_FAILED) {
+            return DCOMP_ERR_WIN32;
+        }
+        if (r == WAIT_OBJECT_0) {
+            if (out_frame_ready) *out_frame_ready = 1;
+        }
+    } else {
+        DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (r == WAIT_FAILED) {
+            return DCOMP_ERR_WIN32;
+        }
+    }
+    return DCOMP_OK;
+}
+
+DCOMP_API void dcomp_window_wake(DcompWindow* win) {
+    if (!win) return;
+    HWND target = win->wake_hwnd.load(std::memory_order_acquire);
+    if (!target) return;
+    if (!win->wake_pending.exchange(true, std::memory_order_acq_rel)) {
+        if (!PostMessageW(target, kWmAppWake, 0, 0)) {
+            win->wake_pending.store(false, std::memory_order_release);
+        }
+    }
+}
+
+DCOMP_API void dcomp_window_set_title(DcompWindow* win, const uint16_t* utf16_title) {
+    if (!win || !win->hwnd || !utf16_title) return;
+    SetWindowTextW(win->hwnd, reinterpret_cast<const wchar_t*>(utf16_title));
+}
+
+DCOMP_API void dcomp_window_set_cursor(DcompWindow* win, int32_t cursor_id) {
+    if (!win) return;
+    win->cursor_id = cursor_id;
+    if (win->mouse_inside && win->hwnd) {
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            LRESULT hit = SendMessageW(win->hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+            if (hit == HTCLIENT) {
+                SetCursor(load_system_cursor(cursor_id));
+            }
+        }
+    }
+}
+
+static void exit_fullscreen_internal(DcompWindow* win, bool restore_placement) {
+    if (!win || !win->hwnd || !win->fullscreen) return;
+    win->fullscreen = false;
+
+    // Preserve live WS_EX_TOPMOST flag if toggled while fullscreen
+    const DWORD current_ex = static_cast<DWORD>(GetWindowLongPtrW(win->hwnd, GWL_EXSTYLE));
+    DWORD restored_ex = (win->saved_ex_style & ~WS_EX_TOPMOST) | (current_ex & WS_EX_TOPMOST);
+
+    SetWindowLongPtrW(win->hwnd, GWL_STYLE, win->saved_style & ~(WS_MAXIMIZE | WS_MINIMIZE));
+    SetWindowLongPtrW(win->hwnd, GWL_EXSTYLE, restored_ex);
+
+    if (restore_placement && win->has_saved_placement) {
+        WINDOWPLACEMENT wp = win->saved_placement;
+        if (!IsWindowVisible(win->hwnd)) {
+            wp.showCmd = SW_HIDE;
+        }
+        SetWindowPlacement(win->hwnd, &wp);
+        SetWindowPos(win->hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        SetWindowPos(win->hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+}
+
+DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
+    if (!win || !win->hwnd) return;
+
+    if (mode == DCOMP_PLACEMENT_FULLSCREEN) {
+        if (!win->fullscreen) {
+            win->saved_style = static_cast<DWORD>(GetWindowLongPtrW(win->hwnd, GWL_STYLE));
+            win->saved_ex_style = static_cast<DWORD>(GetWindowLongPtrW(win->hwnd, GWL_EXSTYLE));
+            win->saved_placement = WINDOWPLACEMENT{};
+            win->saved_placement.length = sizeof(WINDOWPLACEMENT);
+            win->has_saved_placement = GetWindowPlacement(win->hwnd, &win->saved_placement) != FALSE;
+
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            HMONITOR mon = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST);
+            if (GetMonitorInfoW(mon, &mi)) {
+                win->fullscreen = true;
+                // Strip caption, thickframe, and maximize/minimize bits cleanly
+                const DWORD fs_style = (win->saved_style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP;
+                SetWindowLongPtrW(win->hwnd, GWL_STYLE, fs_style);
+                SetWindowPos(
+                    win->hwnd, HWND_TOP,
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                );
+            }
+        }
+        return;
+    }
+
+    if (win->fullscreen) {
+        exit_fullscreen_internal(win, /*restore_placement=*/(mode == DCOMP_PLACEMENT_NORMAL));
+    }
+
+    switch (mode) {
+        case DCOMP_PLACEMENT_MINIMIZED: ShowWindow(win->hwnd, SW_MINIMIZE); break;
+        case DCOMP_PLACEMENT_MAXIMIZED: ShowWindow(win->hwnd, SW_MAXIMIZE); break;
+        case DCOMP_PLACEMENT_NORMAL:    ShowWindow(win->hwnd, SW_RESTORE);  break;
+        default: break;
+    }
+}
+
+DCOMP_API void dcomp_window_set_always_on_top(DcompWindow* win, int32_t enabled) {
+    if (!win || !win->hwnd) return;
+    SetWindowPos(
+        win->hwnd,
+        enabled ? HWND_TOPMOST : HWND_NOTOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    );
+}
+
+DCOMP_API void dcomp_window_set_min_max_size(DcompWindow* win, uint32_t min_w, uint32_t min_h, uint32_t max_w, uint32_t max_h) {
+    if (!win) return;
+    win->min_width_px = min_w;
+    win->min_height_px = min_h;
+    win->max_width_px = max_w;
+    win->max_height_px = max_h;
+
+    if (win->hwnd && !win->fullscreen && !IsIconic(win->hwnd) && !IsZoomed(win->hwnd)) {
+        const uint32_t clamped_w = clamp_dim(win->width_px, min_w, max_w);
+        const uint32_t clamped_h = clamp_dim(win->height_px, min_h, max_h);
+        if (clamped_w != win->width_px || clamped_h != win->height_px) {
+            dcomp_window_set_bounds_px(win, INT32_MIN, INT32_MIN, clamped_w, clamped_h);
+        }
+    }
+}
+
+DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled) {
+    if (!win || !win->hwnd) return;
+    apply_dark_titlebar(win->hwnd, enabled != 0);
+}
+
+DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t* bgra_pixels, uint32_t width, uint32_t height) {
+    if (!win || !win->hwnd || !bgra_pixels ||
+        width == 0 || height == 0 ||
+        width > kMaxIconDimension || height > kMaxIconDimension) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = static_cast<LONG>(width);
+    bi.bV5Height = -static_cast<LONG>(height); // top-down DIB
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    HDC hdc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP color_bmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return DCOMP_ERR_WIN32;
+    }
+
+    std::memcpy(bits, bgra_pixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+
+    // Zero-initialized 1bpp monochrome AND-mask (word-aligned scanlines) so alpha channel controls transparency cleanly
+    const size_t mask_stride = ((static_cast<size_t>(width) + 15u) / 16u) * 2u;
+    std::vector<uint8_t> mask_bits(mask_stride * static_cast<size_t>(height), 0);
+    HBITMAP mask_bmp = CreateBitmap(static_cast<int>(width), static_cast<int>(height), 1, 1, mask_bits.data());
+
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = color_bmp;
+    ii.hbmMask = mask_bmp;
+    HICON new_big = CreateIconIndirect(&ii);
+
+    DeleteObject(color_bmp);
+    if (mask_bmp) DeleteObject(mask_bmp);
+    if (!new_big) {
+        return DCOMP_ERR_WIN32;
+    }
+    HICON new_small = CopyIcon(new_big);
+    if (!new_small) {
+        DestroyIcon(new_big);
+        return DCOMP_ERR_WIN32;
+    }
+
+    HICON old_big = win->icon_big;
+    HICON old_small = win->icon_small;
+    win->icon_big = new_big;
+    win->icon_small = new_small;
+
+    // Assign new icons to HWND BEFORE destroying the previous HICON handles
+    SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(win->icon_big));
+    SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(win->icon_small));
+
+    if (old_big) DestroyIcon(old_big);
+    if (old_small) DestroyIcon(old_small);
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_window_get_placement(DcompWindow* win, DcompWindowPlacement* out_placement) {
+    if (!win || !win->hwnd || !out_placement || out_placement->struct_size < sizeof(DcompWindowPlacement)) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    if (win->fullscreen && win->has_saved_placement) {
+        out_placement->x = win->saved_placement.rcNormalPosition.left;
+        out_placement->y = win->saved_placement.rcNormalPosition.top;
+        out_placement->width = win->saved_placement.rcNormalPosition.right - win->saved_placement.rcNormalPosition.left;
+        out_placement->height = win->saved_placement.rcNormalPosition.bottom - win->saved_placement.rcNormalPosition.top;
+        out_placement->mode = DCOMP_PLACEMENT_FULLSCREEN;
+        return DCOMP_OK;
+    }
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(win->hwnd, &wp)) {
+        return DCOMP_ERR_WIN32;
+    }
+    out_placement->x = wp.rcNormalPosition.left;
+    out_placement->y = wp.rcNormalPosition.top;
+    out_placement->width = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    out_placement->height = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    if (win->fullscreen) {
+        out_placement->mode = DCOMP_PLACEMENT_FULLSCREEN;
+    } else if (wp.showCmd == SW_SHOWMINIMIZED) {
+        out_placement->mode = DCOMP_PLACEMENT_MINIMIZED;
+    } else if (wp.showCmd == SW_SHOWMAXIMIZED) {
+        out_placement->mode = DCOMP_PLACEMENT_MAXIMIZED;
+    } else {
+        out_placement->mode = DCOMP_PLACEMENT_NORMAL;
+    }
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWindowPlacement* placement) {
+    if (!win || !win->hwnd || !placement || placement->struct_size < sizeof(DcompWindowPlacement)) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    if (win->fullscreen && placement->mode != DCOMP_PLACEMENT_FULLSCREEN) {
+        exit_fullscreen_internal(win, /*restore_placement=*/false);
+    }
+    const bool visible_now = IsWindowVisible(win->hwnd) != FALSE;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    wp.rcNormalPosition.left = placement->x;
+    wp.rcNormalPosition.top = placement->y;
+    wp.rcNormalPosition.right = placement->x + placement->width;
+    wp.rcNormalPosition.bottom = placement->y + placement->height;
+    if (!visible_now && placement->mode == DCOMP_PLACEMENT_NORMAL) {
+        wp.showCmd = SW_HIDE;
+    } else if (placement->mode == DCOMP_PLACEMENT_MINIMIZED) {
+        wp.showCmd = SW_SHOWMINIMIZED;
+    } else if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED) {
+        wp.showCmd = SW_SHOWMAXIMIZED;
+    } else {
+        wp.showCmd = SW_SHOWNORMAL;
+    }
+    if (!SetWindowPlacement(win->hwnd, &wp)) {
+        return DCOMP_ERR_WIN32;
+    }
+    if (placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
+        dcomp_window_set_placement_mode(win, DCOMP_PLACEMENT_FULLSCREEN);
+    }
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_window_set_bounds_px(DcompWindow* win, int32_t x, int32_t y, uint32_t width_px, uint32_t height_px) {
+    if (!win || !win->hwnd || width_px == 0 || height_px == 0) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    const uint32_t clamped_w = win->fullscreen ? width_px : clamp_dim(width_px, win->min_width_px, win->max_width_px);
+    const uint32_t clamped_h = win->fullscreen ? height_px : clamp_dim(height_px, win->min_height_px, win->max_height_px);
+
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(win->hwnd, GWL_STYLE));
+    const DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(win->hwnd, GWL_EXSTYLE));
+    const UINT dpi = GetDpiForWindow(win->hwnd);
+    RECT rc{0, 0, static_cast<LONG>(clamped_w), static_cast<LONG>(clamped_h)};
+    AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi > 0 ? dpi : 96);
+
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    int target_x = x;
+    int target_y = y;
+    if (x == INT32_MIN && y == INT32_MIN) {
+        flags |= SWP_NOMOVE;
+    } else if (x == INT32_MIN || y == INT32_MIN) {
+        RECT cur{};
+        GetWindowRect(win->hwnd, &cur);
+        if (x == INT32_MIN) target_x = cur.left;
+        if (y == INT32_MIN) target_y = cur.top;
+    }
+    if (!SetWindowPos(win->hwnd, nullptr, target_x, target_y, rc.right - rc.left, rc.bottom - rc.top, flags)) {
+        return DCOMP_ERR_WIN32;
+    }
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_window_get_client_rect_screen(
+    DcompWindow* win,
+    int32_t* out_left,
+    int32_t* out_top,
+    int32_t* out_right,
+    int32_t* out_bottom
+) {
+    if (!win || !win->hwnd) return DCOMP_ERR_INVALID_ARG;
+    RECT rc{};
+    if (!GetClientRect(win->hwnd, &rc)) return DCOMP_ERR_WIN32;
+    POINT tl{rc.left, rc.top};
+    POINT br{rc.right, rc.bottom};
+    ClientToScreen(win->hwnd, &tl);
+    ClientToScreen(win->hwnd, &br);
+    if (out_left)   *out_left = tl.x;
+    if (out_top)    *out_top = tl.y;
+    if (out_right)  *out_right = br.x;
+    if (out_bottom) *out_bottom = br.y;
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_clipboard_get_text(DcompWindow* win, uint16_t* buf, uint32_t buf_chars, uint32_t* out_chars) {
+    if (!out_chars) return DCOMP_ERR_INVALID_ARG;
+    *out_chars = 0;
+
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        return DCOMP_ERR_NOT_FOUND;
+    }
+
+    HWND owner = win ? win->hwnd : nullptr;
+    if (!open_clipboard_with_retry(owner)) {
+        return DCOMP_ERR_WIN32;
+    }
+    HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+    if (!hdata) {
+        CloseClipboard();
+        return DCOMP_ERR_NOT_FOUND;
+    }
+    const SIZE_T max_bytes = GlobalSize(hdata);
+    const size_t max_wchars = max_bytes / sizeof(wchar_t);
+    const auto* locked = static_cast<const wchar_t*>(GlobalLock(hdata));
+    if (!locked) {
+        CloseClipboard();
+        return DCOMP_ERR_WIN32;
+    }
+    // Bounded length prevents over-read if an external process put non-NUL-terminated memory on clipboard
+    const size_t len = wcsnlen(locked, max_wchars);
+    *out_chars = static_cast<uint32_t>(len);
+    DcompResult res = DCOMP_OK;
+    if (buf && buf_chars > 0) {
+        if (buf_chars < len + 1) {
+            res = DCOMP_ERR_BUFFER_TOO_SMALL;
+        } else {
+            if (len > 0) {
+                std::memcpy(buf, locked, len * sizeof(wchar_t));
+            }
+            buf[len] = 0;
+        }
+    }
+    GlobalUnlock(hdata);
+    CloseClipboard();
+    return res;
+}
+
+DCOMP_API DcompResult dcomp_clipboard_set_text(DcompWindow* win, const uint16_t* utf16_text, uint32_t chars) {
+    if (!win || !win->hwnd) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    if (!open_clipboard_with_retry(win->hwnd)) {
+        return DCOMP_ERR_WIN32;
+    }
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return DCOMP_ERR_WIN32;
+    }
+    if (!utf16_text || chars == 0) {
+        // Put an explicit empty NUL-terminated CF_UNICODETEXT string so empty-text vs no-text stays distinct
+        HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, sizeof(wchar_t));
+        if (!hmem) {
+            CloseClipboard();
+            return DCOMP_ERR_OUT_OF_MEMORY;
+        }
+        auto* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+        if (dst) {
+            dst[0] = L'\0';
+            GlobalUnlock(hmem);
+        }
+        if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return DCOMP_ERR_WIN32;
+        }
+        CloseClipboard();
+        return DCOMP_OK;
+    }
+    const size_t bytes = (static_cast<size_t>(chars) + 1u) * sizeof(wchar_t);
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hmem) {
+        CloseClipboard();
+        return DCOMP_ERR_OUT_OF_MEMORY;
+    }
+    auto* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+    if (!dst) {
+        GlobalFree(hmem);
+        CloseClipboard();
+        return DCOMP_ERR_WIN32;
+    }
+    std::memcpy(dst, utf16_text, static_cast<size_t>(chars) * sizeof(wchar_t));
+    dst[chars] = L'\0';
+    GlobalUnlock(hmem);
+
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        GlobalFree(hmem);
+        CloseClipboard();
+        return DCOMP_ERR_WIN32;
+    }
+    CloseClipboard();
+    return DCOMP_OK;
+}
+
+DCOMP_API DcompResult dcomp_open_uri(const uint16_t* utf16_uri) {
+    if (!utf16_uri) return DCOMP_ERR_INVALID_ARG;
+    HINSTANCE res = ShellExecuteW(
+        nullptr,
+        L"open",
+        reinterpret_cast<const wchar_t*>(utf16_uri),
+        nullptr,
+        nullptr,
+        SW_SHOWNORMAL
+    );
+    return (reinterpret_cast<intptr_t>(res) > 32) ? DCOMP_OK : DCOMP_ERR_WIN32;
+}
+
+DCOMP_API uint64_t dcomp_window_get_hwnd(DcompWindow* win) {
+    if (!win || !win->hwnd) return 0;
+    return ptr_to_u64(win->hwnd);
+}
+
+DCOMP_API uint32_t dcomp_get_wheel_scroll_lines(void) {
+    UINT lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    return static_cast<uint32_t>(lines);
+}
+
+} // extern "C"

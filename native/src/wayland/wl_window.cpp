@@ -393,6 +393,13 @@ static const xdg_toplevel_listener kXdgToplevelListener = {
     .wm_capabilities = xdg_toplevel_wm_capabilities,
 };
 
+static int32_t wl_current_confirmed_mode(const DcompWindow* win) {
+    if (!win) return DCOMP_PLACEMENT_NORMAL;
+    if (win->fullscreen) return DCOMP_PLACEMENT_FULLSCREEN;
+    if (win->maximized) return DCOMP_PLACEMENT_MAXIMIZED;
+    return DCOMP_PLACEMENT_NORMAL;
+}
+
 static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t serial) {
     auto* win = static_cast<DcompWindow*>(data);
     xdg_surface_ack_configure(xdg_surf, serial);
@@ -430,7 +437,7 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
         wl_emit_event(win, ev);
     }
 
-    const bool was_minimized = win->minimized;
+    const bool was_minimized = win->minimized || win->pending_minimize_after_map;
     const bool was_maximized = win->maximized;
     const bool was_fullscreen = win->fullscreen;
     const bool min_restored = was_minimized && (win->pending_activated || win->pending_maximized || win->pending_fullscreen);
@@ -451,13 +458,12 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
     win->fullscreen = win->pending_fullscreen;
     if (min_restored) {
         win->minimized = false;
+        win->pending_minimize_after_map = false;
     }
     if (state_changed && live_transition) {
         DcompEvent ev{};
         ev.type = DCOMP_EVENT_STATE_CHANGED;
-        ev.i0 = win->fullscreen
-            ? DCOMP_PLACEMENT_FULLSCREEN
-            : (win->maximized ? DCOMP_PLACEMENT_MAXIMIZED : DCOMP_PLACEMENT_NORMAL);
+        ev.i0 = wl_current_confirmed_mode(win);
         wl_emit_event(win, ev);
     }
 
@@ -745,6 +751,14 @@ static void keyboard_enter(void* data, wl_keyboard*, uint32_t serial, wl_surface
     if (!win || surface != win->surface) return;
     win->last_input_serial = serial;
     win->focused = true;
+    if (win->minimized || win->pending_minimize_after_map) {
+        win->minimized = false;
+        win->pending_minimize_after_map = false;
+        DcompEvent st{};
+        st.type = DCOMP_EVENT_STATE_CHANGED;
+        st.i0 = wl_current_confirmed_mode(win);
+        wl_emit_event(win, st);
+    }
     DcompEvent ev{};
     ev.type = DCOMP_EVENT_FOCUS_CHANGED;
     ev.i0 = 1;
@@ -1454,27 +1468,32 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         }
         if (win->configured) break;
 
-        if (wl_display_flush(win->display) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(win->display);
-            dcomp_window_destroy(win);
-            return DCOMP_ERR_WIN32;
+        bool need_pollout = false;
+        if (wl_display_flush(win->display) < 0) {
+            if (errno == EAGAIN) {
+                need_pollout = true;
+            } else {
+                wl_display_cancel_read(win->display);
+                dcomp_window_destroy(win);
+                return DCOMP_ERR_WIN32;
+            }
         }
 
-        const uint64_t now_ms = wl_now_ms();
-        if (now_ms >= configure_deadline_ms) {
-            wl_display_cancel_read(win->display);
-            std::fprintf(stderr, "[dcomp_host][wl] Timed out waiting for initial xdg_surface.configure\n");
-            dcomp_window_destroy(win);
-            return DCOMP_ERR_WIN32;
-        }
-        const int rem_ms = static_cast<int>(std::min<uint64_t>(configure_deadline_ms - now_ms, 60000ull));
         struct pollfd pfd{};
         pfd.fd = wl_fd;
-        pfd.events = POLLIN;
+        pfd.events = static_cast<short>(POLLIN | (need_pollout ? POLLOUT : 0));
         int prc = 0;
-        do {
+        while (true) {
+            const uint64_t now_ms = wl_now_ms();
+            if (now_ms >= configure_deadline_ms) {
+                prc = 0;
+                break;
+            }
+            const int rem_ms = static_cast<int>(std::min<uint64_t>(configure_deadline_ms - now_ms, 60000ull));
             prc = poll(&pfd, 1, rem_ms);
-        } while (prc < 0 && errno == EINTR);
+            if (prc < 0 && errno == EINTR) continue;
+            break;
+        }
 
         if (prc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
             wl_display_cancel_read(win->display);
@@ -1485,9 +1504,13 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
             return DCOMP_ERR_WIN32;
         }
 
-        if (wl_display_read_events(win->display) < 0 || wl_display_dispatch_pending(win->display) < 0) {
-            dcomp_window_destroy(win);
-            return DCOMP_ERR_WIN32;
+        if (pfd.revents & POLLIN) {
+            if (wl_display_read_events(win->display) < 0 || wl_display_dispatch_pending(win->display) < 0) {
+                dcomp_window_destroy(win);
+                return DCOMP_ERR_WIN32;
+            }
+        } else {
+            wl_display_cancel_read(win->display);
         }
     }
 
@@ -1658,6 +1681,11 @@ DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
         win->awaiting_remap_configure = false;
         win->pending_minimize_after_map = false;
         win->minimized = false;
+        win->pending_activation_token.clear();
+        for (auto* tok : win->pending_activation_tokens) {
+            if (tok) xdg_activation_token_v1_destroy(tok);
+        }
+        win->pending_activation_tokens.clear();
         if (win->mapped) {
             wl_surface_attach(win->surface, nullptr, 0, 0);
             wl_surface_commit(win->surface);
@@ -1858,16 +1886,15 @@ DCOMP_API void dcomp_window_set_cursor(DcompWindow* win, int32_t cursor_id) {
 
 DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
     if (!win || !win->toplevel) return;
+    const bool was_minimized = win->minimized || win->pending_minimize_after_map;
     switch (mode) {
         case DCOMP_PLACEMENT_MINIMIZED:
+            // Wayland xdg_toplevel.set_minimized is an advisory request with no compositor ack state;
+            // never emit a synthetic DCOMP_EVENT_STATE_CHANGED(MINIMIZED) or gate rendering on it.
             if (win->mapped) {
                 win->pending_minimize_after_map = false;
                 win->minimized = true;
                 xdg_toplevel_set_minimized(win->toplevel);
-                DcompEvent ev{};
-                ev.type = DCOMP_EVENT_STATE_CHANGED;
-                ev.i0 = DCOMP_PLACEMENT_MINIMIZED;
-                wl_emit_event(win, ev);
             } else {
                 // Map the first buffer before minimizing so the compositor tracks and can reactivate the toplevel.
                 win->pending_minimize_after_map = true;
@@ -1880,12 +1907,24 @@ DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
             win->requested_fullscreen = false;
             if (win->fullscreen) xdg_toplevel_unset_fullscreen(win->toplevel);
             xdg_toplevel_set_maximized(win->toplevel);
+            if (was_minimized && win->maximized && !win->fullscreen) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = DCOMP_PLACEMENT_MAXIMIZED;
+                wl_emit_event(win, ev);
+            }
             break;
         case DCOMP_PLACEMENT_FULLSCREEN:
             win->pending_minimize_after_map = false;
             win->minimized = false;
             win->requested_fullscreen = true;
             xdg_toplevel_set_fullscreen(win->toplevel, nullptr);
+            if (was_minimized && win->fullscreen) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = DCOMP_PLACEMENT_FULLSCREEN;
+                wl_emit_event(win, ev);
+            }
             break;
         case DCOMP_PLACEMENT_NORMAL:
         default:
@@ -1895,6 +1934,12 @@ DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
             win->requested_fullscreen = false;
             if (win->fullscreen) xdg_toplevel_unset_fullscreen(win->toplevel);
             if (win->maximized) xdg_toplevel_unset_maximized(win->toplevel);
+            if (was_minimized && !win->fullscreen && !win->maximized) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = DCOMP_PLACEMENT_NORMAL;
+                wl_emit_event(win, ev);
+            }
             break;
     }
     if (win->display) wl_display_flush(win->display);
@@ -2248,7 +2293,7 @@ static void activation_token_done(void* data, xdg_activation_token_v1* token, co
     if (win) {
         auto& vec = win->pending_activation_tokens;
         vec.erase(std::remove(vec.begin(), vec.end(), token), vec.end());
-        if (!win->closing && win->activation_mgr && win->surface && token_str && *token_str) {
+        if (!win->closing && win->visible && win->activation_mgr && win->surface && token_str && *token_str) {
             if (win->mapped) {
                 xdg_activation_v1_activate(win->activation_mgr, token_str, win->surface);
                 if (win->display) wl_display_flush(win->display);

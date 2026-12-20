@@ -1367,9 +1367,14 @@ private fun runL3PlezyFeaturesVerification() {
                         drawnAfterBare == drawnBeforeBare
                 )
 
-                // 5. Configure-driven hide -> show remap + queued activation token on remap
+                // 5. Abandoned show clears pending activation token, then real configure-driven hide -> show remap
                 windowState.isVisible = false
                 awaitQueuedUiTurn()
+                windowState.isVisible = true
+                windowState.bringToFront(activationToken = "compose-dcomp-abandoned-token")
+                windowState.isVisible = false
+                awaitQueuedUiTurn()
+
                 val beforeRemap = windowState.composePresentCount
                 val postRemap = awaitCommit(predicate = { it.composePresentCount > beforeRemap }) {
                     windowState.isVisible = true
@@ -1448,8 +1453,15 @@ private fun runL3PlezyFeaturesVerification() {
         }
     }
 
-    // 6. Verify Wayland minimized startup maps Frame 0 before minimizing (so compositor registers toplevel)
+    // 6. Verify Wayland advisory minimize:
+    //    - Minimized startup maps Frame 0 before requesting xdg_toplevel.set_minimized
+    //    - Advisory minimize never falsely flips confirmedPlacementMode to Minimized or suppresses bare commits / draws
+    //    - minimize -> Normal -> activate -> frame drawn works cleanly (both from minimized startup and runtime minimize)
     val minFirstFrameMapped = AtomicBoolean(false)
+    val minFirstFrameDeferred = CompletableDeferred<Unit>()
+    val minAdvisoryNotGatedOk = AtomicBoolean(false)
+    val minRestoreDrawOk = AtomicBoolean(false)
+    val minRuntimeCycleOk = AtomicBoolean(false)
     val minState = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Minimized Start")
     val minRes = runDirectCompositionWindow(
         state = minState,
@@ -1464,11 +1476,100 @@ private fun runL3PlezyFeaturesVerification() {
         onFramePresented = { telemetry ->
             if (telemetry.composePresentCount >= 1L) {
                 minFirstFrameMapped.set(true)
-                minState.close()
+                minFirstFrameDeferred.complete(Unit)
             }
         },
     ) {
-        Box(Modifier.fillMaxSize().background(Color(0xFF102030)))
+        var minTick by remember { mutableIntStateOf(0) }
+
+        suspend fun awaitMinCommit(
+            predicate: (FrameTelemetry) -> Boolean = { true },
+            trigger: () -> Unit,
+        ): FrameTelemetry {
+            val deferred = CompletableDeferred<FrameTelemetry>()
+            val reg = addOnFramePresentedListener { telemetry ->
+                if (predicate(telemetry)) deferred.complete(telemetry)
+            }
+            try {
+                trigger()
+                return withTimeout(5_000L) { deferred.await() }
+            } finally {
+                reg.close()
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            try {
+                // Startup already mapped Frame 0 then requested advisory xdg_toplevel.set_minimized
+                withTimeout(5_000L) { minFirstFrameDeferred.await() }
+                val startupConfirmedNormal = windowState.confirmedPlacementMode == WindowPlacementMode.Normal
+                // Bare commit must NOT be suppressed while minimize is unconfirmed/advisory
+                val commitBefore = windowState.telemetry.parentCommitCount
+                val afterBareWhileMin = awaitMinCommit(predicate = { it.parentCommitCount > commitBefore }) {
+                    requestCommit()
+                }
+                minAdvisoryNotGatedOk.set(
+                    startupConfirmedNormal &&
+                        afterBareWhileMin.parentCommitCount > commitBefore
+                )
+
+                // Restore path 1 (startup minimized -> Normal -> activate -> frame drawn)
+                val presentsBeforeStartupRestore = windowState.composePresentCount
+                windowState.placementMode = WindowPlacementMode.Normal
+                withTimeout(5_000L) {
+                    snapshotFlow {
+                        windowState.placementMode to windowState.confirmedPlacementMode
+                    }.first { (req, conf) ->
+                        req == WindowPlacementMode.Normal && conf == WindowPlacementMode.Normal
+                    }
+                }
+                val nativeCleared1 = windowState.capturePlacement().mode == WindowPlacementMode.Normal
+                windowState.bringToFront()
+                val afterStartupRestore = awaitMinCommit(predicate = { it.composePresentCount > presentsBeforeStartupRestore }) {
+                    minTick++
+                }
+                minRestoreDrawOk.set(nativeCleared1 && afterStartupRestore.composePresentCount > presentsBeforeStartupRestore)
+
+                // Restore path 2 (runtime minimize -> Normal -> activate -> frame drawn)
+                windowState.placementMode = WindowPlacementMode.Minimized
+                val runtimeStillNormalConfirmed = windowState.confirmedPlacementMode == WindowPlacementMode.Normal
+                val runtimeNativeMin = windowState.capturePlacement().mode == WindowPlacementMode.Minimized
+                val commitBefore2 = windowState.telemetry.parentCommitCount
+                val bareWhileRuntimeMin = awaitMinCommit(predicate = { it.parentCommitCount > commitBefore2 }) {
+                    requestCommit()
+                }
+                val presentsBeforeRuntimeRestore = windowState.composePresentCount
+                windowState.placementMode = WindowPlacementMode.Normal
+                withTimeout(5_000L) {
+                    snapshotFlow {
+                        windowState.placementMode to windowState.confirmedPlacementMode
+                    }.first { (req, conf) ->
+                        req == WindowPlacementMode.Normal && conf == WindowPlacementMode.Normal
+                    }
+                }
+                val nativeCleared2 = windowState.capturePlacement().mode == WindowPlacementMode.Normal
+                windowState.bringToFront()
+                val afterRuntimeRestore = awaitMinCommit(predicate = { it.composePresentCount > presentsBeforeRuntimeRestore }) {
+                    minTick++
+                }
+                minRuntimeCycleOk.set(
+                    runtimeStillNormalConfirmed &&
+                        runtimeNativeMin &&
+                        bareWhileRuntimeMin.parentCommitCount > commitBefore2 &&
+                        nativeCleared2 &&
+                        afterRuntimeRestore.composePresentCount > presentsBeforeRuntimeRestore
+                )
+            } finally {
+                windowState.close()
+            }
+        }
+
+        Box(Modifier.fillMaxSize().background(Color(0xFF102030)).padding(16.dp)) {
+            BasicText(
+                text = "L3-3 minTick=$minTick mode=${windowState.placementMode}/${windowState.confirmedPlacementMode}",
+                style = TextStyle(color = Color.White, fontSize = 14.sp),
+            )
+        }
     }
 
     val appearance = checkNotNull(observedAppearance.get()) { "L3-3 failed: composition never recorded appearance" }
@@ -1485,7 +1586,8 @@ private fun runL3PlezyFeaturesVerification() {
             "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}, restoredNormal=${restoredNormalSizeAfterFullscreen.get()}), " +
             "bareTelemetry=(${bareCommitSummary.get()}, ok=${bareTelemetrySeparatedOk.get()}), " +
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
-            "postRemapDelta=${postRemapPresentDelta.get()}, minStartMapped=${minFirstFrameMapped.get()} (minPresents=${minRes.composePresentCount}), " +
+            "postRemapDelta=${postRemapPresentDelta.get()}, " +
+            "minCycle=(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()}, minPresents=${minRes.composePresentCount}), " +
             "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("early-1", "early-2")) {
@@ -1518,8 +1620,9 @@ private fun runL3PlezyFeaturesVerification() {
     check(postRemapPresentDelta.get() >= 1L) {
         "L3-3 failed: configure-driven hide->show remap did not present a new frame ($postRemapPresentDelta)"
     }
-    check(minFirstFrameMapped.get() && minRes.composePresentCount >= 1L) {
-        "L3-3 failed: minimized startup on Wayland suppressed Frame 0 mapping"
+    check(minFirstFrameMapped.get() && minAdvisoryNotGatedOk.get() && minRestoreDrawOk.get() && minRuntimeCycleOk.get()) {
+        "L3-3 failed: Wayland advisory minimize -> Normal -> activate -> present cycle failed " +
+            "(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()})"
     }
     check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0) {
         "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}"

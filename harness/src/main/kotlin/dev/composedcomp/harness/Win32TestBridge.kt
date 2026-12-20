@@ -186,6 +186,21 @@ internal object Win32TestBridge {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
     )
 
+    private val mhMonitorFromPoint = linker.downcallHandle(
+        user32.find("MonitorFromPoint").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
+    )
+
+    private val mhGetMonitorInfoW = linker.downcallHandle(
+        user32.find("GetMonitorInfoW").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)
+    )
+
+    private val mhGetSystemMetrics = linker.downcallHandle(
+        user32.find("GetSystemMetrics").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+    )
+
     private val mhGetWindowTextW = linker.downcallHandle(
         user32.find("GetWindowTextW").orElseThrow(),
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
@@ -327,6 +342,19 @@ internal object Win32TestBridge {
     fun isIconic(hwnd: Long): Boolean = (mhIsIconic.invokeExact(hwnd) as Int) != 0
     fun isZoomed(hwnd: Long): Boolean = (mhIsZoomed.invokeExact(hwnd) as Int) != 0
     fun isWindowVisible(hwnd: Long): Boolean = (mhIsWindowVisible.invokeExact(hwnd) as Int) != 0
+
+    /** Returns `[workWidth, workHeight, maxTrackWidth, maxTrackHeight]` for the primary monitor. */
+    fun primaryWorkAreaAndMaxTrack(): IntArray = Arena.ofConfined().use { arena ->
+        val hmon = mhMonitorFromPoint.invokeExact(0L, 1 /* MONITOR_DEFAULTTOPRIMARY */) as Long
+        val mi = arena.allocate(40L, 4L)
+        mi.set(ValueLayout.JAVA_INT, 0L, 40)
+        val ok = (mhGetMonitorInfoW.invokeExact(hmon, mi) as Int) != 0
+        val workW = if (ok) mi.get(ValueLayout.JAVA_INT, 28L) - mi.get(ValueLayout.JAVA_INT, 20L) else 1280
+        val workH = if (ok) mi.get(ValueLayout.JAVA_INT, 32L) - mi.get(ValueLayout.JAVA_INT, 24L) else 720
+        val maxTrackW = (mhGetSystemMetrics.invokeExact(59 /* SM_CXMAXTRACK */) as Int).coerceAtLeast(workW)
+        val maxTrackH = (mhGetSystemMetrics.invokeExact(60 /* SM_CYMAXTRACK */) as Int).coerceAtLeast(workH)
+        intArrayOf(workW, workH, maxTrackW, maxTrackH)
+    }
 
     fun getWindowText(hwnd: Long): String = Arena.ofConfined().use { arena ->
         val buf = arena.allocate(512L, 2L)

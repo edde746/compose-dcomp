@@ -913,7 +913,8 @@ private fun runM3PlezyFeaturesVerification() {
     val drawnCallbackCount = AtomicInteger(0)
     val initialPlacementOk = AtomicBoolean(false)
     val offMonitorClampedOk = AtomicBoolean(false)
-    val partialVisiblePreservedOk = AtomicBoolean(false)
+    val thinSliverPreservedOk = AtomicBoolean(false)
+    val thinSliverPlacement = AtomicReference<WindowPlacementSnapshot?>(null)
     val realKeyDownCp = AtomicInteger(0)
     val injectedBackConsumed = AtomicBoolean(false)
     val injectedBackSeen = AtomicBoolean(false)
@@ -1088,7 +1089,7 @@ private fun runM3PlezyFeaturesVerification() {
                         unexpectedDisposeCount.get() == 0
                 )
 
-                // 6. Off-monitor placement restore clamps cleanly onto an active monitor (await real resize event!)
+                // 6. Off-monitor placement restore uses default origin with saved size unchanged
                 windowState.restorePlacement(WindowPlacementSnapshot(50_000, 50_000, 640, 420, WindowPlacementMode.Normal))
                 withTimeout(5_000L) {
                     snapshotFlow { windowState.sizePx }.first { it.width in 500..650 && it.height in 320..430 }
@@ -1096,13 +1097,17 @@ private fun runM3PlezyFeaturesVerification() {
                 val clamped = windowState.capturePlacement()
                 offMonitorClampedOk.set(clamped.x < 40_000 && clamped.y < 40_000 && clamped.width == 640 && clamped.height == 420)
 
-                // Partially visible saved window (extending slightly left/off-edge but >=100x40 visible) must NOT be shrunk
-                windowState.restorePlacement(WindowPlacementSnapshot(-40, 90, 660, 430, WindowPlacementMode.Normal))
+                // Thin sliver on screen (only 5x8 px corner intersecting monitor — well below old 100x40 threshold!)
+                // must be preserved verbatim without moving or shrinking.
+                windowState.restorePlacement(WindowPlacementSnapshot(-655, -422, 660, 430, WindowPlacementMode.Normal))
                 withTimeout(5_000L) {
                     snapshotFlow { windowState.sizePx }.first { it.width in 620..670 && it.height in 350..440 }
                 }
-                val partial = windowState.capturePlacement()
-                partialVisiblePreservedOk.set(partial.x == -40 && partial.y == 90 && partial.width == 660 && partial.height == 430)
+                val sliver = windowState.capturePlacement()
+                thinSliverPlacement.set(sliver)
+                thinSliverPreservedOk.set(
+                    sliver.x == -655 && sliver.y == -422 && sliver.width == 660 && sliver.height == 430
+                )
 
                 // 7. Separate drawn-frame telemetry vs static-UI bare parent commits
                 val targetTick = tick + 1
@@ -1284,11 +1289,50 @@ private fun runM3PlezyFeaturesVerification() {
         Box(Modifier.fillMaxSize().background(Color(0xFF142434)))
     }
 
+    // 10. Oversized saved window on a disconnected monitor restores at the window's default origin
+    //     with the saved size completely unchanged (never shrunk to the active monitor work area!).
+    val (workW, workH, maxTrackW, maxTrackH) = Win32TestBridge.primaryWorkAreaAndMaxTrack()
+    val oversizedReqW = (workW + 12).coerceAtMost(maxTrackW)
+    val oversizedReqH = (workH + 24).coerceAtMost(maxTrackH)
+    check(oversizedReqW > workW && oversizedReqH > workH) {
+        "M3-6 setup: expected SM_CX/YMAXTRACK ($maxTrackW x $maxTrackH) > primary rcWork ($workW x $workH)"
+    }
+    val oversizedCaptured = AtomicReference<WindowPlacementSnapshot?>(null)
+    val oversizedState = DirectCompositionWindowState(initialTitle = "compose-dcomp M3-6 Oversized Disconnected")
+    val oversizedRes = runDirectCompositionWindow(
+        state = oversizedState,
+        config = DirectCompositionConfig(
+            title = oversizedState.title,
+            widthDp = 500,
+            heightDp = 360,
+            x = 96,
+            y = 72,
+            visibleOnStart = false,
+            initialPlacement = WindowPlacementSnapshot(50_000, 50_000, oversizedReqW, oversizedReqH, WindowPlacementMode.Normal),
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onReady = { scope ->
+            scope.runOnUiThread {
+                oversizedCaptured.set(oversizedState.capturePlacement())
+                oversizedState.close()
+            }
+        },
+    ) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF142434)))
+    }
+    val oversized = checkNotNull(oversizedCaptured.get()) { "M3-6 failed: oversized disconnected placement was not captured" }
+    val oversizedOk = oversized.x == 96 && oversized.y == 72 &&
+        oversized.width == oversizedReqW && oversized.height == oversizedReqH &&
+        oversized.width > workW && oversized.height > workH &&
+        oversized.mode == WindowPlacementMode.Normal
+
     val appearance = checkNotNull(observedAppearance.get()) { "M3-6 failed: composition never recorded appearance" }
     println(
         "  preWindowMainOnUi=${preWindowThreadId.get() == uiThreadId} order=$preWindowOrder, " +
             "firstFrameSize=${firstFrameSize.get()}, initialPlacementOk=${initialPlacementOk.get()}, " +
-            "offMonitorClamped=${offMonitorClampedOk.get()}, partialVisiblePreserved=${partialVisiblePreservedOk.get()}, " +
+            "offMonitorClamped=${offMonitorClampedOk.get()}, thinSliver=(${thinSliverPlacement.get()}, ok=${thinSliverPreservedOk.get()}), " +
+            "oversizedDisconnected=($oversized, ok=$oversizedOk), " +
             "appearance=$appearance, hiddenHcursor=${hiddenCursorHandle.get()}, restoredHcursor=${restoredCursorHandle.get()}, " +
             "realKeyDownCp=${realKeyDownCp.get()} ('${realKeyDownCp.get().toChar()}'), " +
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
@@ -1296,7 +1340,8 @@ private fun runM3PlezyFeaturesVerification() {
             "bareTelemetry=(${bareCommitSummary.get()}, ok=${bareTelemetrySeparatedOk.get()}), " +
             "win32Visible=(hidden=${hiddenWin32Visible.get()}, shown=${shownWin32Visible.get()}, postShowDelta=${postShowPresentDelta.get()}), " +
             "maxStart=(first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()}, syncResizes=${maxRes.syncResizeCount}), " +
-            "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount}"
+            "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount + oversizedRes.debugErrorCount}, " +
+            "liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount + oversizedRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("win-early-1", "win-early-2")) {
         "M3-6 failed: pre-window Dispatchers.Main did not flush FIFO onto Win32 UI thread"
@@ -1305,8 +1350,9 @@ private fun runM3PlezyFeaturesVerification() {
     check((firstFrameSize.get()?.first ?: 0) > 650 && (firstFrameSize.get()?.second ?: 0) > 380) {
         "M3-6 failed: first visible frame buffer size ${firstFrameSize.get()} did not reflect initialPlacement 780x480"
     }
-    check(offMonitorClampedOk.get()) { "M3-6 failed: off-monitor placement restore was not clamped onto an active monitor" }
-    check(partialVisiblePreservedOk.get()) { "M3-6 failed: partially visible saved window was unnecessarily moved or resized" }
+    check(offMonitorClampedOk.get()) { "M3-6 failed: off-monitor placement restore did not move to default origin with saved size" }
+    check(thinSliverPreservedOk.get()) { "M3-6 failed: thin-sliver saved window was moved or resized (${thinSliverPlacement.get()})" }
+    check(oversizedOk) { "M3-6 failed: oversized disconnected-monitor window was shrunk or placed at wrong origin ($oversized)" }
     check(appearance.localDark == (appearance.stateTheme == WindowSystemTheme.Dark) && appearance.stateTheme != WindowSystemTheme.Unknown) {
         "M3-6 failed: contemporaneous appearance mismatch ($appearance)"
     }
@@ -1337,11 +1383,11 @@ private fun runM3PlezyFeaturesVerification() {
     check(maxIsZoomed.get() && maxFirstFrameSize.get() == maxFinalSize.get() && maxRes.syncResizeCount == 0L && maxNormalSavedOk.get()) {
         "M3-6 failed: pre-show Maximized startup rendered at wrong size or resized after show (first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, syncResizes=${maxRes.syncResizeCount}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()})"
     }
-    check(runRes.debugErrorCount == 0 && maxRes.debugErrorCount == 0) {
-        "M3-6 failed: debugErrorCount=${runRes.debugErrorCount}/${maxRes.debugErrorCount}"
+    check(runRes.debugErrorCount == 0 && maxRes.debugErrorCount == 0 && oversizedRes.debugErrorCount == 0) {
+        "M3-6 failed: debugErrorCount=${runRes.debugErrorCount}/${maxRes.debugErrorCount}/${oversizedRes.debugErrorCount}"
     }
-    check(runRes.liveObjectCount == 0 && maxRes.liveObjectCount == 0) {
-        "M3-6 failed: liveObjectCount=${runRes.liveObjectCount}/${maxRes.liveObjectCount}"
+    check(runRes.liveObjectCount == 0 && maxRes.liveObjectCount == 0 && oversizedRes.liveObjectCount == 0) {
+        "M3-6 failed: liveObjectCount=${runRes.liveObjectCount}/${maxRes.liveObjectCount}/${oversizedRes.liveObjectCount}"
     }
     println("  PASS: All Windows Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

@@ -957,6 +957,12 @@ public fun runDirectCompositionWindow(
                         windowInfo.isWindowFocused = focused
                         state.updateFocus(focused)
                         windowInfo.keyboardModifiers = Win32InputTranslator.toModifiers(ev.modifiers)
+                        if (focused && isWaylandBackend && state.placementMode == WindowPlacementMode.Minimized) {
+                            state.updatePlacementModeFromNative(state.confirmedPlacementMode)
+                            frameSlotAcquired = false
+                            frameWaitStartNanos = 0L
+                            dirtyCompose.set(true)
+                        }
                         if (!focused) {
                             activeTouchPointers.clear()
                             composeScene.cancelPointerInput()
@@ -969,9 +975,11 @@ public fun runDirectCompositionWindow(
                             DcompAbi.PLACEMENT_FULLSCREEN -> WindowPlacementMode.Fullscreen
                             else -> WindowPlacementMode.Normal
                         }
-                        val wasMinimized = isMinimized.getAndSet(mode == WindowPlacementMode.Minimized)
+                        val wasRequestedMinimized = state.placementMode == WindowPlacementMode.Minimized
+                        // On Wayland, xdg_toplevel.set_minimized is advisory/unconfirmed; never gate drawing on it.
+                        val wasMinimized = isMinimized.getAndSet(!isWaylandBackend && mode == WindowPlacementMode.Minimized)
                         state.updatePlacementModeFromNative(mode)
-                        if (wasMinimized && mode != WindowPlacementMode.Minimized) {
+                        if (mode != WindowPlacementMode.Minimized && (wasMinimized || wasRequestedMinimized || isWaylandBackend)) {
                             frameSlotAcquired = false
                             frameWaitStartNanos = 0L
                             dirtyCompose.set(true)
@@ -1507,7 +1515,9 @@ public fun runDirectCompositionWindow(
                 composeScene.hasPendingMeasureOrLayout ||
                 composeScene.hasPendingDraw
 
-            val canPresentNow = !isMinimized.get() && isVisible.get() && (!isWaylandBackend || loadedNative.isConfigured(wh))
+            val canPresentNow = (isWaylandBackend || !isMinimized.get()) &&
+                isVisible.get() &&
+                (!isWaylandBackend || loadedNative.isConfigured(wh))
 
             if (needsComposeFrame && canPresentNow) {
                 if (config.vsync && !frameSlotAcquired) {

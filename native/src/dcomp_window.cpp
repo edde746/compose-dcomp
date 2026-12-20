@@ -625,80 +625,53 @@ static uint32_t clamp_dim(uint32_t val, uint32_t min_v, uint32_t max_v) {
     return out;
 }
 
-struct MonitorVisibleProbe {
-    RECT ws_rc{};
-    LONG min_vis_w{1};
-    LONG min_vis_h{1};
-    bool visible{false};
-};
-
-static BOOL CALLBACK enum_monitors_visible_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
-    auto* probe = reinterpret_cast<MonitorVisibleProbe*>(lparam);
-    if (!probe || probe->visible) return FALSE;
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
-
-    const LONG off_x = mi.rcWork.left - mi.rcMonitor.left;
-    const LONG off_y = mi.rcWork.top - mi.rcMonitor.top;
-    RECT screen_rc{
-        probe->ws_rc.left + off_x,
-        probe->ws_rc.top + off_y,
-        probe->ws_rc.right + off_x,
-        probe->ws_rc.bottom + off_y,
-    };
-    RECT inter{};
-    if (IntersectRect(&inter, &screen_rc, &mi.rcWork)) {
-        const LONG iw = inter.right - inter.left;
-        const LONG ih = inter.bottom - inter.top;
-        if (iw >= probe->min_vis_w && ih >= probe->min_vis_h) {
-            probe->visible = true;
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-// Preserves saved WINDOWPLACEMENT rcNormalPosition (workspace coordinates) whenever the window is
-// already visibly accessible on any live monitor (avoiding unnecessary resizing of partially visible
-// windows), and otherwise clamps onto the nearest live monitor using THAT monitor's work-area offset.
-static void clamp_workspace_rect_to_monitors(RECT& ws_rc) {
+// Restores a saved WINDOWPLACEMENT rcNormalPosition (workspace coordinates) matching Plezy's
+// WindowPlacement.restored policy: convert saved workspace rect to screen coordinates once using
+// the nearest monitor's offset, keep the saved rect unchanged if it intersects any live monitor at
+// all, and otherwise place the saved width/height unchanged at the window's default origin (never
+// shrinking it).
+static void resolve_restored_workspace_rect(const DcompWindow* win, RECT& ws_rc) {
     const LONG orig_w = std::max<LONG>(1, ws_rc.right - ws_rc.left);
     const LONG orig_h = std::max<LONG>(1, ws_rc.bottom - ws_rc.top);
 
-    MonitorVisibleProbe probe{};
-    probe.ws_rc = ws_rc;
-    probe.min_vis_w = std::min<LONG>(100, orig_w);
-    probe.min_vis_h = std::min<LONG>(40, orig_h);
-    EnumDisplayMonitors(nullptr, nullptr, enum_monitors_visible_proc, reinterpret_cast<LPARAM>(&probe));
-    if (probe.visible) {
+    bool shown = false;
+    HMONITOR nearest = MonitorFromRect(&ws_rc, MONITOR_DEFAULTTONEAREST);
+    if (nearest) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(nearest, &mi)) {
+            const LONG off_x = mi.rcWork.left - mi.rcMonitor.left;
+            const LONG off_y = mi.rcWork.top - mi.rcMonitor.top;
+            RECT screen_rc{
+                ws_rc.left + off_x,
+                ws_rc.top + off_y,
+                ws_rc.right + off_x,
+                ws_rc.bottom + off_y,
+            };
+            shown = (MonitorFromRect(&screen_rc, MONITOR_DEFAULTTONULL) != nullptr);
+        }
+    }
+    if (shown) {
         return;
     }
 
-    HMONITOR mon = MonitorFromRect(&ws_rc, MONITOR_DEFAULTTONEAREST);
-    if (!mon) {
-        POINT origin{0, 0};
-        mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    LONG at_x = 0;
+    LONG at_y = 0;
+    if (win && win->has_default_origin) {
+        at_x = win->default_origin_x;
+        at_y = win->default_origin_y;
+    } else if (win && win->hwnd) {
+        WINDOWPLACEMENT cur_wp{};
+        cur_wp.length = sizeof(cur_wp);
+        if (GetWindowPlacement(win->hwnd, &cur_wp)) {
+            at_x = cur_wp.rcNormalPosition.left;
+            at_y = cur_wp.rcNormalPosition.top;
+        }
     }
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!mon || !GetMonitorInfoW(mon, &mi)) return;
-
-    const LONG off_x = mi.rcWork.left - mi.rcMonitor.left;
-    const LONG off_y = mi.rcWork.top - mi.rcMonitor.top;
-    RECT screen_rc{ws_rc.left + off_x, ws_rc.top + off_y, ws_rc.right + off_x, ws_rc.bottom + off_y};
-
-    const LONG work_w = std::max<LONG>(1, mi.rcWork.right - mi.rcWork.left);
-    const LONG work_h = std::max<LONG>(1, mi.rcWork.bottom - mi.rcWork.top);
-    const LONG w = std::min<LONG>(orig_w, work_w);
-    const LONG h = std::min<LONG>(orig_h, work_h);
-    const LONG clamped_left = std::clamp<LONG>(screen_rc.left, mi.rcWork.left, mi.rcWork.right - w);
-    const LONG clamped_top = std::clamp<LONG>(screen_rc.top, mi.rcWork.top, mi.rcWork.bottom - h);
-
-    ws_rc.left = clamped_left - off_x;
-    ws_rc.top = clamped_top - off_y;
-    ws_rc.right = ws_rc.left + w;
-    ws_rc.bottom = ws_rc.top + h;
+    ws_rc.left = at_x;
+    ws_rc.top = at_y;
+    ws_rc.right = at_x + orig_w;
+    ws_rc.bottom = at_y + orig_h;
 }
 
 static bool compute_maximized_client_size(HWND hwnd, bool decorated, uint32_t& out_w, uint32_t& out_h) {
@@ -893,6 +866,16 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
     win->hwnd = hwnd;
     win->wake_hwnd.store(hwnd, std::memory_order_release);
 
+    // Record the window's default creation origin before applying any saved placement, so restoring
+    // a placement from a disconnected monitor reuses this default origin with the saved size unchanged.
+    WINDOWPLACEMENT init_wp{};
+    init_wp.length = sizeof(init_wp);
+    if (GetWindowPlacement(hwnd, &init_wp)) {
+        win->default_origin_x = init_wp.rcNormalPosition.left;
+        win->default_origin_y = init_wp.rcNormalPosition.top;
+        win->has_default_origin = true;
+    }
+
     // Apply initial placement BEFORE dcomp_graphics_init so first swapchain & Skia surface match
     // final restored monitor, DPI, and geometry (including fullscreen) with zero normal-window flash.
     if (cfg->initial_placement) {
@@ -911,7 +894,7 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
             cfg->initial_placement->x + cfg->initial_placement->width,
             cfg->initial_placement->y + cfg->initial_placement->height,
         };
-        clamp_workspace_rect_to_monitors(norm_rc);
+        resolve_restored_workspace_rect(win, norm_rc);
 
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
@@ -1359,7 +1342,7 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
         placement->x + placement->width,
         placement->y + placement->height,
     };
-    clamp_workspace_rect_to_monitors(norm_rc);
+    resolve_restored_workspace_rect(win, norm_rc);
 
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);

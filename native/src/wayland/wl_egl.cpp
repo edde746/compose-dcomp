@@ -652,10 +652,6 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
         win->pending_minimize_after_map = false;
         win->minimized = true;
         xdg_toplevel_set_minimized(win->toplevel);
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_STATE_CHANGED;
-        ev.i0 = DCOMP_PLACEMENT_MINIMIZED;
-        wl_emit_event(win, ev);
     }
     wl_display_flush(win->display);
     drain_gl_errors(win);

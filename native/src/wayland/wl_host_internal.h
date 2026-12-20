@@ -195,8 +195,11 @@ struct DcompWindow {
     wl_surface* cursor_surface{nullptr};
     uint32_t pointer_enter_serial{0};
     uint32_t last_input_serial{0};
-    uint32_t active_pointer_press_serial{0};
-    uint32_t active_touch_press_serial{0};
+    std::unordered_map<uint32_t, uint32_t> active_pointer_button_serials;
+    std::unordered_map<int32_t, uint32_t> active_touch_serials;
+    uint32_t active_gesture_serial{0};
+    bool active_gesture_is_touch{false};
+    int32_t active_gesture_id{0};
 
     // XKB keyboard & dead-key compose state
     xkb_context* xkb_ctx{nullptr};
@@ -229,15 +232,21 @@ struct DcompWindow {
     // Window geometry & state
     uint32_t logical_width{960};
     uint32_t logical_height{600};
+    uint32_t saved_normal_logical_w{960};
+    uint32_t saved_normal_logical_h{600};
     uint32_t width_px{960};
     uint32_t height_px{600};
+    uint32_t last_notified_width_px{0};
+    uint32_t last_notified_height_px{0};
     float dpi_scale{1.0f};
+    float last_notified_dpi_scale{0.0f};
     bool has_fractional_scale{false};
     bool configured{false};
     bool awaiting_remap_configure{false};
     bool visible{false};
     bool mapped{false};
     bool was_ever_mapped{false};
+    bool pending_minimize_after_map{false};
     bool resizable{true};
     bool decorated{true};
     int32_t decoration_mode{DCOMP_DECORATION_NONE};
@@ -245,7 +254,7 @@ struct DcompWindow {
     bool has_pending_decoration{false};
     bool requested_maximized{false};
     bool requested_fullscreen{false};
-    std::string startup_activation_token;
+    std::string pending_activation_token;
     bool debug_layer{false};
     bool debug_layer_active{false};
     bool prefer_software{false};

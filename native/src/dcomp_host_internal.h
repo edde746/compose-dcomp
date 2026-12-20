@@ -157,6 +157,7 @@ struct DcompWindow {
     bool in_size_move{false};
     bool fullscreen{false};
     bool closing{false};
+    int32_t pending_hidden_show_mode{DCOMP_PLACEMENT_NORMAL};
     int32_t cursor_id{DCOMP_CURSOR_ARROW};
     uint32_t min_width_px{0};
     uint32_t min_height_px{0};

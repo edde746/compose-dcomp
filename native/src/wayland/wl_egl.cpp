@@ -639,14 +639,23 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
         return DCOMP_ERR_DXGI;
     }
 
-    const bool first_map = !win->was_ever_mapped;
+    const bool newly_mapped = !win->mapped;
     win->mapped = true;
     win->was_ever_mapped = true;
     win->planes_need_commit = false;
     win->present_count.fetch_add(1, std::memory_order_relaxed);
-    if (first_map && !win->startup_activation_token.empty() && win->activation_mgr) {
-        xdg_activation_v1_activate(win->activation_mgr, win->startup_activation_token.c_str(), win->surface);
-        win->startup_activation_token.clear();
+    if (newly_mapped && !win->pending_activation_token.empty() && win->activation_mgr) {
+        xdg_activation_v1_activate(win->activation_mgr, win->pending_activation_token.c_str(), win->surface);
+        win->pending_activation_token.clear();
+    }
+    if (newly_mapped && win->pending_minimize_after_map && win->toplevel) {
+        win->pending_minimize_after_map = false;
+        win->minimized = true;
+        xdg_toplevel_set_minimized(win->toplevel);
+        DcompEvent ev{};
+        ev.type = DCOMP_EVENT_STATE_CHANGED;
+        ev.i0 = DCOMP_PLACEMENT_MINIMIZED;
+        wl_emit_event(win, ev);
     }
     wl_display_flush(win->display);
     drain_gl_errors(win);

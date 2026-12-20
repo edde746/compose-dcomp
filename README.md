@@ -53,6 +53,7 @@ fun main() {
 - **Java 25+** with `--enable-native-access=ALL-UNNAMED`
 - **Classpath order:** Place `compose-dcomp-shims` **before** Compose Desktop (`ui-desktop`, `foundation-desktop`, `skiko-awt`) on the runtime classpath (see [`sample/build.gradle.kts`](sample/build.gradle.kts)). Startup fails fast if shadowed.
 - **Platform support:** Prebuilt binaries ship for `windows-x64`, `windows-arm64`, `linux-x64`, and `linux-arm64`, plus bundled ProGuard/R8 rules.
+- **Linux runtime libraries:** `libdcomp_host.so` links `libwayland-client`, `libwayland-egl`, `libwayland-cursor`, `libxkbcommon`, `libEGL`, `libGLESv2`, and **`libdbus-1.so.3`** (zero X11/GLX/XCB). `libdbus-1.so.3` is required at runtime to load the native host library; if no D-Bus session bus or XDG Desktop Portal is running, appearance and double-click settings fall back gracefully.
 - **Window chrome:** Native title bars on Windows and SSD Wayland compositors (KDE, Sway, Hyprland); automatic Compose client-side frame (move, resize, window menu) on CSD-only compositors like GNOME/Mutter, or opt-out via `autoClientSideDecorations = false`.
 
 ## Benchmarks
@@ -93,7 +94,7 @@ pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
 .\gradlew.bat :sample:run
 ```
 
-**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols`, `libxkbcommon`, `libdbus-1-dev`, EGL/GLES dev headers)*
+**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols`, `libxkbcommon`, `libdbus-1-dev` / runtime `libdbus-1.so.3`, EGL/GLES dev headers)*
 ```bash
 ./scripts/build_native_linux.sh
 ./gradlew :shims:test :host:test

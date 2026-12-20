@@ -41,6 +41,10 @@ public data class WindowPlacementSnapshot(
 
 /**
  * Live frame and presentation telemetry recorded by the DirectComposition host.
+ *
+ * [composePresentCount] and [lastFrameNanos] advance only when a Compose frame is actually drawn
+ * and presented. [parentCommitCount] and [lastCommitNanos] advance on every successful parent
+ * compositor commit, including bare `requestCommit()` commits when Compose UI is static.
  */
 public data class FrameTelemetry(
     public val composePresentCount: Long = 0L,
@@ -48,6 +52,8 @@ public data class FrameTelemetry(
     public val lastFrameNanos: Long = 0L,
     public val isWarpAdapter: Boolean = false,
     public val adapterName: String = "",
+    public val parentCommitCount: Long = 0L,
+    public val lastCommitNanos: Long = 0L,
 )
 
 /**
@@ -68,6 +74,7 @@ public class DirectCompositionWindowState(
 ) {
     private var titleState by mutableStateOf(initialTitle)
     private var placementModeState by mutableStateOf(initialPlacementMode)
+    private var confirmedPlacementModeState by mutableStateOf(initialPlacementMode)
     private var alwaysOnTopState by mutableStateOf(initialAlwaysOnTop)
     private var darkTitleBarState by mutableStateOf(initialDarkTitleBar)
     private var sizePxState by mutableStateOf(IntSize.Zero)
@@ -96,7 +103,7 @@ public class DirectCompositionWindowState(
     internal var onRequestClose: (() -> Unit)? = null
     internal var onSetBoundsPx: ((Int, Int, Int, Int) -> Unit)? = null
     internal var onVisibleChanged: ((Boolean) -> Unit)? = null
-    internal var onBringToFront: ((String?) -> Boolean)? = null
+    internal var onBringToFront: ((String?) -> Unit)? = null
 
     public var title: String
         get() = titleState
@@ -107,6 +114,13 @@ public class DirectCompositionWindowState(
             }
         }
 
+    /**
+     * Requested or active window placement mode.
+     *
+     * On Wayland, compositor state transitions (such as entering or exiting fullscreen) are
+     * asynchronous; observe [confirmedPlacementMode] for the compositor-confirmed placement mode
+     * applied with `xdg_surface.configure`.
+     */
     public var placementMode: WindowPlacementMode
         get() = placementModeState
         set(value) {
@@ -115,6 +129,14 @@ public class DirectCompositionWindowState(
                 onPlacementModeChanged?.invoke(value)
             }
         }
+
+    /**
+     * Most recent OS/compositor-confirmed window placement mode (synchronized with `xdg_surface.configure`
+     * on Wayland and `WM_SIZE` / placement transitions on Windows). Client-side window chrome follows
+     * this state so title bars and borders never shift before the compositor applies the new size.
+     */
+    public val confirmedPlacementMode: WindowPlacementMode
+        get() = confirmedPlacementModeState
 
     public var alwaysOnTop: Boolean
         get() = alwaysOnTopState
@@ -198,16 +220,17 @@ public class DirectCompositionWindowState(
      * Requests the OS/compositor to raise and activate this window.
      *
      * On Wayland, pass an explicit `xdg-activation-v1` [activationToken] forwarded from a launcher or
-     * second instance (if `null`, a startup `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID` consumed at
-     * launch is used once; otherwise the request is best-effort).
+     * second instance (if `null`, an `XDG_ACTIVATION_TOKEN` consumed at launch is used once; otherwise
+     * the request is best-effort). If the surface is currently unmapped or awaiting an async remap
+     * configure, the token is queued and submitted as soon as the surface maps.
      * On Windows, attempts `SetForegroundWindow` and falls back to `FlashWindowEx` taskbar attention
-     * when the OS denies foreground stealing.
+     * when the OS denies foreground focus.
      *
-     * Returns `true` when called on the UI thread and foreground/activation was granted, or `false`
-     * when denied, best-effort, unmapped, or marshaled off-thread.
+     * Activation is asynchronous/best-effort by platform design; observe [isFocused] for confirmed focus.
      */
-    public fun bringToFront(activationToken: String? = null): Boolean =
-        onBringToFront?.invoke(activationToken) ?: false
+    public fun bringToFront(activationToken: String? = null) {
+        onBringToFront?.invoke(activationToken)
+    }
 
     public fun setMinMaxSizePx(minWidthPx: Int = 0, minHeightPx: Int = 0, maxWidthPx: Int = 0, maxHeightPx: Int = 0) {
         require(minWidthPx >= 0 && minHeightPx >= 0 && maxWidthPx >= 0 && maxHeightPx >= 0) {
@@ -275,6 +298,15 @@ public class DirectCompositionWindowState(
 
     internal fun updatePlacementModeFromNative(mode: WindowPlacementMode) {
         placementModeState = mode
+        confirmedPlacementModeState = mode
+    }
+
+    internal fun updateRequestedPlacementModeOnly(mode: WindowPlacementMode) {
+        placementModeState = mode
+    }
+
+    internal fun updateConfirmedPlacementModeFromNative(mode: WindowPlacementMode) {
+        confirmedPlacementModeState = mode
     }
 
     internal fun updateAdapterInfo(name: String, warp: Boolean) {

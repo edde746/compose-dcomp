@@ -80,7 +80,7 @@ public fun ClientSideWindowFrame(
     content: @Composable () -> Unit,
 ) {
     val windowState = scope.windowState
-    val mode = windowState.placementMode
+    val mode = windowState.confirmedPlacementMode
     val drawChrome = showChrome && mode != WindowPlacementMode.Fullscreen
     val isNormal = (mode == WindowPlacementMode.Normal)
     val isMaximized = (mode == WindowPlacementMode.Maximized)

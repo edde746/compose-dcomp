@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onLayoutRectChanged
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextStyle
@@ -78,9 +80,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resume
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -1164,9 +1169,17 @@ private fun runL3WaylandRegressions() {
     println("  PASS: All Wayland P1/P2/P3 regressions verified with 0 errors & 0 leaks!")
 }
 
+private data class WaylandObservedAppearance(
+    val localDark: Boolean,
+    val stateTheme: WindowSystemTheme,
+    val localDoubleTapMs: Long,
+    val stateDoubleClickMs: Long,
+    val doubleClickSizePx: IntSize,
+)
+
 @OptIn(UnsafeNativeHandleApi::class, InternalComposeUiApi::class)
 private fun runL3PlezyFeaturesVerification() {
-    println("[L3-3] Event-driven verification: pre-window Main FIFO, Frame 1 initialPlacement size, isSystemInDarkTheme/dblclick, automatic CSD + composition identity survival, static-UI bare parent commits, sync UI sendKeyEvent & configure-driven remap...")
+    println("[L3-3] Event-driven verification: pre-window Main FIFO, Frame 1 initialPlacement size, contemporaneous appearance/dblclick, automatic CSD selection + confirmed-placement chrome & composition identity survival, separated drawn-frame vs bare-commit telemetry, sync UI sendKeyEvent, configure-driven remap + queued activation & minimized startup...")
 
     val uiThreadId = Thread.currentThread().threadId()
     val preWindowOrder = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -1186,8 +1199,10 @@ private fun runL3PlezyFeaturesVerification() {
     check(preWindowOrder.isEmpty()) { "L3-3 failed: pre-window Dispatchers.Main work ran before attach: $preWindowOrder" }
 
     val firstFrameSize = AtomicReference<Pair<Int, Int>?>(null)
-    val observedDarkTheme = AtomicReference<Boolean?>(null)
-    val observedDoubleTapMs = AtomicLong(-1L)
+    val drawnCallbackCount = AtomicInteger(0)
+    val observedAppearance = AtomicReference<WaylandObservedAppearance?>(null)
+    val contentHeightAt840x520 = AtomicInteger(-1)
+    val autoUsesCsd = AtomicBoolean(false)
     val observedIdentity = AtomicReference<Any?>(null)
     val contentMountCount = AtomicInteger(0)
     val unexpectedDisposeCount = AtomicInteger(0)
@@ -1195,16 +1210,11 @@ private fun runL3PlezyFeaturesVerification() {
     val injectedBackConsumed = AtomicBoolean(false)
     val injectedBackSeen = AtomicBoolean(false)
     val offThreadSendRejected = AtomicBoolean(false)
-    val bareCommit1Presents = AtomicLong(-1L)
-    val bareCommit2Presents = AtomicLong(-1L)
-    val staticBaselinePresents = AtomicLong(-1L)
-    val bareCommit1SamePresents = AtomicBoolean(false)
-    val bareCommit2SamePresents = AtomicBoolean(false)
+    val bareTelemetrySeparatedOk = AtomicBoolean(false)
+    val bareCommitSummary = AtomicReference("")
     val identityPreservedAcrossTransitions = AtomicBoolean(false)
+    val restoredNormalSizeAfterFullscreen = AtomicReference<Pair<Int, Int>?>(null)
     val postRemapPresentDelta = AtomicLong(0L)
-    val dblClickMsRef = AtomicLong(0L)
-    val dblClickSizeRef = AtomicReference(IntSize.Zero)
-    val systemThemeRef = AtomicReference(WindowSystemTheme.Unknown)
 
     val state = DirectCompositionWindowState(
         initialTitle = "compose-dcomp L3-3 Plezy Features",
@@ -1223,6 +1233,7 @@ private fun runL3PlezyFeaturesVerification() {
             vsync = true,
         ),
         onFramePresented = { telemetry ->
+            drawnCallbackCount.incrementAndGet()
             if (telemetry.composePresentCount == 1L) {
                 firstFrameSize.compareAndSet(null, state.sizePx.width to state.sizePx.height)
             }
@@ -1234,9 +1245,10 @@ private fun runL3PlezyFeaturesVerification() {
     ) {
         val focusRequester = remember { FocusRequester() }
         val focusedDeferred = remember { CompletableDeferred<Unit>() }
-        val settleTargetTick = remember { AtomicReference<Pair<Int, CompletableDeferred<Unit>>?>(null) }
+        val settleTargetTick = remember {
+            AtomicReference<Triple<Int, CompletableDeferred<Unit>, CompletableDeferred<Unit>>?>(null)
+        }
         var tick by remember { mutableIntStateOf(0) }
-        var showInnerChrome by remember { mutableStateOf(true) }
 
         suspend fun awaitCommit(
             predicate: (FrameTelemetry) -> Boolean = { true },
@@ -1256,19 +1268,22 @@ private fun runL3PlezyFeaturesVerification() {
             }
         }
 
-        suspend fun uiBarrier() {
-            val d = CompletableDeferred<Unit>()
-            runOnUiThread { d.complete(Unit) }
-            withTimeout(5_000L) { d.await() }
+        // Enqueues a FIFO turn on Dispatchers.Main (never runs inline on UI thread like runOnUiThread).
+        suspend fun awaitQueuedUiTurn() {
+            withTimeout(5_000L) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    Dispatchers.Main.dispatch(EmptyCoroutineContext, kotlinx.coroutines.Runnable {
+                        if (cont.isActive) cont.resume(Unit)
+                    })
+                }
+            }
         }
 
         LaunchedEffect(Unit) {
             try {
                 // 1. Pre-window Dispatchers.Main FIFO flush on real UI thread
                 withTimeout(5_000L) { preWindowFlushed.await() }
-                dblClickMsRef.set(windowState.doubleClickTimeoutMillis)
-                dblClickSizeRef.set(windowState.doubleClickSizePx)
-                systemThemeRef.set(windowState.systemTheme)
+                autoUsesCsd.set(windowState.usesClientSideDecorations)
 
                 // 2. Focus target and verify synchronous UI-thread sendKeyEvent + off-thread rejection
                 focusRequester.requestFocus()
@@ -1287,73 +1302,78 @@ private fun runL3PlezyFeaturesVerification() {
                 }
                 offThreadSendRejected.set(rejected)
 
-                // 3. Composition identity survival across showChrome toggle & Normal -> Fullscreen -> Normal
+                // 3. Host-level composition identity survival & saved normal size restoration across
+                //    confirmed Normal -> Fullscreen -> Normal (no manual nested ClientSideWindowFrame!)
                 val baselineIdentity = observedIdentity.get()
-                var prevPresents = windowState.composePresentCount
-                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
-                    showInnerChrome = false
-                }
-                val idAfterHideChrome = observedIdentity.get()
-
-                prevPresents = windowState.composePresentCount
-                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
-                    showInnerChrome = true
-                }
-                val idAfterShowChrome = observedIdentity.get()
-
-                prevPresents = windowState.composePresentCount
-                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
-                    windowState.placementMode = WindowPlacementMode.Fullscreen
-                }
+                windowState.placementMode = WindowPlacementMode.Fullscreen
                 withTimeout(5_000L) {
-                    snapshotFlow { windowState.sizePx }.first { it != IntSize(840, 520) }
+                    snapshotFlow { windowState.confirmedPlacementMode to windowState.sizePx }
+                        .first { (mode, sz) -> mode == WindowPlacementMode.Fullscreen && sz != IntSize(840, 520) }
                 }
                 val idInFullscreen = observedIdentity.get()
 
-                prevPresents = windowState.composePresentCount
-                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
-                    windowState.placementMode = WindowPlacementMode.Normal
+                windowState.placementMode = WindowPlacementMode.Normal
+                val (_, restoredSz) = withTimeout(5_000L) {
+                    snapshotFlow { windowState.confirmedPlacementMode to windowState.sizePx }
+                        .first { (mode, sz) -> mode == WindowPlacementMode.Normal && sz == IntSize(840, 520) }
                 }
-                withTimeout(5_000L) {
-                    snapshotFlow { windowState.sizePx }.first { it == IntSize(840, 520) }
-                }
+                restoredNormalSizeAfterFullscreen.set(restoredSz.width to restoredSz.height)
                 val idAfterExitFullscreen = observedIdentity.get()
 
                 identityPreservedAcrossTransitions.set(
                     baselineIdentity != null &&
-                        idAfterHideChrome === baselineIdentity &&
-                        idAfterShowChrome === baselineIdentity &&
                         idInFullscreen === baselineIdentity &&
                         idAfterExitFullscreen === baselineIdentity &&
                         contentMountCount.get() == 1 &&
                         unexpectedDisposeCount.get() == 0
                 )
 
-                // 4. Static-UI bare parent commits: 2 requestCommit() calls advance addOnFramePresentedListener
-                //    with ZERO Compose redraws (composePresentCount stays constant!)
+                // 4. Separate drawn-frame telemetry vs static-UI bare parent commits:
+                //    2 requestCommit() calls advance parentCommitCount & addOnFramePresentedListener,
+                //    while composePresentCount, lastFrameNanos, and onFramePresented stay unchanged!
                 val targetTick = tick + 1
+                val recomposedTarget = CompletableDeferred<Unit>()
                 val drawnTarget = CompletableDeferred<Unit>()
-                settleTargetTick.set(targetTick to drawnTarget)
+                settleTargetTick.set(Triple(targetTick, recomposedTarget, drawnTarget))
                 val settled = awaitCommit(predicate = { drawnTarget.isCompleted }) {
                     tick = targetTick
                 }
                 settleTargetTick.set(null)
-                val staticPresents = settled.composePresentCount
-                staticBaselinePresents.set(staticPresents)
+
+                val drawnBeforeBare = drawnCallbackCount.get()
+                val baseCompose = settled.composePresentCount
+                val baseFrameNs = settled.lastFrameNanos
+                val baseCommit = settled.parentCommitCount
+
                 val bare1 = awaitCommit { requestCommit() }
                 val bare2 = awaitCommit { requestCommit() }
-                bareCommit1Presents.set(bare1.composePresentCount)
-                bareCommit2Presents.set(bare2.composePresentCount)
-                bareCommit1SamePresents.set(bare1.composePresentCount == staticPresents)
-                bareCommit2SamePresents.set(bare2.composePresentCount == staticPresents)
+                val drawnAfterBare = drawnCallbackCount.get()
+                bareCommitSummary.set(
+                    "compose=($baseCompose,${bare1.composePresentCount},${bare2.composePresentCount}) " +
+                        "commits=($baseCommit,${bare1.parentCommitCount},${bare2.parentCommitCount}) " +
+                        "frameNsSame=${bare1.lastFrameNanos == baseFrameNs && bare2.lastFrameNanos == baseFrameNs} " +
+                        "commitNsAdv=${bare2.lastCommitNanos >= bare1.lastCommitNanos && bare1.lastCommitNanos > 0L} " +
+                        "drawnCb=($drawnBeforeBare->$drawnAfterBare)"
+                )
+                bareTelemetrySeparatedOk.set(
+                    bare1.composePresentCount == baseCompose &&
+                        bare2.composePresentCount == baseCompose &&
+                        bare1.lastFrameNanos == baseFrameNs &&
+                        bare2.lastFrameNanos == baseFrameNs &&
+                        bare1.parentCommitCount == baseCommit + 1L &&
+                        bare2.parentCommitCount == baseCommit + 2L &&
+                        bare1.lastCommitNanos > 0L &&
+                        bare2.lastCommitNanos >= bare1.lastCommitNanos &&
+                        drawnAfterBare == drawnBeforeBare
+                )
 
-                // 5. Configure-driven hide -> show remap + bringToFront (waits on real compositor configure + present)
+                // 5. Configure-driven hide -> show remap + queued activation token on remap
                 windowState.isVisible = false
-                uiBarrier()
+                awaitQueuedUiTurn()
                 val beforeRemap = windowState.composePresentCount
                 val postRemap = awaitCommit(predicate = { it.composePresentCount > beforeRemap }) {
                     windowState.isVisible = true
-                    windowState.bringToFront()
+                    windowState.bringToFront(activationToken = "compose-dcomp-remap-token")
                 }
                 postRemapPresentDelta.set(postRemap.composePresentCount - beforeRemap)
             } finally {
@@ -1363,69 +1383,110 @@ private fun runL3PlezyFeaturesVerification() {
             }
         }
 
+        // Capture contemporaneous appearance & input metrics in a single composition pass
         val localDark = isSystemInDarkTheme()
         val localViewConfig = LocalViewConfiguration.current
-        observedDarkTheme.set(localDark)
-        observedDoubleTapMs.set(localViewConfig.doubleTapTimeoutMillis)
+        observedAppearance.set(
+            WaylandObservedAppearance(
+                localDark = localDark,
+                stateTheme = windowState.systemTheme,
+                localDoubleTapMs = localViewConfig.doubleTapTimeoutMillis,
+                stateDoubleClickMs = windowState.doubleClickTimeoutMillis,
+                doubleClickSizePx = windowState.doubleClickSizePx,
+            )
+        )
 
-        ClientSideWindowFrame(
-            scope = this,
-            resizable = true,
-            showChrome = showInnerChrome,
-            onCloseRequest = {
-                closingForTestEnd.set(true)
-                windowState.close()
-            },
-        ) {
-            val identityToken = remember { Any() }
-            observedIdentity.set(identityToken)
-            DisposableEffect(Unit) {
-                contentMountCount.incrementAndGet()
-                onDispose {
-                    if (!closingForTestEnd.get()) {
-                        unexpectedDisposeCount.incrementAndGet()
-                    }
+        val identityToken = remember { Any() }
+        observedIdentity.set(identityToken)
+        DisposableEffect(Unit) {
+            contentMountCount.incrementAndGet()
+            onDispose {
+                if (!closingForTestEnd.get()) {
+                    unexpectedDisposeCount.incrementAndGet()
                 }
             }
+        }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xF0151C2C))
-                    .drawBehind {
-                        settleTargetTick.get()?.let { (expected, deferred) ->
-                            if (tick == expected) deferred.complete(Unit)
-                        }
-                    }
-                    .pointerHoverIcon(Win32PointerIcons.None)
-                    .focusRequester(focusRequester)
-                    .onFocusChanged { if (it.isFocused) focusedDeferred.complete(Unit) }
-                    .focusable()
-                    .onKeyEvent { ev ->
-                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
-                            injectedBackSeen.set(true)
-                            return@onKeyEvent true
-                        }
-                        false
-                    }
-                    .padding(16.dp)
-            ) {
-                BasicText(
-                    text = "L3-3 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
-                    style = TextStyle(color = Color.White, fontSize = 14.sp),
-                )
+        val composedTick = tick
+        SideEffect {
+            settleTargetTick.get()?.let { (expected, recomposed, _) ->
+                if (composedTick == expected) recomposed.complete(Unit)
             }
         }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (windowState.sizePx == IntSize(840, 520) && contentHeightAt840x520.get() < 0) {
+                        contentHeightAt840x520.set(coords.size.height)
+                    }
+                }
+                .background(Color(0xF0151C2C))
+                .drawBehind {
+                    settleTargetTick.get()?.let { (_, recomposed, drawn) ->
+                        if (recomposed.isCompleted) drawn.complete(Unit)
+                    }
+                }
+                .pointerHoverIcon(Win32PointerIcons.None)
+                .focusRequester(focusRequester)
+                .onFocusChanged { if (it.isFocused) focusedDeferred.complete(Unit) }
+                .focusable()
+                .onKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.Back) {
+                        injectedBackSeen.set(true)
+                        return@onKeyEvent true
+                    }
+                    false
+                }
+                .padding(16.dp)
+        ) {
+            BasicText(
+                text = "L3-3 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
+                style = TextStyle(color = Color.White, fontSize = 14.sp),
+            )
+        }
+    }
+
+    // 6. Verify Wayland minimized startup maps Frame 0 before minimizing (so compositor registers toplevel)
+    val minFirstFrameMapped = AtomicBoolean(false)
+    val minState = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Minimized Start")
+    val minRes = runDirectCompositionWindow(
+        state = minState,
+        config = DirectCompositionConfig(
+            title = minState.title,
+            widthDp = 640,
+            heightDp = 400,
+            initialPlacement = WindowPlacementSnapshot(0, 0, 640, 400, WindowPlacementMode.Minimized),
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onFramePresented = { telemetry ->
+            if (telemetry.composePresentCount >= 1L) {
+                minFirstFrameMapped.set(true)
+                minState.close()
+            }
+        },
+    ) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF102030)))
+    }
+
+    val appearance = checkNotNull(observedAppearance.get()) { "L3-3 failed: composition never recorded appearance" }
+    val autoCsdLayoutOk = if (autoUsesCsd.get()) {
+        contentHeightAt840x520.get() in 1 until 520
+    } else {
+        contentHeightAt840x520.get() == 520
     }
 
     println(
         "  preWindowMainOnUi=${preWindowThreadId.get() == uiThreadId} order=$preWindowOrder, " +
-            "firstFrameSize=${firstFrameSize.get()}, isSystemInDarkTheme=${observedDarkTheme.get()} (state=${systemThemeRef.get()}), " +
-            "dblClickMs=${dblClickMsRef.get()} (viewCfg=${observedDoubleTapMs.get()}), dblClickSize=${dblClickSizeRef.get()}, " +
-            "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}), " +
-            "staticBareCommits=(base=${staticBaselinePresents.get()}, c1=${bareCommit1Presents.get()}, c2=${bareCommit2Presents.get()}, ok=${bareCommit1SamePresents.get() && bareCommit2SamePresents.get()}), " +
+            "firstFrameSize=${firstFrameSize.get()}, appearance=$appearance, " +
+            "autoCsd=(usesCsd=${autoUsesCsd.get()}, contentH=${contentHeightAt840x520.get()}, ok=$autoCsdLayoutOk), " +
+            "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}, restoredNormal=${restoredNormalSizeAfterFullscreen.get()}), " +
+            "bareTelemetry=(${bareCommitSummary.get()}, ok=${bareTelemetrySeparatedOk.get()}), " +
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
-            "postRemapDelta=${postRemapPresentDelta.get()}, debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
+            "postRemapDelta=${postRemapPresentDelta.get()}, minStartMapped=${minFirstFrameMapped.get()} (minPresents=${minRes.composePresentCount}), " +
+            "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("early-1", "early-2")) {
         "L3-3 failed: pre-window Dispatchers.Main did not flush FIFO onto UI thread ($preWindowOrder, tid=${preWindowThreadId.get()} vs $uiThreadId)"
@@ -1433,20 +1494,23 @@ private fun runL3PlezyFeaturesVerification() {
     check(firstFrameSize.get() == (840 to 520)) {
         "L3-3 failed: first visible frame buffer size was ${firstFrameSize.get()}, expected 840x520 from initialPlacement"
     }
-    check(observedDarkTheme.get() == (systemThemeRef.get() == WindowSystemTheme.Dark)) {
-        "L3-3 failed: isSystemInDarkTheme() (${observedDarkTheme.get()}) did not match windowState.systemTheme (${systemThemeRef.get()})"
+    check(appearance.localDark == (appearance.stateTheme == WindowSystemTheme.Dark)) {
+        "L3-3 failed: contemporaneous isSystemInDarkTheme() (${appearance.localDark}) != state.systemTheme (${appearance.stateTheme})"
     }
-    check(dblClickMsRef.get() in 100L..2000L && observedDoubleTapMs.get() == dblClickMsRef.get()) {
-        "L3-3 failed: doubleClickTimeout mismatch (state=${dblClickMsRef.get()}, viewCfg=${observedDoubleTapMs.get()})"
+    check(appearance.stateDoubleClickMs in 100L..2000L && appearance.localDoubleTapMs == appearance.stateDoubleClickMs) {
+        "L3-3 failed: contemporaneous doubleClickTimeout mismatch ($appearance)"
     }
-    check(dblClickSizeRef.get().width > 0 && dblClickSizeRef.get().height > 0) {
-        "L3-3 failed: invalid doubleClickSizePx=${dblClickSizeRef.get()}"
+    check(appearance.doubleClickSizePx.width > 0 && appearance.doubleClickSizePx.height > 0) {
+        "L3-3 failed: invalid doubleClickSizePx=${appearance.doubleClickSizePx}"
     }
-    check(identityPreservedAcrossTransitions.get()) {
-        "L3-3 failed: composition identity was disposed across showChrome/fullscreen transitions (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()})"
+    check(autoCsdLayoutOk) {
+        "L3-3 failed: automatic CSD/SSD layout mismatch (usesCsd=${autoUsesCsd.get()}, contentH=${contentHeightAt840x520.get()})"
     }
-    check(bareCommit1SamePresents.get() && bareCommit2SamePresents.get()) {
-        "L3-3 failed: static-UI requestCommit() did not notify addOnFramePresentedListener with 0 Compose redraws"
+    check(identityPreservedAcrossTransitions.get() && restoredNormalSizeAfterFullscreen.get() == (840 to 520)) {
+        "L3-3 failed: host composition identity or restored normal size failed across fullscreen transitions"
+    }
+    check(bareTelemetrySeparatedOk.get()) {
+        "L3-3 failed: bare parent commit telemetry was not cleanly separated from drawn Compose frames (${bareCommitSummary.get()})"
     }
     check(injectedBackConsumed.get() && injectedBackSeen.get() && offThreadSendRejected.get()) {
         "L3-3 failed: synchronous UI-thread sendKeyEvent contract failed"
@@ -1454,7 +1518,14 @@ private fun runL3PlezyFeaturesVerification() {
     check(postRemapPresentDelta.get() >= 1L) {
         "L3-3 failed: configure-driven hide->show remap did not present a new frame ($postRemapPresentDelta)"
     }
-    check(runRes.debugErrorCount == 0) { "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}" }
-    check(runRes.liveObjectCount == 0) { "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    check(minFirstFrameMapped.get() && minRes.composePresentCount >= 1L) {
+        "L3-3 failed: minimized startup on Wayland suppressed Frame 0 mapping"
+    }
+    check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0) {
+        "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}"
+    }
+    check(runRes.liveObjectCount == 0 && minRes.liveObjectCount == 0) {
+        "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}"
+    }
     println("  PASS: All Wayland Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

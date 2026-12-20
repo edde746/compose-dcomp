@@ -625,42 +625,68 @@ static uint32_t clamp_dim(uint32_t val, uint32_t min_v, uint32_t max_v) {
     return out;
 }
 
-// Clamps a WINDOWPLACEMENT rcNormalPosition (workspace coordinates) onto a live monitor's work area
-// so windows restored after disconnecting a monitor never appear off-screen.
+struct MonitorVisibleProbe {
+    RECT ws_rc{};
+    LONG min_vis_w{1};
+    LONG min_vis_h{1};
+    bool visible{false};
+};
+
+static BOOL CALLBACK enum_monitors_visible_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
+    auto* probe = reinterpret_cast<MonitorVisibleProbe*>(lparam);
+    if (!probe || probe->visible) return FALSE;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+
+    const LONG off_x = mi.rcWork.left - mi.rcMonitor.left;
+    const LONG off_y = mi.rcWork.top - mi.rcMonitor.top;
+    RECT screen_rc{
+        probe->ws_rc.left + off_x,
+        probe->ws_rc.top + off_y,
+        probe->ws_rc.right + off_x,
+        probe->ws_rc.bottom + off_y,
+    };
+    RECT inter{};
+    if (IntersectRect(&inter, &screen_rc, &mi.rcWork)) {
+        const LONG iw = inter.right - inter.left;
+        const LONG ih = inter.bottom - inter.top;
+        if (iw >= probe->min_vis_w && ih >= probe->min_vis_h) {
+            probe->visible = true;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+// Preserves saved WINDOWPLACEMENT rcNormalPosition (workspace coordinates) whenever the window is
+// already visibly accessible on any live monitor (avoiding unnecessary resizing of partially visible
+// windows), and otherwise clamps onto the nearest live monitor using THAT monitor's work-area offset.
 static void clamp_workspace_rect_to_monitors(RECT& ws_rc) {
     const LONG orig_w = std::max<LONG>(1, ws_rc.right - ws_rc.left);
     const LONG orig_h = std::max<LONG>(1, ws_rc.bottom - ws_rc.top);
 
-    LONG off_x = 0;
-    LONG off_y = 0;
-    POINT primary_pt{0, 0};
-    HMONITOR primary_mon = MonitorFromPoint(primary_pt, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO primary_mi{};
-    primary_mi.cbSize = sizeof(primary_mi);
-    if (primary_mon && GetMonitorInfoW(primary_mon, &primary_mi)) {
-        off_x = primary_mi.rcWork.left - primary_mi.rcMonitor.left;
-        off_y = primary_mi.rcWork.top - primary_mi.rcMonitor.top;
+    MonitorVisibleProbe probe{};
+    probe.ws_rc = ws_rc;
+    probe.min_vis_w = std::min<LONG>(100, orig_w);
+    probe.min_vis_h = std::min<LONG>(40, orig_h);
+    EnumDisplayMonitors(nullptr, nullptr, enum_monitors_visible_proc, reinterpret_cast<LPARAM>(&probe));
+    if (probe.visible) {
+        return;
     }
 
-    RECT screen_rc{ws_rc.left + off_x, ws_rc.top + off_y, ws_rc.right + off_x, ws_rc.bottom + off_y};
-    HMONITOR mon = MonitorFromRect(&screen_rc, MONITOR_DEFAULTTONULL);
+    HMONITOR mon = MonitorFromRect(&ws_rc, MONITOR_DEFAULTTONEAREST);
+    if (!mon) {
+        POINT origin{0, 0};
+        mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    }
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (mon && GetMonitorInfoW(mon, &mi)) {
-        RECT inter{};
-        if (IntersectRect(&inter, &screen_rc, &mi.rcWork)) {
-            const LONG iw = inter.right - inter.left;
-            const LONG ih = inter.bottom - inter.top;
-            if (iw >= std::min<LONG>(100, orig_w) &&
-                ih >= std::min<LONG>(40, orig_h) &&
-                screen_rc.top >= mi.rcWork.top) {
-                return; // Visible & titlebar accessible on a live monitor
-            }
-        }
-    }
-
-    mon = MonitorFromRect(&screen_rc, MONITOR_DEFAULTTONEAREST);
     if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+
+    const LONG off_x = mi.rcWork.left - mi.rcMonitor.left;
+    const LONG off_y = mi.rcWork.top - mi.rcMonitor.top;
+    RECT screen_rc{ws_rc.left + off_x, ws_rc.top + off_y, ws_rc.right + off_x, ws_rc.bottom + off_y};
 
     const LONG work_w = std::max<LONG>(1, mi.rcWork.right - mi.rcWork.left);
     const LONG work_h = std::max<LONG>(1, mi.rcWork.bottom - mi.rcWork.top);
@@ -673,6 +699,64 @@ static void clamp_workspace_rect_to_monitors(RECT& ws_rc) {
     ws_rc.top = clamped_top - off_y;
     ws_rc.right = ws_rc.left + w;
     ws_rc.bottom = ws_rc.top + h;
+}
+
+static bool compute_maximized_client_size(HWND hwnd, bool decorated, uint32_t& out_w, uint32_t& out_h) {
+    if (!hwnd) return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+
+    const RECT work = mi.rcWork;
+    if (!decorated) {
+        out_w = std::max<uint32_t>(1u, static_cast<uint32_t>(work.right - work.left));
+        out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(work.bottom - work.top));
+        return true;
+    }
+
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0) dpi = 96;
+
+    RECT border{0, 0, 0, 0};
+    AdjustWindowRectExForDpi(&border, style, FALSE, ex_style, dpi);
+    // A maximized overlapped window overhangs rcWork by its resize frame on left/right/bottom and
+    // top resize border (border.bottom), keeping the caption inside rcWork. Ask WM_NCCALCSIZE for
+    // the exact client area so Frame 0 matches ShowWindow(SW_SHOWMAXIMIZED) to the pixel.
+    RECT max_client{
+        work.left + border.left,
+        work.top - border.bottom,
+        work.right + border.right,
+        work.bottom + border.bottom,
+    };
+    SendMessageW(hwnd, WM_NCCALCSIZE, FALSE, reinterpret_cast<LPARAM>(&max_client));
+    out_w = std::max<uint32_t>(1u, static_cast<uint32_t>(max_client.right - max_client.left));
+    out_h = std::max<uint32_t>(1u, static_cast<uint32_t>(max_client.bottom - max_client.top));
+    return true;
+}
+
+static void prepare_hidden_maximized_geometry(DcompWindow* win, bool notify_resize) {
+    if (!win || !win->hwnd) return;
+    uint32_t max_w = win->width_px;
+    uint32_t max_h = win->height_px;
+    if (!compute_maximized_client_size(win->hwnd, win->decorated, max_w, max_h)) return;
+    const UINT dpi = GetDpiForWindow(win->hwnd);
+    if (dpi > 0) {
+        win->dpi_scale = static_cast<float>(dpi) / 96.0f;
+    }
+    const bool changed = (max_w != win->width_px || max_h != win->height_px ||
+                          (win->swap_chain && (max_w != win->swapchain_width_px || max_h != win->swapchain_height_px)));
+    win->width_px = max_w;
+    win->height_px = max_h;
+    if (notify_resize && changed) {
+        if (win->on_sync_resize) {
+            win->on_sync_resize(win->user_data, win->width_px, win->height_px, win->dpi_scale);
+        } else if (win->swap_chain) {
+            dcomp_window_resize_swapchain(win, win->width_px, win->height_px);
+        }
+    }
 }
 
 static bool enter_fullscreen_internal(DcompWindow* win, bool keep_hidden) {
@@ -705,6 +789,12 @@ static bool enter_fullscreen_internal(DcompWindow* win, bool keep_hidden) {
         mi.rcMonitor.bottom - mi.rcMonitor.top,
         swp_flags
     );
+    if (!keep_hidden) {
+        DcompEvent ev{};
+        ev.type = DCOMP_EVENT_STATE_CHANGED;
+        ev.i0 = DCOMP_PLACEMENT_FULLSCREEN;
+        emit_event(win, ev);
+    }
     return true;
 }
 
@@ -836,6 +926,10 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         }
         if (cfg->initial_placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
             enter_fullscreen_internal(win, /*keep_hidden=*/true);
+        } else if (cfg->initial_placement->mode == DCOMP_PLACEMENT_MAXIMIZED) {
+            win->pending_hidden_show_mode = DCOMP_PLACEMENT_MAXIMIZED;
+        } else if (cfg->initial_placement->mode == DCOMP_PLACEMENT_MINIMIZED) {
+            win->pending_hidden_show_mode = DCOMP_PLACEMENT_MINIMIZED;
         }
     } else {
         // If created on a secondary monitor with different DPI than system primary, adjust to target DPI cleanly
@@ -861,6 +955,9 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
     GetClientRect(hwnd, &client_rc);
     win->width_px = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.right - client_rc.left));
     win->height_px = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.bottom - client_rc.top));
+    if (win->pending_hidden_show_mode == DCOMP_PLACEMENT_MAXIMIZED) {
+        prepare_hidden_maximized_geometry(win, /*notify_resize=*/false);
+    }
 
     if (cfg->dark_titlebar != 0) {
         apply_dark_titlebar(hwnd, true);
@@ -919,7 +1016,28 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
 
 DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
     if (!win || !win->hwnd) return;
-    ShowWindow(win->hwnd, visible ? SW_SHOW : SW_HIDE);
+    if (!visible) {
+        if (!win->fullscreen && IsZoomed(win->hwnd)) {
+            win->pending_hidden_show_mode = DCOMP_PLACEMENT_MAXIMIZED;
+        }
+        ShowWindow(win->hwnd, SW_HIDE);
+        return;
+    }
+    const int32_t show_mode = win->pending_hidden_show_mode;
+    win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
+    if (win->fullscreen) {
+        ShowWindow(win->hwnd, SW_SHOW);
+        DcompEvent ev{};
+        ev.type = DCOMP_EVENT_STATE_CHANGED;
+        ev.i0 = DCOMP_PLACEMENT_FULLSCREEN;
+        emit_event(win, ev);
+    } else if (show_mode == DCOMP_PLACEMENT_MAXIMIZED) {
+        ShowWindow(win->hwnd, SW_SHOWMAXIMIZED);
+    } else if (show_mode == DCOMP_PLACEMENT_MINIMIZED) {
+        ShowWindow(win->hwnd, SW_SHOWMINIMIZED);
+    } else {
+        ShowWindow(win->hwnd, SW_SHOW);
+    }
 }
 
 DCOMP_API void dcomp_window_set_callbacks(
@@ -1059,6 +1177,7 @@ DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
     const bool visible_now = IsWindowVisible(win->hwnd) != FALSE;
 
     if (mode == DCOMP_PLACEMENT_FULLSCREEN) {
+        win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
         enter_fullscreen_internal(win, /*keep_hidden=*/!visible_now);
         return;
     }
@@ -1067,10 +1186,28 @@ DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
         exit_fullscreen_internal(win, /*restore_placement=*/(mode == DCOMP_PLACEMENT_NORMAL));
     }
 
+    if (!visible_now) {
+        // Defer ShowWindow until dcomp_window_show(win, 1) so Frame 0 renders at final geometry while hidden.
+        win->pending_hidden_show_mode = mode;
+        if (mode == DCOMP_PLACEMENT_MAXIMIZED) {
+            prepare_hidden_maximized_geometry(win, /*notify_resize=*/true);
+        }
+        return;
+    }
+
+    win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
     switch (mode) {
         case DCOMP_PLACEMENT_MINIMIZED: ShowWindow(win->hwnd, SW_MINIMIZE); break;
         case DCOMP_PLACEMENT_MAXIMIZED: ShowWindow(win->hwnd, SW_MAXIMIZE); break;
-        case DCOMP_PLACEMENT_NORMAL:    ShowWindow(win->hwnd, SW_RESTORE);  break;
+        case DCOMP_PLACEMENT_NORMAL:
+            ShowWindow(win->hwnd, SW_RESTORE);
+            {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_STATE_CHANGED;
+                ev.i0 = DCOMP_PLACEMENT_NORMAL;
+                emit_event(win, ev);
+            }
+            break;
         default: break;
     }
 }
@@ -1195,6 +1332,8 @@ DCOMP_API DcompResult dcomp_window_get_placement(DcompWindow* win, DcompWindowPl
     out_placement->height = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
     if (win->fullscreen) {
         out_placement->mode = DCOMP_PLACEMENT_FULLSCREEN;
+    } else if (!IsWindowVisible(win->hwnd) && win->pending_hidden_show_mode != DCOMP_PLACEMENT_NORMAL) {
+        out_placement->mode = win->pending_hidden_show_mode;
     } else if (wp.showCmd == SW_SHOWMINIMIZED) {
         out_placement->mode = DCOMP_PLACEMENT_MINIMIZED;
     } else if (wp.showCmd == SW_SHOWMAXIMIZED) {
@@ -1239,7 +1378,16 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
         return DCOMP_ERR_WIN32;
     }
     if (placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
+        win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
         enter_fullscreen_internal(win, /*keep_hidden=*/!visible_now);
+    } else if (!visible_now) {
+        win->pending_hidden_show_mode = placement->mode;
+        if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED) {
+            prepare_hidden_maximized_geometry(win, /*notify_resize=*/true);
+            return DCOMP_OK;
+        }
+    } else {
+        win->pending_hidden_show_mode = DCOMP_PLACEMENT_NORMAL;
     }
 
     const UINT actual_dpi = GetDpiForWindow(win->hwnd);

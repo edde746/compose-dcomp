@@ -181,6 +181,11 @@ internal object Win32TestBridge {
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
     )
 
+    private val mhIsWindowVisible = linker.downcallHandle(
+        user32.find("IsWindowVisible").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+    )
+
     private val mhGetWindowTextW = linker.downcallHandle(
         user32.find("GetWindowTextW").orElseThrow(),
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT)
@@ -321,6 +326,7 @@ internal object Win32TestBridge {
 
     fun isIconic(hwnd: Long): Boolean = (mhIsIconic.invokeExact(hwnd) as Int) != 0
     fun isZoomed(hwnd: Long): Boolean = (mhIsZoomed.invokeExact(hwnd) as Int) != 0
+    fun isWindowVisible(hwnd: Long): Boolean = (mhIsWindowVisible.invokeExact(hwnd) as Int) != 0
 
     fun getWindowText(hwnd: Long): String = Arena.ofConfined().use { arena ->
         val buf = arena.allocate(512L, 2L)

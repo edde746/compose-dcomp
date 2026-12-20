@@ -147,19 +147,31 @@ public interface DirectCompositionWindowScope {
     public fun runOnUiThread(block: () -> Unit)
 
     /**
-     * Raw Win32 `HWND` pointer.
+     * Raw platform window handle: Win32 `HWND` on Windows, or `wl_surface*` on Linux Wayland.
      */
     @UnsafeNativeHandleApi
     public val hwnd: Long
 
     /**
-     * Raw unwrapped `ID3D12Device*` pointer suitable for external renderers (e.g. `libmpv`).
+     * Raw native display handle (`wl_display*` on Linux Wayland; `0` on Windows).
+     */
+    @UnsafeNativeHandleApi
+    public val nativeDisplayHandle: Long
+
+    /**
+     * Raw native surface handle (`wl_surface*` on Linux Wayland; `HWND` on Windows).
+     */
+    @UnsafeNativeHandleApi
+    public val nativeSurfaceHandle: Long
+
+    /**
+     * Raw unwrapped `ID3D12Device*` pointer suitable for external renderers (e.g. `libmpv`) on Windows (`0` on Linux).
      */
     @UnsafeNativeHandleApi
     public val d3d12DeviceHandle: Long
 
     /**
-     * Raw `ID3D12CommandQueue*` pointer.
+     * Raw `ID3D12CommandQueue*` pointer on Windows (`0` on Linux).
      */
     @UnsafeNativeHandleApi
     public val d3d12CommandQueueHandle: Long
@@ -499,25 +511,24 @@ public fun runDirectCompositionWindow(
 
         val host = SkikoD3D12SurfaceHost(native, wh)
         skikoHost = host
-        var d3dHandles = native.getD3D12Handles(wh)
         adapterName = native.getAdapterName(wh)
-        isWarp = d3dHandles.isWarp
-        currentDpiScale = d3dHandles.dpiScale
+        isWarp = host.isWarp
+        currentDpiScale = host.dpiScale
 
         // Reconcile actual monitor DPI and client pixel size before first composition/layout
-        if (d3dHandles.dpiScale != 1f) {
-            composeScene.density = Density(d3dHandles.dpiScale)
+        if (host.dpiScale != 1f) {
+            composeScene.density = Density(host.dpiScale)
         }
-        val actualSize = IntSize(d3dHandles.widthPx, d3dHandles.heightPx)
+        val actualSize = IntSize(host.widthPx, host.heightPx)
         if (composeScene.size != actualSize) {
             composeScene.size = actualSize
         }
         windowInfo.containerSize = actualSize
         windowInfo.containerDpSize = DpSize(
-            (d3dHandles.widthPx / d3dHandles.dpiScale).dp,
-            (d3dHandles.heightPx / d3dHandles.dpiScale).dp,
+            (host.widthPx / host.dpiScale).dp,
+            (host.heightPx / host.dpiScale).dp,
         )
-        state.updateNativeMetrics(d3dHandles.widthPx, d3dHandles.heightPx, d3dHandles.dpiScale)
+        state.updateNativeMetrics(host.widthPx, host.heightPx, host.dpiScale)
         state.updateAdapterInfo(adapterName, isWarp)
         state.updateSyncResizeCount(0L)
         state.updateTelemetry(
@@ -556,10 +567,9 @@ public fun runDirectCompositionWindow(
                 p.resetCachedBounds()
             }
             val res = host.recreateAfterDeviceLost(preferWarp)
-            check(res == DcompAbi.OK) { "Failed to recreate D3D12/DComp graphics: ${DcompAbi.resultName(res)}" }
-            d3dHandles = native.getD3D12Handles(wh)
+            check(res == DcompAbi.OK) { "Failed to recreate graphics backend: ${DcompAbi.resultName(res)}" }
             adapterName = native.getAdapterName(wh)
-            isWarp = d3dHandles.isWarp
+            isWarp = host.isWarp
             debugLayerActive = native.isDebugLayerActive(wh)
             state.updateAdapterInfo(adapterName, isWarp)
             frameSlotAcquired = false
@@ -1059,12 +1069,24 @@ public fun runDirectCompositionWindow(
                 get() = if (handleAlive.get()) native.getHwnd(wh) else 0L
 
             @UnsafeNativeHandleApi
+            override val nativeDisplayHandle: Long
+                get() = if (handleAlive.get()) host.nativeDisplayPtr else 0L
+
+            @UnsafeNativeHandleApi
+            override val nativeSurfaceHandle: Long
+                get() = if (handleAlive.get()) {
+                    if (host.nativeSurfacePtr != 0L) host.nativeSurfacePtr else native.getHwnd(wh)
+                } else {
+                    0L
+                }
+
+            @UnsafeNativeHandleApi
             override val d3d12DeviceHandle: Long
-                get() = if (handleAlive.get()) d3dHandles.devicePtr else 0L
+                get() = if (handleAlive.get()) host.d3d12DevicePtr else 0L
 
             @UnsafeNativeHandleApi
             override val d3d12CommandQueueHandle: Long
-                get() = if (handleAlive.get()) d3dHandles.commandQueuePtr else 0L
+                get() = if (handleAlive.get()) host.d3d12CommandQueuePtr else 0L
         }
 
         native.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)

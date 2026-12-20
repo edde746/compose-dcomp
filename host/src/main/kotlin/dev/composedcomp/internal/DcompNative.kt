@@ -84,6 +84,9 @@ internal object DcompAbi {
     const val PLANE_UNDERLAY: Int = 0
     const val PLANE_OVERLAY: Int = 1
 
+    const val BACKEND_D3D12: Int = 0
+    const val BACKEND_WL_EGL: Int = 1
+
     val EVENT_LAYOUT: StructLayout = MemoryLayout.structLayout(
         ValueLayout.JAVA_INT.withName("type"),
         ValueLayout.JAVA_INT.withName("modifiers"),
@@ -129,6 +132,25 @@ internal object DcompAbi {
         ValueLayout.JAVA_LONG.withName("adapter_ptr"),
         ValueLayout.JAVA_LONG.withName("device_ptr"),
         ValueLayout.JAVA_LONG.withName("command_queue_ptr"),
+    )
+
+    val GL_HANDLES_LAYOUT: StructLayout = MemoryLayout.structLayout(
+        ValueLayout.JAVA_INT.withName("struct_size"),
+        ValueLayout.JAVA_INT.withName("width_px"),
+        ValueLayout.JAVA_INT.withName("height_px"),
+        ValueLayout.JAVA_FLOAT.withName("dpi_scale"),
+        ValueLayout.JAVA_INT.withName("is_software"),
+        ValueLayout.JAVA_INT.withName("fbo_id"),
+        ValueLayout.JAVA_INT.withName("gl_format"),
+        ValueLayout.JAVA_INT.withName("stencil_bits"),
+        ValueLayout.JAVA_INT.withName("sample_count"),
+        ValueLayout.JAVA_INT.withName("reserved"),
+        ValueLayout.JAVA_LONG.withName("wl_display_ptr"),
+        ValueLayout.JAVA_LONG.withName("wl_surface_ptr"),
+        ValueLayout.JAVA_LONG.withName("egl_display_ptr"),
+        ValueLayout.JAVA_LONG.withName("egl_context_ptr"),
+        ValueLayout.JAVA_LONG.withName("get_proc_ctx_ptr"),
+        ValueLayout.JAVA_LONG.withName("get_proc_fn_ptr"),
     )
 
     val WINDOW_PLACEMENT_LAYOUT: StructLayout = MemoryLayout.structLayout(
@@ -184,6 +206,23 @@ internal data class NativeD3D12Handles(
     val commandQueuePtr: Long,
 )
 
+internal data class NativeGLHandles(
+    val widthPx: Int,
+    val heightPx: Int,
+    val dpiScale: Float,
+    val isSoftware: Boolean,
+    val fboId: Int,
+    val glFormat: Int,
+    val stencilBits: Int,
+    val sampleCount: Int,
+    val wlDisplayPtr: Long,
+    val wlSurfacePtr: Long,
+    val eglDisplayPtr: Long,
+    val eglContextPtr: Long,
+    val getProcCtxPtr: Long,
+    val getProcFnPtr: Long,
+)
+
 internal data class NativePlacement(
     val x: Int,
     val y: Int,
@@ -198,7 +237,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private fun lazyDowncall(name: String, desc: FunctionDescriptor): Lazy<MethodHandle> =
         lazy(LazyThreadSafetyMode.PUBLICATION) {
             val sym = lookup.find(name).orElseThrow {
-                UnsatisfiedLinkError("Symbol '$name' not found in dcomp_host.dll")
+                UnsatisfiedLinkError("Symbol '$name' not found in native host library")
             }
             linker.downcallHandle(sym, desc)
         }
@@ -228,7 +267,9 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     )
     private val mhWindowWake by lazyDowncall("dcomp_window_wake", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
 
+    private val mhGetBackendType by lazyDowncall("dcomp_window_get_backend_type", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhGetD3D12Handles by lazyDowncall("dcomp_window_get_d3d12_handles", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhGetGLHandles by lazyDowncall("dcomp_window_get_gl_handles", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhGetSkiaDevice by lazyDowncall("dcomp_window_get_skia_device", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
     private val mhGetBackbuffer by lazyDowncall("dcomp_window_get_backbuffer", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhGetCurrentBackbufferIndex by lazyDowncall("dcomp_window_get_current_backbuffer_index", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
@@ -389,6 +430,8 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         return frameReadyOut.get(ValueLayout.JAVA_INT, 0L) != 0
     }
 
+    fun getBackendType(win: MemorySegment): Int = mhGetBackendType.invokeExact(win) as Int
+
     fun getD3D12Handles(win: MemorySegment): NativeD3D12Handles = Arena.ofConfined().use { arena ->
         val seg = arena.allocate(DcompAbi.D3D12_HANDLES_LAYOUT)
         seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.D3D12_HANDLES_LAYOUT.byteSize().toInt())
@@ -404,6 +447,29 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
             adapterPtr = seg.get(ValueLayout.JAVA_LONG, 32L),
             devicePtr = seg.get(ValueLayout.JAVA_LONG, 40L),
             commandQueuePtr = seg.get(ValueLayout.JAVA_LONG, 48L),
+        )
+    }
+
+    fun getGLHandles(win: MemorySegment): NativeGLHandles = Arena.ofConfined().use { arena ->
+        val seg = arena.allocate(DcompAbi.GL_HANDLES_LAYOUT)
+        seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.GL_HANDLES_LAYOUT.byteSize().toInt())
+        val res = mhGetGLHandles.invokeExact(win, seg) as Int
+        checkOk(res, "dcomp_window_get_gl_handles")
+        NativeGLHandles(
+            widthPx = seg.get(ValueLayout.JAVA_INT, 4L),
+            heightPx = seg.get(ValueLayout.JAVA_INT, 8L),
+            dpiScale = seg.get(ValueLayout.JAVA_FLOAT, 12L),
+            isSoftware = seg.get(ValueLayout.JAVA_INT, 16L) != 0,
+            fboId = seg.get(ValueLayout.JAVA_INT, 20L),
+            glFormat = seg.get(ValueLayout.JAVA_INT, 24L),
+            stencilBits = seg.get(ValueLayout.JAVA_INT, 28L),
+            sampleCount = seg.get(ValueLayout.JAVA_INT, 32L),
+            wlDisplayPtr = seg.get(ValueLayout.JAVA_LONG, 40L),
+            wlSurfacePtr = seg.get(ValueLayout.JAVA_LONG, 48L),
+            eglDisplayPtr = seg.get(ValueLayout.JAVA_LONG, 56L),
+            eglContextPtr = seg.get(ValueLayout.JAVA_LONG, 64L),
+            getProcCtxPtr = seg.get(ValueLayout.JAVA_LONG, 72L),
+            getProcFnPtr = seg.get(ValueLayout.JAVA_LONG, 80L),
         )
     }
 
@@ -627,13 +693,17 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
             synchronized(this) {
                 instance?.let { return it }
                 val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
-                check(os.contains("win")) { "compose-dcomp requires Windows, found os.name='$os'" }
-                val dllPath = resolveDllPath(explicitPath)
-                val lookup = SymbolLookup.libraryLookup(dllPath, Arena.global())
+                val isWin = os.contains("win")
+                val isLinux = os.contains("linux")
+                check(isWin || isLinux) {
+                    "compose-dcomp requires Windows (DirectComposition) or Linux (Wayland), found os.name='$os'"
+                }
+                val libPath = resolveLibraryPath(explicitPath, isWin)
+                val lookup = SymbolLookup.libraryLookup(libPath, Arena.global())
                 val native = DcompNative(lookup)
                 val ver = native.getAbiVersion()
                 check(ver == DcompAbi.ABI_VERSION) {
-                    "dcomp_host.dll ABI mismatch: expected ${DcompAbi.ABI_VERSION}, got $ver"
+                    "${libPath.fileName} ABI mismatch: expected ${DcompAbi.ABI_VERSION}, got $ver"
                 }
                 instance = native
                 return native
@@ -641,11 +711,14 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         }
 
         internal fun currentArchTag(): String {
+            val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
+            val osTag = if (os.contains("linux")) "linux" else "windows"
             val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
-            return if (arch.contains("aarch64") || arch.contains("arm64")) "windows-arm64" else "windows-x64"
+            val cpuTag = if (arch.contains("aarch64") || arch.contains("arm64")) "arm64" else "x64"
+            return "$osTag-$cpuTag"
         }
 
-        private fun resolveDllPath(explicitPath: Path?): Path {
+        private fun resolveLibraryPath(explicitPath: Path?, isWin: Boolean): Path {
             if (explicitPath != null) {
                 require(Files.isRegularFile(explicitPath)) {
                     "Explicit nativeLibraryPath does not exist: ${explicitPath.toAbsolutePath()}"
@@ -660,18 +733,30 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
                 return p.toAbsolutePath()
             }
 
-            // 1. Prefer packaged classpath resource (content-hashed cache dir avoids Windows temp-dir leaks)
+            val libName = if (isWin) "dcomp_host.dll" else "libdcomp_host.so"
             val archTag = currentArchTag()
-            val resourcePath = "/natives/$archTag/dcomp_host.dll"
+            val resourcePath = "/natives/$archTag/$libName"
+
+            // 1. Prefer packaged classpath resource (content-hashed cache dir avoids temp-dir leaks)
             DcompNative::class.java.getResourceAsStream(resourcePath)?.use { input ->
                 val bytes = input.readAllBytes()
                 val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
                     .joinToString("") { "%02x".format(it) }.take(16)
-                val baseCache = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
-                    ?.let { Path.of(it, "compose-dcomp", "natives", "$archTag-$sha") }
-                    ?: Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives", "$archTag-$sha")
+                val baseCache = if (isWin) {
+                    System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
+                        ?.let { Path.of(it, "compose-dcomp", "natives", "$archTag-$sha") }
+                        ?: Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives", "$archTag-$sha")
+                } else {
+                    val xdg = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }
+                    val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() }
+                    when {
+                        xdg != null -> Path.of(xdg, "compose-dcomp", "natives", "$archTag-$sha")
+                        home != null -> Path.of(home, ".cache", "compose-dcomp", "natives", "$archTag-$sha")
+                        else -> Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives", "$archTag-$sha")
+                    }
+                }
                 Files.createDirectories(baseCache)
-                val out = baseCache.resolve("dcomp_host.dll")
+                val out = baseCache.resolve(libName)
                 if (!Files.isRegularFile(out) || Files.size(out) != bytes.size.toLong()) {
                     val tmp = Files.createTempFile(baseCache, "dcomp_host_", ".tmp")
                     try {
@@ -686,14 +771,14 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
 
             // 2. Local development build locations
             val devCandidates = listOf(
-                Path.of("native/build/dcomp_host.dll"),
-                Path.of("../native/build/dcomp_host.dll"),
+                Path.of("native/build/$libName"),
+                Path.of("../native/build/$libName"),
             )
             for (c in devCandidates) {
                 if (Files.isRegularFile(c)) return c.toAbsolutePath()
             }
             error(
-                "Could not locate dcomp_host.dll (checked resource '$resourcePath' and local native/build/). " +
+                "Could not locate $libName (checked resource '$resourcePath' and local native/build/). " +
                     "Set -Dcompose.dcomp.native.path=<path> or build native/ first."
             )
         }

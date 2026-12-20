@@ -12,17 +12,24 @@ kotlin {
     explicitApi()
 }
 
-val hostArchTag: String = run {
-    val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
-    if (arch.contains("aarch64") || arch.contains("arm64")) "windows-arm64" else "windows-x64"
+val hostOsTag: String = run {
+    val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
+    when {
+        os.contains("win") -> "windows"
+        os.contains("linux") -> "linux"
+        else -> "windows"
+    }
 }
 
+val hostCpuTag: String = run {
+    val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
+    if (arch.contains("aarch64") || arch.contains("arm64")) "arm64" else "x64"
+}
+
+val hostArchTag: String = "$hostOsTag-$hostCpuTag"
+
 val skikoRuntimeArtifact: String =
-    if (hostArchTag == "windows-arm64") {
-        "org.jetbrains.skiko:skiko-awt-runtime-windows-arm64:0.156.1"
-    } else {
-        "org.jetbrains.skiko:skiko-awt-runtime-windows-x64:0.156.1"
-    }
+    "org.jetbrains.skiko:skiko-awt-runtime-$hostArchTag:0.156.1"
 
 val shimsOnly = configurations.create("shimsOnly") {
     isCanBeConsumed = false
@@ -52,11 +59,12 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     }
 }
 
-// Bundle compiled dcomp_host.dll into JAR resources when built locally (arch-aware)
-val nativeDllFile = rootProject.layout.projectDirectory.file("native/build/dcomp_host.dll")
+// Bundle compiled native host library (dcomp_host.dll on Windows, libdcomp_host.so on Linux) into JAR resources
+val nativeLibFileName = if (hostOsTag == "windows") "dcomp_host.dll" else "libdcomp_host.so"
+val nativeLibFile = rootProject.layout.projectDirectory.file("native/build/$nativeLibFileName")
 tasks.named<Jar>("jar") {
-    if (nativeDllFile.asFile.isFile) {
-        from(nativeDllFile) {
+    if (nativeLibFile.asFile.isFile) {
+        from(nativeLibFile) {
             into("natives/$hostArchTag")
         }
     }

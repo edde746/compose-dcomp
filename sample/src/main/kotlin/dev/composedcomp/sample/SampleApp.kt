@@ -116,8 +116,13 @@ private fun parseOptions(args: Array<String>): SampleOptions {
 @OptIn(UnsafeNativeHandleApi::class)
 fun main(args: Array<String>) {
     val opts = parseOptions(args)
+    val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
     val state = DirectCompositionWindowState(
-        initialTitle = "compose-dcomp • Zero-AWT Win32 + DirectComposition Sample",
+        initialTitle = if (isLinux) {
+            "compose-dcomp • Zero-AWT Wayland + EGL Sample"
+        } else {
+            "compose-dcomp • Zero-AWT Win32 + DirectComposition Sample"
+        },
         initialDarkTitleBar = true,
     )
     val underlayPresents = AtomicLong(0L)

@@ -1,26 +1,29 @@
 # compose-dcomp
 
-A standalone, zero-AWT **Win32 + DirectComposition + D3D12** window host for **Compose Multiplatform (Skiko)** on Windows (JVM, Java 25+ FFM).
+A standalone, zero-AWT native window host for **Compose Multiplatform (Skiko)** on **Windows** (**Win32 + DirectComposition + D3D12**) and **Linux Wayland** (**Wayland + EGL/GLES 3.0 + `wl_subsurface`**) targeting Java 25+ FFM.
 
-`compose-dcomp` completely removes `java.awt` / `javax.swing` / `java.desktop` on Windows by hosting Compose Multiplatform's `CanvasLayersComposeScene` directly on a native Win32 `WS_EX_NOREDIRECTIONBITMAP` window backed by a flip-model DXGI composition swapchain, DirectComposition visual tree, and Skiko's Ganesh D3D12 `DirectContext`.
+`compose-dcomp` completely eliminates `java.awt` / `javax.swing` / `java.desktop` (and X11/XWayland on Linux) by hosting Compose Multiplatform's `CanvasLayersComposeScene` directly on native compositor surfaces backed by Skiko's Ganesh GPU `DirectContext`:
+- **Windows 10/11 (`x64` / `arm64`):** `WS_EX_NOREDIRECTIONBITMAP` Win32 window + DXGI flip-model composition swapchain + DirectComposition visual tree + Skiko D3D12 (`DirectContext.makeDirect3D`).
+- **Linux Wayland (`x64` / `arm64`, Wayland-only):** `xdg-shell` + `wayland-egl` (GLES 3.0) + `wl_subsurface`/`wp_viewport` + Skiko GLES (`GLAssembledInterface` + `DirectContext.makeGLWithInterface`), running cleanly with `DISPLAY` unset.
 
 ## Key Capabilities
 
-- **Hardware visual-plane slots (`CompositionPlane` / `NativeUnderlayPlane`):** Attach external `IDXGISwapChain*` or `IDCompositionVisual*` surfaces (e.g. `libmpv` HDR video, WebView2, Vulkan/D3D12 viewports) behind or above alpha-blended Compose UI. Bounds, clip rects, z-order, and Compose frames commit atomically in the same `IDCompositionDesktopDevice::Commit()`.
-- **True flip-model waitable frame pacing:** Uses `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_FORMAT_B8G8R8A8_UNORM`, and `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` — locking cleanly to high-refresh displays (e.g. **360 Hz**) with **0 Compose presents/sec** and **0% CPU** when static, even while an underlay animates at 60 fps.
-- **Flash-free startup & live DWM-synchronized resize:** Hidden until Frame 0 is presented & committed, then synchronously resizes swapchain buffers during Win32's modal resize loop (`WM_ENTERSIZEMOVE` / `WM_SIZE`) and `WM_DPICHANGED` with **0 blank/white frames**.
-- **Verified zero-AWT runtime:** **0** `java.awt.*` / `javax.swing.*` / `sun.awt.*` / `sun.java2d.*` / `java.datatransfer.*` classes loaded — verified both via `-Xlog:class+load` and under `--limit-modules java.base,java.logging,jdk.unsupported` (and minimal **46 MB** `jlink` runtimes without `java.desktop`).
-- **Desktop hardening & fallback:** Per-Monitor DPI v2, full mouse/wheel/touch/modifier/shortcut/double-click/AltGr translation, Win32 cursors (`Win32PointerIcons`), UTF-16 Win32 clipboard, window placement & dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), uncaught frame exception handler (`DirectCompositionExceptionHandler`), `DXGI_ERROR_DEVICE_REMOVED` recovery, and WARP software D3D12 fallback.
+- **Hardware visual-plane slots (`CompositionPlane` / `NativeUnderlayPlane`):** Attach external native surfaces — `IDXGISwapChain*` / `IDCompositionVisual*` on Windows, or `wl_surface*` subsurfaces (`libmpv`, GStreamer, Vulkan/EGL viewports) on Linux Wayland — behind or above alpha-blended Compose UI. Bounds, clip rects, z-order, and Compose frames commit atomically (`IDCompositionDesktopDevice::Commit()` on Windows; `wl_subsurface` + `wp_viewport` commit on Wayland).
+- **True compositor frame pacing & 0-redraw idle:** Waitable DXGI flip-model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_ALPHA_MODE_PREMULTIPLIED`) on Windows and `wl_surface::frame` callbacks (`eglSwapInterval(0)`) on Wayland — locking cleanly to high-refresh displays (e.g. **360 Hz** on Windows) with **0 Compose presents/sec** and **0% CPU** when static, even while a hardware underlay animates independently at 60 fps.
+- **Flash-free startup & live synchronized resize:** Hidden until Frame 0 is presented & committed, then resizes synchronously (`WM_ENTERSIZEMOVE` / `WM_SIZE` / `WM_DPICHANGED` on Windows; `xdg_surface::configure` / `wp_fractional_scale_v1` on Wayland) with **0 blank/white frames**.
+- **Verified zero-AWT (and zero-X11 on Linux) runtime:** **0** `java.awt.*` / `javax.swing.*` / `sun.awt.*` / `sun.java2d.*` / `java.datatransfer.*` classes loaded — verified on both Windows and Linux Wayland (including real Steam Deck AMD RDNA2 hardware) via `-Xlog:class+load`, `--limit-modules java.base,java.logging,jdk.unsupported`, and minimal **42–46 MB** `jlink` runtimes without `java.desktop`.
+- **Desktop hardening & fallback:** Per-Monitor DPI v2 / `wp_fractional_scale_v1`, full mouse/wheel/touch/modifier/shortcut translation (`libxkbcommon` on Linux), native cursors (`IDC_*` / `wp_cursor_shape_v1`), system clipboard (Win32 UTF-16 / `wl_data_device`), window placement/icons/decorations (`DWMWA_USE_IMMERSIVE_DARK_MODE` / `zxdg_decoration_v1` / `xdg_toplevel_icon_v1`), uncaught frame exception handler (`DirectCompositionExceptionHandler`), graphics context recreation (`DXGI_ERROR_DEVICE_REMOVED` / `EGL_CONTEXT_LOST`), and software fallback (WARP / Mesa `llvmpipe`).
 
 ## When to Use This (Honest Trade-Offs)
 
-- **Best fit:** Windows-first Compose apps that need **hardware video/3D/WebView underlays** beneath translucent Compose UI, **120–360 Hz tear-free flip-model frame pacing**, **flash-free DWM resize**, or **`java.desktop`-free `jlink` packaging**.
-- **Not a silver bullet for JVM/D3D12 startup or RAM:** Eliminating AWT saves ~76–321 ms of cold start and ~32–56 MB RAM, but HotSpot JVM + ~4,500 Compose classes + Skiko + NVIDIA's D3D12 driver (`nvwgf2umx.dll` / `nvgpucomp64.dll`, ~184–245 ms & ~75 MB WS even in bare C++) still set the baseline (~412 ms / ~217 MB with JDK 25 AOT Cache). For standard forms/CRUD apps, stock Compose Desktop + JDK 25 AOT Cache is simpler and avoids maintaining CMP/Skiko version-coupled shims.
+- **Best fit:** Desktop Compose apps on Windows and/or Linux Wayland that need **hardware video/3D/WebView underlays** beneath translucent Compose UI, **high-refresh tear-free frame pacing**, **flash-free resize**, **pure Wayland without XWayland**, or **`java.desktop`-free `jlink` packaging**.
+- **Not a silver bullet for JVM/GPU startup or RAM:** Eliminating AWT saves ~76–321 ms of cold start and ~32–56 MB RAM on Windows, but HotSpot JVM + ~4,500 Compose classes + Skiko + GPU driver initialization still set the baseline (~412 ms / ~217 MB on Windows with JDK 25 AOT Cache). For standard forms/CRUD apps, stock Compose Desktop + JDK 25 AOT Cache is simpler and avoids maintaining CMP/Skiko version-coupled shims.
 
 ---
 
-## Benchmarks vs. Stock Compose Desktop (AWT/Swing)
+## Benchmarks & Verified Hardware Results
 
+### Windows: `compose-dcomp` vs. Stock Compose Desktop (AWT/Swing)
 Measured on Windows 11 (`x64`), NVIDIA RTX 4090 @ 360 Hz, JDK `25.0.4`, Compose Multiplatform `1.13.0`, Skiko `0.156.1` (identical Compose UI, 5-run median for startup):
 
 | Metric | `compose-dcomp` | Stock Compose (AWT) | Delta |
@@ -31,77 +34,87 @@ Measured on Windows 11 (`x64`), NVIDIA RTX 4090 @ 360 Hz, JDK `25.0.4`, Compose 
 | **Cold start, no AOT Cache** (default JVM) | **592.6 ms** (`547.9 ms` w/ `TieredStopAtLevel=1`) | 913.7 ms (`860.4 ms` w/ `TieredStopAtLevel=1`) | **-321.1 ms (-35.1%)** |
 | **Cold start + JDK 25 AOT Cache** (`-XX:AOTCache`) | **412.2 ms** (min `406.4 ms`) | 488.2 ms (min `482.2 ms`) | **-76.0 ms (-15.6%)** |
 | **Working Set / Private Commit** (AOT + `SerialGC` + `CompactObjectHeaders`) | **217.1 MB WS** / **255.8 MB Priv** (~8 MB live heap) | 249.4 MB WS / 303.8 MB Priv | **-32.3 MB WS**, **-48.0 MB Priv** |
-| **Minimal `jlink` JRE size** (excl. vs incl. `java.desktop`) | **46.1 MB** | 77.5 MB | **-31.4 MB (-40.5%)** |
+| **Minimal `jlink` JRE size** (excl. vs incl. `java.desktop`) | **46.1 MB** (Win) / **42 MB** (Linux) | 77.5 MB | **-31.4 MB (-40.5%)** |
 | **AOT Cache size** (`jlink`) | **40.3 MB** | 49.8 MB | **-9.5 MB (-19.1%)** |
 | **AWT/Swing/Java2D/Datatransfer classes loaded** | **0** | 703 | **Zero AWT** |
 | **Live JVM threads** | **12** | 19 | **-7 threads** |
+
+### Linux Wayland: Verified Hardware & Compositor Matrix (`DISPLAY` Unset)
+Verified across both **Steam Deck (`AMD Custom GPU 0932 / radeonsi, vangogh`, SteamOS 6.16, `kwin_wayland`, 42 MB zero-AWT `jlink` JRE)** and **Debian 13 (`kwin_wayland`, Mesa `llvmpipe` + KDE `spectacle` compositor capture)**:
+- **Zero AWT / Zero `java.desktop` / Zero X11:** `L1-1` (`-Xlog:class+load`) and `L1-2` (`--limit-modules java.base,java.logging,jdk.unsupported`) pass with `DISPLAY` unset, **0 AWT/Swing/Java2D classes**, **0 GL errors**, **0 native leaks**.
+- **2-plane `wl_subsurface` compositing & 60-step resize (`L1-3`, `L2-1`):** 60/60 captured steps, **0 blank frames**, **0 underlay bounds desyncs**, pixel-exact alignment verified in live KDE `spectacle` screenshots.
+- **Idle & plane lifecycle (`L2-2`, `L2-3`, `L3-1`):** **0 Compose presents** during 2.0s static idle while desynchronized `wl_subsurface` underlay runs ~60 fps, overlay + clip + EGL/Skiko recreation, `Dispatchers.Main`, Wayland clipboard roundtrip, `DirectCompositionExceptionHandler` recovery, and 8-thread `RectManager` stress — **0 GL errors, 0 leaks**.
 
 ---
 
 ## Architecture & Repository Layout
 
 ```text
-IDCompositionTarget (HWND, WS_EX_NOREDIRECTIONBITMAP)
- └── root_visual
-      ├── underlay_root_visual  (CompositionPlaneLayer.Underlay — e.g. libmpv, D3D12/Vulkan)
-      ├── compose_visual        (DXGI flip-model premultiplied-alpha swapchain <- Skiko D3D12)
-      └── overlay_root_visual   (CompositionPlaneLayer.Overlay — e.g. WebView2 / native HUD)
+Windows (dcomp_host.dll)                         Linux Wayland (libdcomp_host.so)
+───────────────────────────────────────────────  ────────────────────────────────────────────────
+IDCompositionTarget (WS_EX_NOREDIRECTIONBITMAP)  wl_surface (xdg_toplevel + zxdg_decoration_v1)
+ └── root_visual                                  ├── wl_subsurface (Underlay, desync, wp_viewport)
+      ├── underlay_root_visual (Underlay)         ├── Compose wayland-egl RGBA8 <- Skiko GLES3
+      ├── compose_visual (DXGI <- Skiko D3D12)    └── wl_subsurface (Overlay,  desync, wp_viewport)
+      └── overlay_root_visual  (Overlay)
 ```
 
-- [`native/`](native/) — Zero-external-dependency C++20 DLL (`dcomp_host.dll`, ~92 KB) built with CMake/MSVC (`/W4 /WX`), exposing a flat, versioned C ABI (`DCOMP_HOST_ABI_VERSION = 1`). Includes async D3D12 prewarm (`dcomp_prewarm_d3d12_async`) and a minimal COM `ID3D12Device` proxy fixing upstream Skiko `0.156.1` D3D12 validation issues with zero `ID3D12InfoQueue` suppressions.
-- [`shims/`](shims/) — Minimal zero-AWT classpath shims + high-priority `Win32MainDispatcherFactory` (`Dispatchers.Main`) for residual CMP `1.13.0` desktop seams (including `CMP-10678` `RectManager` delayed callbacks, clipboard, cursors, locale, wheel scroll, and `BasicTextField`).
-- [`host/`](host/) — Public Kotlin JVM library (`explicitApi()`): Java 25 FFM bindings (`java.lang.foreign`) with lazy downcalls, single-threaded Win32 `CoroutineDispatcher` + `Delay`, parallel startup preloader (`Library.load` + DirectWrite `FontMgr.default` + zero-AWT class preloading), Skiko D3D12 surface host, `CanvasLayersComposeScene` driver, `Win32PointerIcons`, `DirectCompositionWindow`, and `NativeUnderlayPlane`.
-- [`sample/`](sample/) — Standalone interactive demo rendering animated Compose UI, `BasicTextField`, `LazyColumn`, and translucent OSD controls over a live 60 fps synthetic D3D12/DXGI underlay plane.
-- [`harness/`](harness/) — Automated Windows verification suite (`m1`, `m2`, `m3`, `all`) testing zero-AWT loading, `--limit-modules` without `java.desktop`, D3D12 Debug Layer 0-error / 0-leak hygiene, 60-step drag-resize frame captures, 360 Hz pacing, 0-redraw idle, overlay/clip planes, device-loss recovery, real Win32 window/cursor/DPI truth checks, exception resilience, 8-thread `RectManager` stress, and WARP fallback.
-- [`scripts/`](scripts/) — Parameterized PowerShell scripts for MSVC/CMake DLL builds and interactive Session 1 harness runs.
+- [`native/`](native/) — Dual-platform CMake + C++20 native host exposing one flat, versioned C ABI (`DCOMP_HOST_ABI_VERSION = 1`):
+  - **Windows (`dcomp_host.dll`, MSVC `/W4 /WX`):** Win32, DirectComposition, D3D12, DXGI flip-model swapchain, async prewarm (`dcomp_prewarm_d3d12_async`), and minimal `ID3D12Device` proxy for Skiko `0.156.1` with zero `ID3D12InfoQueue` suppressions.
+  - **Linux Wayland (`libdcomp_host.so`, Clang/GCC `-Wall -Wextra -Werror -Wl,--no-undefined`):** Pure Wayland client (`wayland-scanner` protocol codegen), Wayland-EGL + GLES 3.0, `wl_subsurface` + `wp_viewport`, `libxkbcommon`, `wl_data_device` clipboard, zero `libX11`/`libGLX`.
+- [`shims/`](shims/) — OS-agnostic zero-AWT classpath shims + high-priority `Win32MainDispatcherFactory` (`Dispatchers.Main`) for residual CMP `1.13.0` desktop seams (`CMP-10678` `RectManager` delayed callbacks, clipboard, cursors, locale, wheel scroll, `BasicTextField`).
+- [`host/`](host/) — Cross-platform Kotlin JVM library (`explicitApi()`): Java 25 FFM bindings (`java.lang.foreign`) with lazy downcalls, single-threaded UI `CoroutineDispatcher` + `Delay`, parallel startup preloader, dual-backend Skiko surface host (D3D12 on Windows, `GLAssembledInterface` + GLES 3.0 on Linux Wayland), `CanvasLayersComposeScene` driver, `DirectCompositionWindow`, and `NativeUnderlayPlane`.
+- [`sample/`](sample/) — Standalone interactive demo rendering animated Compose UI, `BasicTextField`, `LazyColumn`, and translucent OSD controls over a live 60 fps synthetic hardware underlay plane on both Windows and Linux Wayland.
+- [`harness/`](harness/) — Automated verification suites for Windows (`m1`, `m2`, `m3`, `all`) and Linux Wayland (`linux`, `all`).
+- [`scripts/`](scripts/) — Build & verification scripts for Windows (`build_native.ps1`, `run_harness_suite.ps1`) and Linux Wayland (`build_native_linux.sh`, `run_harness_linux.sh`).
 
-See [DESIGN.md](DESIGN.md) for the verified Skiko `0.156.1` / Compose Multiplatform `1.13.0` architecture, C ABI contract, and engineering notes.
-
----
-
-## Prerequisites (Windows 10/11 x64 / arm64)
-
-- **JDK 25+** (Java Foreign Function & Memory API)
-- **Visual Studio 2022+** (C++20 MSVC toolchain + Windows 10/11 SDK) + **CMake 3.24+** & Ninja (or NMake)
-- **Gradle 9+** (targets Kotlin `2.4.21`, Compose Multiplatform `1.13.0`, `kotlinx-coroutines` `1.11.0`)
-- Optional for Debug Layer checks: Windows Graphics Tools (`d3d12SDKLayers.dll`, `DXGIDebug.dll`)
+See [DESIGN.md](DESIGN.md) for the verified Skiko `0.156.1` / Compose Multiplatform `1.13.0` architecture, C ABI contract, and Windows + Wayland engineering notes.
 
 ---
 
-## Building & Running on Windows
+## Building & Running
 
-### 1. Build the native DLL (`native/build/dcomp_host.dll`)
+### Windows (Windows 10/11 `x64` / `arm64`)
+
+**Prerequisites:** JDK 25+, Visual Studio 2022+ (MSVC C++20 + Windows 10/11 SDK), CMake 3.24+, Gradle 9+ (optional: Windows Graphics Tools for D3D12 Debug Layer).
+
 ```powershell
+# 1. Build native/build/dcomp_host.dll
 pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
-```
-When `:host:jar` runs after `build_native.ps1`, it bundles `dcomp_host.dll` into `/natives/windows-{x64,arm64}/dcomp_host.dll` and extracts it to a SHA-256 content-hashed cache directory on first run (or load an explicit path via `-Dcompose.dcomp.native.path=...`).
 
-### 2. Run unit tests
-```powershell
+# 2. Run unit tests
 gradle :shims:test :host:test
-```
 
-### 3. Run the interactive sample app
-```powershell
+# 3. Run the interactive sample app
 gradle :sample:run
-# (or alias: gradle :sample:runSample)
-```
-Supported sample flags:
-- `--debug-layer` — enable D3D12 Debug Layer + live object reporting on exit
-- `--prefer-warp` — force WARP software D3D12 adapter (`Microsoft Basic Render Driver`)
-- `--static-ui` — disable Compose animations (proves 0 Compose presents/sec while the 60 fps underlay animates)
-- `--no-underlay` — Compose-only without the synthetic underlay plane
-- `--auto-exit-frames <N>` / `--auto-exit-ms <ms>` — deterministic exit for automation/profiling
 
-### 4. Run the automated Windows verification harness
-Must run inside an interactive Windows desktop session (required for DirectComposition/DWM):
-```powershell
+# 4. Run the automated Windows verification harness (interactive desktop session)
 gradle :harness:runHarness -Psuite=all
-```
-Or over SSH via Task Scheduler in Session 1:
-```powershell
+# Or over SSH in Session 1:
 pwsh -NoProfile -File scripts/run_harness_suite.ps1 -Suite all
 ```
+
+### Linux (Wayland-Only `x64` / `arm64`)
+
+**Prerequisites:** JDK 25+, Clang or GCC (C++20), CMake 3.24+, Ninja, `pkg-config`, `wayland-scanner`, `wayland-protocols`, and dev headers for `wayland-client`, `wayland-egl`, `wayland-cursor`, `xkbcommon`, `egl`, `glesv2`, plus a live Wayland compositor (`WAYLAND_DISPLAY` set; `DISPLAY` is not required).
+
+```bash
+# 1. Build native/build/libdcomp_host.so
+./scripts/build_native_linux.sh
+
+# 2. Run unit tests
+gradle :shims:test :host:test
+
+# 3. Run the interactive sample app (pure Wayland, DISPLAY unset)
+env -u DISPLAY gradle :sample:run
+
+# 4. Run the automated Linux Wayland verification harness (pure Wayland, DISPLAY unset)
+./scripts/run_harness_linux.sh linux
+```
+
+When `:host:jar` runs after the native build, it bundles `dcomp_host.dll` or `libdcomp_host.so` into `/natives/<os>-<arch>/` and extracts it to a SHA-256 content-hashed cache directory on first run (override with `-Dcompose.dcomp.native.path=...`).
+
+**Sample flags:** `--debug-layer`, `--prefer-warp` (WARP on Windows / `LIBGL_ALWAYS_SOFTWARE=1` on Linux), `--static-ui`, `--no-underlay`, `--auto-exit-frames <N>`, `--auto-exit-ms <ms>`.
 
 ---
 
@@ -130,7 +143,7 @@ import kotlin.math.roundToInt
 @OptIn(UnsafeNativeHandleApi::class)
 fun main() {
     val state = DirectCompositionWindowState(
-        initialTitle = "Zero-AWT DirectComposition",
+        initialTitle = "Zero-AWT Compose Host",
         initialDarkTitleBar = true,
     )
 
@@ -180,7 +193,7 @@ fun main() {
 }
 ```
 
-External native renderers (e.g. `libmpv`, WebView2, custom D3D12/Vulkan presenters) integrate through `@UnsafeNativeHandleApi` escape hatches on `DirectCompositionWindowScope` (`hwnd`, `d3d12DeviceHandle`, `d3d12CommandQueueHandle`) and `CompositionPlane` (`nativeVisualHandle`, `attachDxgiSwapChain`, `attachCompositionVisual`).
+External native renderers (e.g. `libmpv`, WebView2, custom D3D12/EGL/Vulkan presenters) integrate through `@UnsafeNativeHandleApi` escape hatches on `DirectCompositionWindowScope` (`hwnd`, `nativeDisplayHandle`, `nativeSurfaceHandle`, `d3d12DeviceHandle`, `d3d12CommandQueueHandle`) and `CompositionPlane` (`nativeVisualHandle`, `attachDxgiSwapChain`, `attachCompositionVisual`).
 
 ---
 
@@ -189,8 +202,8 @@ External native renderers (e.g. `libmpv`, WebView2, custom D3D12/Vulkan presente
 1. **`:shims` Classpath Ordering:** Place the `:shims` JAR **before** `org.jetbrains.compose.ui:ui-desktop`, `foundation-desktop`, and `skiko-awt` on the runtime classpath (see [`sample/build.gradle.kts`](sample/build.gradle.kts)). `runDirectCompositionWindow` verifies this at startup and fails fast if `:shims` is shadowed.
 2. **JVM Flag:** Pass `--enable-native-access=ALL-UNNAMED` (or target module) for Java 25 FFM.
 3. **Production Packaging & Startup Flags (JDK 25+):**
-   - Minimal `jlink` runtime without `java.desktop`: `--add-modules java.base,java.logging,jdk.unsupported` (~46 MB).
-   - JDK 25 AOT Cache (JEP 483/514/515): train with `-XX:AOTCacheOutput=app.aot` (JAR-only classpath), then run with `-XX:AOTCache=app.aot -XX:+UseCompactObjectHeaders -Xms16m -Xmx256m` (and optionally `-XX:+UseSerialGC` for lowest private commit).
+   - Minimal `jlink` runtime without `java.desktop`: `--add-modules java.base,java.logging,jdk.unsupported` (~42 MB on Linux, ~46 MB on Windows).
+   - JDK 25 AOT Cache (JEP 483/514/515): train with `-XX:AOTCacheOutput=app.aot` (JAR-only classpath), then run with `-XX:AOTCache=app.aot -XX:+UseCompactObjectHeaders -Xms16m -Xmx256m`.
    - Parallel framework class preloading is enabled by default; disable with `-Dcompose.dcomp.preloadClasses=false`.
 4. **Single Active Window Constraint:** `runDirectCompositionWindow` currently enforces one active window per JVM process (sequential windows are supported).
 5. **Avoid AWT-Dependent APIs:** In zero-AWT mode, avoid `Key.toString()` / `KeyEvent.toString()` (calls `java.awt.event.KeyEvent.getKeyText`), `toAwtImage()`, `EmbeddedFontFamily`, `SwingPanel`, `LocalWindowExceptionHandlerFactory`, and `-Dskiko.rendering.laf.global=true`.
@@ -199,13 +212,14 @@ External native renderers (e.g. `libmpv`, WebView2, custom D3D12/Vulkan presente
 
 ## Explicit Non-Goals
 
-Not implemented in this initial version (raw `hwnd` and native handles are exposed under `@UnsafeNativeHandleApi` as extension hooks):
-- Full CJK TSF/IMM32 IME composition & candidate window positioning
-- Windows UI Automation (UIA) accessibility provider tree
-- OLE drag-and-drop
+Not implemented in this initial version (raw platform handles are exposed under `@UnsafeNativeHandleApi` as extension hooks):
+- X11 / XWayland Linux backend (Linux support is intentionally Wayland-only)
+- macOS backend
+- Full CJK IME composition & candidate window positioning (TSF/IMM32 / `zwp_text_input_v3`)
+- Accessibility provider tree (Windows UIA / Linux AT-SPI)
+- Drag-and-drop (OLE / `wl_data_device` DnD)
 - Custom non-client titlebar hit-testing / Win11 Snap Layouts / Mica backdrop materials
-- Multi-window shared D3D12 device hosting
-- macOS or Linux backends (Windows-only by design)
+- Multi-window shared device hosting
 
 ---
 

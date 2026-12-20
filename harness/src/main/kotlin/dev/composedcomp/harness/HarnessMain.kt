@@ -66,17 +66,23 @@ import kotlin.math.roundToInt
  * - `all`: runs `m1`, `m2`, and `m3` sequentially.
  */
 fun main(args: Array<String>) {
-    val suite = args.firstOrNull() ?: "m1"
-    println("=== compose-dcomp Windows Verification Harness (suite=$suite) ===")
+    val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
+    val suite = args.firstOrNull() ?: if (isLinux) "linux" else "m1"
+    println("=== compose-dcomp Verification Harness (os=${if (isLinux) "linux-wayland" else "windows-dcomp"}, suite=$suite) ===")
     when (suite) {
+        "linux" -> runWaylandSuite()
         "m1" -> runMilestone1Suite()
         "m2" -> runMilestone2Suite()
         "m3" -> runMilestone3Suite()
         "m3-interactive-only" -> runM3DesktopFeaturesHardening()
         "all" -> {
-            runMilestone1Suite()
-            runMilestone2Suite()
-            runMilestone3Suite()
+            if (isLinux) {
+                runWaylandSuite()
+            } else {
+                runMilestone1Suite()
+                runMilestone2Suite()
+                runMilestone3Suite()
+            }
         }
         else -> error("Unknown suite: $suite")
     }
@@ -105,8 +111,10 @@ internal fun runSubprocess(
     extraJvmArgs: List<String>,
     appArgs: List<String>,
     timeoutSeconds: Long = 60L,
+    stripDisplayEnv: Boolean = false,
 ): ChildRunResult {
-    val javaBin = Path.of(System.getProperty("java.home"), "bin", "java.exe").toString()
+    val isWindows = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("win")
+    val javaBin = Path.of(System.getProperty("java.home"), "bin", if (isWindows) "java.exe" else "java").toString()
     val cp = System.getProperty("java.class.path")
     val nativeProp = System.getProperty("compose.dcomp.native.path")
 
@@ -122,6 +130,9 @@ internal fun runSubprocess(
     cmd.addAll(appArgs)
 
     val pb = ProcessBuilder(cmd)
+    if (stripDisplayEnv) {
+        pb.environment().remove("DISPLAY")
+    }
     pb.redirectErrorStream(true)
     val proc = pb.start()
     val outputBuffer = StringBuilder()

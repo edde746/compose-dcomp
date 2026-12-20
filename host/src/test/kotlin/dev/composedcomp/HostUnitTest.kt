@@ -31,6 +31,11 @@ class HostUnitTest {
         assertEquals(40L, DcompAbi.D3D12_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("device_ptr")))
         assertEquals(48L, DcompAbi.D3D12_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("command_queue_ptr")))
 
+        assertEquals(88L, DcompAbi.GL_HANDLES_LAYOUT.byteSize())
+        assertEquals(12L, DcompAbi.GL_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("dpi_scale")))
+        assertEquals(40L, DcompAbi.GL_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("wl_display_ptr")))
+        assertEquals(80L, DcompAbi.GL_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("get_proc_fn_ptr")))
+
         assertEquals(24L, DcompAbi.WINDOW_PLACEMENT_LAYOUT.byteSize())
         assertEquals(20L, DcompAbi.WINDOW_PLACEMENT_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("mode")))
     }

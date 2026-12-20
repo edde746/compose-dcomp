@@ -1,59 +1,163 @@
 cmake_minimum_required(VERSION 3.24)
-project(dcomp_host LANGUAGES CXX)
+project(dcomp_host LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(dcomp_host SHARED
-    src/dcomp_graphics.cpp
-    src/dcomp_window.cpp
-    src/dcomp_planes.cpp
-    src/dcomp_skia_device_proxy.cpp
-)
-
-target_include_directories(dcomp_host
-    PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-
-target_compile_definitions(dcomp_host
-    PRIVATE
-        DCOMP_HOST_BUILDING_DLL=1
-        UNICODE
-        _UNICODE
-        WIN32_LEAN_AND_MEAN
-        NOMINMAX
-        _WIN32_WINNT=0x0A00
-)
-
-if(MSVC)
-    target_compile_options(dcomp_host PRIVATE
-        /W4
-        /WX
-        /permissive-
-        /Zc:__cplusplus
-        /utf-8
-        /EHsc
+if(WIN32)
+    add_library(dcomp_host SHARED
+        src/dcomp_graphics.cpp
+        src/dcomp_window.cpp
+        src/dcomp_planes.cpp
+        src/dcomp_skia_device_proxy.cpp
     )
+
+    target_include_directories(dcomp_host
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+
+    target_compile_definitions(dcomp_host
+        PRIVATE
+            DCOMP_HOST_BUILDING_DLL=1
+            UNICODE
+            _UNICODE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+            _WIN32_WINNT=0x0A00
+    )
+
+    if(MSVC)
+        target_compile_options(dcomp_host PRIVATE
+            /W4
+            /WX
+            /permissive-
+            /Zc:__cplusplus
+            /utf-8
+            /EHsc
+        )
+    endif()
+
+    target_link_libraries(dcomp_host
+        PRIVATE
+            d3d12
+            dxgi
+            dcomp
+            dwmapi
+            dxguid
+            user32
+            gdi32
+            shell32
+            ole32
+    )
+
+    set_target_properties(dcomp_host PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "dcomp_host"
+    )
+elseif(UNIX AND NOT APPLE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(WAYLAND_DEPS REQUIRED IMPORTED_TARGET
+        wayland-client
+        wayland-egl
+        wayland-cursor
+        xkbcommon
+        egl
+        glesv2
+    )
+    pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
+    pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+    find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+
+    set(WL_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/protocols")
+    file(MAKE_DIRECTORY "${WL_PROTO_OUT}")
+
+    set(WL_PROTOCOL_SOURCES "")
+    function(add_wayland_protocol proto_rel_path out_stem)
+        set(xml_file "${WAYLAND_PROTOCOLS_DIR}/${proto_rel_path}")
+        if(NOT EXISTS "${xml_file}")
+            message(FATAL_ERROR "Wayland protocol XML not found: ${xml_file}")
+        endif()
+        set(hdr_file "${WL_PROTO_OUT}/${out_stem}-client-protocol.h")
+        set(src_file "${WL_PROTO_OUT}/${out_stem}-protocol.c")
+        add_custom_command(
+            OUTPUT "${hdr_file}"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${xml_file}" "${hdr_file}"
+            DEPENDS "${xml_file}"
+            COMMENT "Generating Wayland client header ${out_stem}"
+        )
+        add_custom_command(
+            OUTPUT "${src_file}"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${xml_file}" "${src_file}"
+            DEPENDS "${xml_file}" "${hdr_file}"
+            COMMENT "Generating Wayland protocol code ${out_stem}"
+        )
+        set(WL_PROTOCOL_SOURCES ${WL_PROTOCOL_SOURCES} "${src_file}" "${hdr_file}" PARENT_SCOPE)
+    endfunction()
+
+    add_wayland_protocol("stable/xdg-shell/xdg-shell.xml" "xdg-shell")
+    add_wayland_protocol("stable/viewporter/viewporter.xml" "viewporter")
+    add_wayland_protocol("staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1")
+    add_wayland_protocol("unstable/tablet/tablet-unstable-v2.xml" "tablet-unstable-v2")
+    add_wayland_protocol("staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1")
+    add_wayland_protocol("unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1")
+
+    # Optional xdg-toplevel-icon-v1 (present in wayland-protocols >= 1.37)
+    set(HAS_XDG_TOPLEVEL_ICON 0)
+    if(EXISTS "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml")
+        add_wayland_protocol("staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
+        set(HAS_XDG_TOPLEVEL_ICON 1)
+    endif()
+
+    add_library(wl_protocols STATIC ${WL_PROTOCOL_SOURCES})
+    target_include_directories(wl_protocols PUBLIC "${WL_PROTO_OUT}")
+    target_link_libraries(wl_protocols PUBLIC PkgConfig::WAYLAND_DEPS)
+    set_target_properties(wl_protocols PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    add_library(dcomp_host SHARED
+        src/wayland/wl_window.cpp
+        src/wayland/wl_egl.cpp
+        src/wayland/wl_planes.cpp
+    )
+
+    target_include_directories(dcomp_host
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/wayland
+            ${WL_PROTO_OUT}
+    )
+
+    target_compile_definitions(dcomp_host
+        PRIVATE
+            DCOMP_HOST_BUILDING_DLL=1
+            DCOMP_HAS_XDG_TOPLEVEL_ICON=${HAS_XDG_TOPLEVEL_ICON}
+    )
+
+    target_compile_options(dcomp_host PRIVATE
+        -Wall
+        -Wextra
+        -Werror
+        -Wno-unused-parameter
+        -fvisibility=hidden
+    )
+
+    target_link_libraries(dcomp_host
+        PRIVATE
+            wl_protocols
+            PkgConfig::WAYLAND_DEPS
+            dl
+            pthread
+    )
+
+    target_link_options(dcomp_host PRIVATE -Wl,--no-undefined)
+
+    set_target_properties(dcomp_host PROPERTIES
+        OUTPUT_NAME "dcomp_host"
+    )
+else()
+    message(FATAL_ERROR "Unsupported platform: compose-dcomp native host targets Windows and Linux (Wayland).")
 endif()
-
-target_link_libraries(dcomp_host
-    PRIVATE
-        d3d12
-        dxgi
-        dcomp
-        dwmapi
-        dxguid
-        user32
-        gdi32
-        shell32
-        ole32
-)
-
-set_target_properties(dcomp_host PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "dcomp_host"
-)

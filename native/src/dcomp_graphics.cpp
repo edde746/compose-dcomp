@@ -33,6 +33,11 @@ static_assert(offsetof(DcompD3D12Handles, adapter_ptr) == 32);
 static_assert(offsetof(DcompD3D12Handles, device_ptr) == 40);
 static_assert(offsetof(DcompD3D12Handles, command_queue_ptr) == 48);
 
+static_assert(sizeof(DcompGLHandles) == 88, "DcompGLHandles must be 88 bytes");
+static_assert(offsetof(DcompGLHandles, dpi_scale) == 12);
+static_assert(offsetof(DcompGLHandles, wl_display_ptr) == 40);
+static_assert(offsetof(DcompGLHandles, get_proc_fn_ptr) == 80);
+
 static_assert(sizeof(DcompWindowPlacement) == 24, "DcompWindowPlacement must be 24 bytes");
 static_assert(offsetof(DcompWindowPlacement, mode) == 20);
 
@@ -753,6 +758,17 @@ DCOMP_API DcompResult dcomp_report_live_objects(uint32_t* out_live_count) {
         *out_live_count = live_count;
     }
     return DCOMP_OK;
+}
+
+DCOMP_API uint32_t dcomp_window_get_backend_type(DcompWindow* win) {
+    (void)win;
+    return DCOMP_BACKEND_D3D12;
+}
+
+DCOMP_API DcompResult dcomp_window_get_gl_handles(DcompWindow* win, DcompGLHandles* out_handles) {
+    (void)win;
+    (void)out_handles;
+    return DCOMP_ERR_INVALID_ARG;
 }
 
 DCOMP_API DcompResult dcomp_window_get_d3d12_handles(DcompWindow* win, DcompD3D12Handles* out_handles) {

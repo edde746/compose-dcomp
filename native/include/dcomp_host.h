@@ -9,7 +9,7 @@
 #    define DCOMP_API __declspec(dllimport)
 #  endif
 #else
-#  define DCOMP_API
+#  define DCOMP_API __attribute__((visibility("default")))
 #endif
 
 #ifdef __cplusplus
@@ -76,6 +76,11 @@ typedef enum DcompPlaneLayer {
     DCOMP_PLANE_UNDERLAY = 0,
     DCOMP_PLANE_OVERLAY  = 1,
 } DcompPlaneLayer;
+
+typedef enum DcompGraphicsBackend {
+    DCOMP_BACKEND_D3D12  = 0, // Windows DirectComposition + D3D12
+    DCOMP_BACKEND_WL_EGL = 1, // Linux Wayland + EGL/GLES3
+} DcompGraphicsBackend;
 
 typedef enum DcompCursorId {
     DCOMP_CURSOR_ARROW     = 0,
@@ -164,6 +169,25 @@ typedef struct DcompD3D12Handles {
     uint64_t command_queue_ptr; // ID3D12CommandQueue* (borrowed)
 } DcompD3D12Handles;
 
+typedef struct DcompGLHandles {
+    uint32_t struct_size;       // offset 0 (88 bytes)
+    uint32_t width_px;          // offset 4
+    uint32_t height_px;         // offset 8
+    float    dpi_scale;         // offset 12
+    uint32_t is_software;       // offset 16
+    uint32_t fbo_id;            // offset 20 (0 = default EGL window surface)
+    uint32_t gl_format;         // offset 24 (0x8058 = GL_RGBA8)
+    uint32_t stencil_bits;      // offset 28 (8)
+    uint32_t sample_count;      // offset 32 (0 or 1)
+    uint32_t reserved;          // offset 36
+    uint64_t wl_display_ptr;    // offset 40 (struct wl_display*, borrowed)
+    uint64_t wl_surface_ptr;    // offset 48 (struct wl_surface*, borrowed)
+    uint64_t egl_display_ptr;   // offset 56 (EGLDisplay, borrowed)
+    uint64_t egl_context_ptr;   // offset 64 (EGLContext, borrowed)
+    uint64_t get_proc_ctx_ptr;  // offset 72 (void* ctx for GrGLMakeAssembledInterface)
+    uint64_t get_proc_fn_ptr;   // offset 80 (void* (*)(void*, const char*))
+} DcompGLHandles;
+
 typedef struct DcompWindowPlacement {
     uint32_t struct_size;
     int32_t  x;
@@ -207,8 +231,10 @@ DCOMP_API DcompResult dcomp_window_wait_events(
 );
 DCOMP_API void        dcomp_window_wake(DcompWindow* win);
 
-// D3D12 / DXGI / DirectComposition interop
+// D3D12 / DXGI / DirectComposition & Wayland / EGL graphics interop
+DCOMP_API uint32_t    dcomp_window_get_backend_type(DcompWindow* win);
 DCOMP_API DcompResult dcomp_window_get_d3d12_handles(DcompWindow* win, DcompD3D12Handles* out_handles);
+DCOMP_API DcompResult dcomp_window_get_gl_handles(DcompWindow* win, DcompGLHandles* out_handles);
 DCOMP_API uint64_t    dcomp_window_get_skia_device(DcompWindow* win);
 DCOMP_API DcompResult dcomp_window_get_backbuffer(DcompWindow* win, uint32_t index, uint64_t* out_resource_ptr);
 DCOMP_API uint32_t    dcomp_window_get_current_backbuffer_index(DcompWindow* win);

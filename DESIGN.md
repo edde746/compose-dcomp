@@ -239,3 +239,43 @@ Real execution under the Windows 11 D3D12 Debug Layer (`d3d12SDKLayers.dll`) and
      2. `ComposeStartupPreloader` warms `org.jetbrains.skiko.Library.load()` (~63–105 ms) and `org.jetbrains.skia.FontMgr.default` (~88 ms DirectWrite system font collection init) on a daemon thread so Frame 0 text layout does not stall on DirectWrite initialization.
      3. Short-lived daemon workers run parallel `Class.forName(name, false, cl)` over 2,111 verified zero-AWT framework classes (`host/src/main/resources/dev/composedcomp/startup-classes.txt`), cutting ~100–190 ms off non-AOT cold start (`914 ms` Stock AWT -> `593 ms` out-of-the-box `compose-dcomp`; `412 ms` with JDK 25 AOT Cache). Opt-out via `-Dcompose.dcomp.preloadClasses=false`.
 
+---
+
+## 6. Linux Wayland Backend (`libdcomp_host.so`, Pure Wayland — Zero X11 / Zero AWT)
+
+Linux support uses the exact same versioned C ABI (`native/include/dcomp_host.h`), the exact same `:shims` module, and the exact same public Kotlin API (`runDirectCompositionWindow`, `CompositionPlane`, `NativeUnderlayPlane`), swapping only the native library (`libdcomp_host.so` vs `dcomp_host.dll`) and the Skiko surface backend (`DCOMP_BACKEND_WL_EGL` vs `DCOMP_BACKEND_D3D12`).
+
+### 6.1 Verified Skiko `0.156.1` Linux Wayland-EGL Seam
+
+Inspection of `skiko-awt-runtime-linux-x64:0.156.1` (`libskiko-linux-x64.so`) showed that `DirectContext.makeGL()` resolves GL functions via GLX (`glXGetProcAddress` / `XOpenDisplay`), which fails on pure Wayland without X11/XWayland. However, Skiko exports the exact public EGL-compatible entry points needed for pure Wayland:
+
+| Layer | Verified JVM Symbol (`skiko-awt:0.156.1`) | Exported Native Symbol (`libskiko-linux-x64.so`) |
+|---|---|---|
+| Native EGL proc loader | `org.jetbrains.skia.GLAssembledInterface.createFromNativePointers(ctxPtr, fPtr)` | `Java_org_jetbrains_skia_GLAssembledInterfaceKt__1nCreateFromNativePointers` (`GrGLMakeAssembledInterface`) |
+| Skia GLES3 context | `org.jetbrains.skia.DirectContext.makeGLWithInterface(iface)` | `Java_org_jetbrains_skia_DirectContext_1jvmKt__1nMakeGLWithInterface` (`GrDirectContexts::MakeGL`) |
+| Default FBO target | `org.jetbrains.skia.BackendRenderTarget.makeGL(w, h, sampleCnt = 0, stencilBits = 8, fbId = 0, fbFormat = 0x8058)` | `Java_org_jetbrains_skia_BackendRenderTargetKt__1nMakeGL` |
+| Surface wrapper | `Surface.makeFromBackendRenderTarget(ctx, rt, SurfaceOrigin.BOTTOM_LEFT, SurfaceColorFormat.RGBA_8888, ColorSpace.sRGB, props)` | `Java_org_jetbrains_skia_SurfaceKt__1nMakeFromBackendRenderTarget` |
+
+- `libdcomp_host.so` links strictly against `libwayland-client`, `libwayland-egl`, `libwayland-cursor`, `libxkbcommon`, `libEGL`, `libGLESv2` (**zero `libX11`, zero `libGLX`, zero `libxcb`**), enforced at link time via `-Wl,--no-undefined` and `-Wall -Wextra -Werror`.
+- `dcomp_window_get_gl_handles` fills `DcompGLHandles` (88 bytes) with `wl_display*`, `wl_surface*`, `EGLDisplay`, `EGLContext`, and the C function pointer `wl_egl_get_proc` (`eglGetProcAddress` + `dlsym(libGLESv2)` fallback).
+- EGL context binds `EGL_OPENGL_ES_API` (GLES 3.0) with `EGL_ALPHA_SIZE = 8`, `eglSwapInterval(0)` (so `eglSwapBuffers` never stalls the Wayland event loop), and `wl_surface_set_opaque_region(surface, nullptr)` for premultiplied-alpha transparency over underlay subsurfaces.
+
+### 6.2 Wayland Protocol & Hardware Subsurface Architecture
+
+```text
+wl_surface (xdg_toplevel + zxdg_decoration_v1 SSD + wp_fractional_scale_v1 + wp_viewport)
+ ├── wl_subsurface (CompositionPlaneLayer.Underlay — wl_subsurface_place_below, desync, wp_viewport)
+ ├── Compose EGL surface (wayland-egl RGBA8 premultiplied <- Skiko GLES3 via GLAssembledInterface)
+ └── wl_subsurface (CompositionPlaneLayer.Overlay  — wl_subsurface_place_above, desync, wp_viewport)
+```
+
+- **Protocol coverage (`wayland-scanner` codegen in `native/CMakeLists.txt`):** `xdg-shell`, `viewporter`, `fractional-scale-v1`, `cursor-shape-v1` (+ `tablet-unstable-v2`), `xdg-decoration-unstable-v1`, and optional `xdg-toplevel-icon-v1`.
+- **Event loop & cross-thread wakeup:** Race-free `wl_display_prepare_read()` + `poll(wl_fd, eventfd_wake_fd)` + `wl_display_read_events()`, delivering `wl_pointer` (including `axis_value120` high-res scrolling), `wl_keyboard` (`libxkbcommon` mapped to unified VK codes + UTF-32 + key repeat), `wl_touch`, and `wl_data_device` UTF-8/UTF-16 clipboard without spawning extra threads.
+- **VSync pacing & 0-redraw idle:** Animated frames arm a `wl_surface::frame` callback before `eglSwapBuffers` (`eglSwapInterval(0)`); static Compose UI sleeps in `poll()` with **0 Compose presents/sec** while desynchronized (`wl_subsurface_set_desync`) underlay planes animate independently at 60 fps.
+- **`wp_viewport` clipping hygiene:** Unclipped subsurfaces explicitly reset `wp_viewport_set_source(-1, -1, -1, -1)` so dynamic buffer resolution changes (e.g. video/synthetic underlay resize) always map the full buffer without stale cropping.
+- **External renderer hooks:** `DirectCompositionWindowScope.nativeDisplayHandle` (`wl_display*`), `nativeSurfaceHandle` (`wl_surface*`), and `CompositionPlane.nativeVisualHandle` (subsurface `wl_surface*`) expose the raw Wayland handles under `@UnsafeNativeHandleApi` for `libmpv` (`MPV_RENDER_PARAM_WL_DISPLAY`), GStreamer, or custom EGL/Vulkan subsurfaces.
+
+### 6.3 Verified Linux Hardware & Compositor Targets
+- **Steam Deck (`host:deck`, SteamOS Linux 6.16 x86_64, real AMD RDNA2 `radeonsi, vangogh`, `kwin_wayland`):** Full `WaylandSuite` (`L1-1`..`L3-1`) passed inside a **42 MB zero-AWT `jlink` JRE** (`java.base,java.logging,jdk.unsupported`, excluding `java.desktop`), with `DISPLAY` unset, `isWarp=false`, **0 GL errors**, **0 leaked objects**, and **0 AWT classes loaded**.
+- **Debian 13 (`host:debian-dev`, x86_64, `kwin_wayland`, Mesa `llvmpipe` software EGL):** Full `WaylandSuite` + real KDE `spectacle` compositor screenshot verification passed with **0 GL errors**, **0 leaks**, **0 blank resize frames across 60 steps**, and **0 Compose redraws during 2.0s static idle** while the `wl_subsurface` underlay animated at ~60 fps.
+

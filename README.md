@@ -17,7 +17,7 @@ A standalone, zero-AWT native window host for **Compose Multiplatform (Skiko)** 
 ## When to Use This (Honest Trade-Offs)
 
 - **Best fit:** Desktop Compose apps on Windows and/or Linux Wayland that need **hardware video/3D/WebView underlays** beneath translucent Compose UI, **high-refresh tear-free frame pacing**, **flash-free resize**, **pure Wayland without XWayland**, or **`java.desktop`-free `jlink` packaging**.
-- **Not a silver bullet for JVM/GPU startup or RAM:** Eliminating AWT saves ~76–321 ms of cold start and ~32–56 MB RAM on Windows, but HotSpot JVM + ~4,500 Compose classes + Skiko + GPU driver initialization still set the baseline (~412 ms / ~217 MB on Windows with JDK 25 AOT Cache). For standard forms/CRUD apps, stock Compose Desktop + JDK 25 AOT Cache is simpler and avoids maintaining CMP/Skiko version-coupled shims.
+- **Not a silver bullet for JVM/GPU startup or RAM:** Without AOT Cache, removing AWT cuts cold start by ~321–400 ms (-28% to -35%); **with JDK 25 AOT Cache**, cold start is ~76 ms faster on Windows (`412 ms` vs `488 ms`) and roughly tied on Linux (`439 ms` vs `445 ms`), while steady-state RAM is ~32–48 MB lower on Windows and roughly parity on Linux (~286 MB RSS, dominated by Mesa + HotSpot + Compose). For standard forms/CRUD apps, stock Compose Desktop + JDK 25 AOT Cache is simpler and avoids maintaining CMP/Skiko version-coupled shims.
 
 ---
 
@@ -34,13 +34,33 @@ Measured on Windows 11 (`x64`), NVIDIA RTX 4090 @ 360 Hz, JDK `25.0.4`, Compose 
 | **Cold start, no AOT Cache** (default JVM) | **592.6 ms** (`547.9 ms` w/ `TieredStopAtLevel=1`) | 913.7 ms (`860.4 ms` w/ `TieredStopAtLevel=1`) | **-321.1 ms (-35.1%)** |
 | **Cold start + JDK 25 AOT Cache** (`-XX:AOTCache`) | **412.2 ms** (min `406.4 ms`) | 488.2 ms (min `482.2 ms`) | **-76.0 ms (-15.6%)** |
 | **Working Set / Private Commit** (AOT + `SerialGC` + `CompactObjectHeaders`) | **217.1 MB WS** / **255.8 MB Priv** (~8 MB live heap) | 249.4 MB WS / 303.8 MB Priv | **-32.3 MB WS**, **-48.0 MB Priv** |
-| **Minimal `jlink` JRE size** (excl. vs incl. `java.desktop`) | **46.1 MB** (Win) / **42 MB** (Linux) | 77.5 MB | **-31.4 MB (-40.5%)** |
+| **Minimal `jlink` JRE size** (excl. vs incl. `java.desktop`) | **46.1 MB** | 77.5 MB | **-31.4 MB (-40.5%)** |
 | **AOT Cache size** (`jlink`) | **40.3 MB** | 49.8 MB | **-9.5 MB (-19.1%)** |
 | **AWT/Swing/Java2D/Datatransfer classes loaded** | **0** | 703 | **Zero AWT** |
 | **Live JVM threads** | **12** | 19 | **-7 threads** |
 
-### Linux Wayland: Verified Hardware & Compositor Matrix (`DISPLAY` Unset)
-Verified across both **Steam Deck (`AMD Custom GPU 0932 / radeonsi, vangogh`, SteamOS 6.16, `kwin_wayland`, 42 MB zero-AWT `jlink` JRE)** and **Debian 13 (`kwin_wayland`, Mesa `llvmpipe` + KDE `spectacle` compositor capture)**:
+### Linux Wayland: `compose-dcomp` vs. Stock Compose Desktop (AWT/XWayland)
+Measured on **Steam Deck OLED** (`x64`), AMD Custom APU 0932 (RDNA2 `radeonsi, vangogh`), **90.004 Hz** OLED display, SteamOS 6.16, KDE `kwin_wayland` + XWayland, JDK `25.0.5.1`, Compose Multiplatform `1.13.0`, Skiko `0.156.1` (identical `960×600` Compose UI; `compose-dcomp` on pure Wayland with `DISPLAY` unset, Stock Compose on XWayland `DISPLAY=:0` with `renderApi=OPENGL`):
+
+| Metric | `compose-dcomp` (Pure Wayland) | Stock Compose (AWT/XWayland) | Delta |
+|---|---:|---:|---:|
+| **Pure Wayland (`DISPLAY` unset)** | **Runs natively (`WAYLAND_DISPLAY`)** | Crashes (`HeadlessException`) | Zero XWayland required |
+| **Native C++ Wayland-EGL floor** (5-run median) | **77.0 ms** (min `72.7 ms`, `14.3 MB` PrivDirty, `44.7 MB` PSS) | — | ~3.7× faster init than Win D3D12 |
+| **Cold start, no AOT Cache** (default JVM, 5-run median) | **1,015.9 ms** (min `1,007.4 ms`) | 1,416.3 ms (min `1,415.1 ms`) | **-400.4 ms (-28.3%)** |
+| **Cold start + JDK 25 AOT Cache** (`SerialGC` + `CompactObjectHeaders`, 5-run median) | **438.8 ms** (min `427.5 ms`) | 444.5 ms\* (min `395.0 ms`) | **-5.7 ms (-1.3%)** |
+| **90 Hz VSync pacing — light animation** (2.0s steady) | **90.1 fps** (`p50=11.10ms`, `p99=12.24ms`, `stddev=0.36ms`, `jitter=1.14ms`) | `withFrameNanos`: 90.2 fps / `drawBehind`: **3.7 fps** (`p50=266.6ms`)\*\* | Locked 90 Hz real presents |
+| **90 Hz VSync pacing — 60-row `LazyColumn`** (2.0s steady) | **76.1 fps** (`p50=12.12ms`, run 2: `58.5 fps`) | `drawWithContent`: **3.7 fps** (`p50=268.4ms`)\*\* | 20× actual paint rate |
+| **2.0s static idle (Compose only)** | **0 redraws/s**, **0.5% CPU**, `285.6 MB` RSS / `173.1 MB` PSS / `130.0 MB` PrivDirty | **0 redraws/s**, **1.0% CPU**, `286.6 MB` RSS / `171.5 MB` PSS / `127.4 MB` PrivDirty | RAM parity (`-1.0 MB` RSS) |
+| **2.0s static idle + 60 fps `wl_subsurface` underlay** | **0 Compose presents/s**, **57.5 fps** (`115` frames), `10.5%` CPU (SHM fill) | N/A (not supported natively in AWT) | Atomic 2-plane Wayland subsurface |
+| **Minimal `jlink` JRE size** (excl. vs incl. `java.desktop`) | **41.3 MiB** (`43.3 MB`) | 69.8 MiB (`73.2 MB`) | **-28.5 MiB (-40.8%)** |
+| **JDK 25 AOT Cache size** (`jlink`) | **44 MB** (`45.3 MB`) | 49 MB | **-5 MB (-10.2%)** |
+| **AWT/Swing/Java2D/Datatransfer classes loaded** | **0** | 756 | **Zero AWT** |
+| **Live threads at idle** (incl. Mesa `radeonsi` threads) | **30** | 45 | **-15 threads** |
+
+<sub>\* `compose-dcomp` timestamps Frame 0 after `surface.flushAndSubmit()` + `eglSwapBuffers()`, whereas Stock AWT's callback fires inside `drawWithContent` before GLX swap.<br>\*\* On KDE `kwin_wayland` + XWayland, Stock Compose's `withFrameNanos` clock ticked at 90.2 fps while actual `drawBehind`/`drawWithContent` repaints were throttled to 3.7 fps (`~267 ms` period).</sub>
+
+#### Linux Verification Matrix (`DISPLAY` Unset)
+Verified across both **Steam Deck OLED (`radeonsi, vangogh`, SteamOS 6.16, `kwin_wayland`, 41.3 MiB zero-AWT `jlink` JRE)** and **Debian 13 (`kwin_wayland`, Mesa `llvmpipe` + KDE `spectacle` compositor capture)**:
 - **Zero AWT / Zero `java.desktop` / Zero X11:** `L1-1` (`-Xlog:class+load`) and `L1-2` (`--limit-modules java.base,java.logging,jdk.unsupported`) pass with `DISPLAY` unset, **0 AWT/Swing/Java2D classes**, **0 GL errors**, **0 native leaks**.
 - **2-plane `wl_subsurface` compositing & 60-step resize (`L1-3`, `L2-1`):** 60/60 captured steps, **0 blank frames**, **0 underlay bounds desyncs**, pixel-exact alignment verified in live KDE `spectacle` screenshots.
 - **Idle & plane lifecycle (`L2-2`, `L2-3`, `L3-1`):** **0 Compose presents** during 2.0s static idle while desynchronized `wl_subsurface` underlay runs ~60 fps, overlay + clip + EGL/Skiko recreation, `Dispatchers.Main`, Wayland clipboard roundtrip, `DirectCompositionExceptionHandler` recovery, and 8-thread `RectManager` stress — **0 GL errors, 0 leaks**.

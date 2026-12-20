@@ -1,10 +1,9 @@
 name: publish
 
 # Publishes compose-dcomp (dev.edde746:compose-dcomp-shims and dev.edde746:compose-dcomp-host, bundling all 4 native
-# libraries: windows-x64, windows-arm64, linux-x64, linux-arm64, plus ProGuard rules) for a tag v<version> into
-# edde746/maven, the Maven repository GitHub Pages serves at https://edde746.github.io/maven/, as one commit
-# `dev.edde746 compose-dcomp <version>`. Only a tag matching gradle.properties' composeDcomp.version on a commit of
-# main whose ci run passed proceeds, through the `release` environment.
+# libraries: windows-x64, windows-arm64, linux-x64, linux-arm64, plus ProGuard rules) for a tag v<version> to the
+# Cloudflare R2 Maven repository served at https://maven.edde746.dev/. Only a tag matching gradle.properties'
+# composeDcomp.version on a commit of main whose ci run passed proceeds, through the `release` environment.
 on:
   push:
     tags:
@@ -131,13 +130,6 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # After the checkout above, which would clean it away. The deploy key is the one credential that can push there.
-      - name: Check out edde746/maven
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: edde746/maven
-          ssh-key: ${{ secrets.MAVEN_REPO_DEPLOY_KEY }}
-          path: maven-repo
       - name: Download prebuilt Windows x64 native library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -174,24 +166,25 @@ jobs:
         run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
       - name: Build and run consumer-check against staged publications
         run: ./gradlew -p consumer-check build "-PdcompRepo=$RUNNER_TEMP/m2" -PexpectAllNatives=true
-      - name: Publish into edde746/maven
-        run: ./gradlew publishAllPublicationsToPagesRepository "-PpagesRepo=$GITHUB_WORKSPACE/maven-repo" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
+      - name: Pull existing maven-metadata.xml from R2
+        uses: edde746/maven/pull-metadata@e24c41c51b9c929d2e68bc237ad46b2a80a8665c
+        with:
+          dir: ${{ runner.temp }}/maven-stage
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - name: Stage signed release
+        run: ./gradlew publishAllPublicationsToMavenRepository "-PmavenRepo=$RUNNER_TEMP/maven-stage" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
         env:
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
-      # A consumer that resolved a version must keep getting the same bytes, so a release only adds files: the one
-      # kind of file it may change is maven-metadata.xml (and its checksums). The added files go to the run's summary.
-      - name: Commit and push the release
-        working-directory: maven-repo
-        run: |
-          replaced=$(git diff --name-only | grep -v '/maven-metadata\.xml' || true)
-          [[ -z "$replaced" ]] || { echo "::error::$GITHUB_REF_NAME would replace published files:"; echo "$replaced"; exit 1; }
-          git add -A
-          { echo "$GITHUB_REF_NAME"; echo '```'; git diff --cached --name-only --diff-filter=A; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "dev.edde746 compose-dcomp ${GITHUB_REF_NAME#v}"
-          # Other libraries publish to the same repository; their commits touch other artifacts' files.
-          for _ in 1 2 3 4 5; do
-            git pull --rebase --quiet && git push && exit 0
-          done
-          exit 1
+      # A consumer that resolved a version must keep getting the same bytes, so upload uses If-None-Match: * on every
+      # versioned file and updates only changed maven-metadata.xml files afterwards.
+      - name: Upload release to R2
+        uses: edde746/maven/upload@e24c41c51b9c929d2e68bc237ad46b2a80a8665c
+        with:
+          dir: ${{ runner.temp }}/maven-stage
+          summary-title: ${{ github.ref_name }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}

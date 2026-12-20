@@ -6,6 +6,7 @@
 #include <wayland-cursor.h>
 #include <wayland-egl.h>
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -27,9 +28,11 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 constexpr uint32_t kWlMaxIconDimension = 4096;
+constexpr uint64_t kWlSynthMagic = 0x574C53594E544831ull; // "WLSYNTH1"
 
 struct WlShmBuffer {
     wl_buffer* buffer{nullptr};
@@ -57,8 +60,9 @@ struct WlGlobalState {
     std::atomic<uint32_t> live_synths{0};
     std::atomic<uint32_t> live_egl_contexts{0};
 
-    // Active window registry for capture lookup by wl_surface* / handle
+    // Active window & synthetic-underlay registries for validated lookups
     std::vector<DcompWindow*> active_windows;
+    std::unordered_set<DcompSyntheticUnderlay*> active_synths;
 };
 
 extern WlGlobalState g_wl_state;
@@ -80,11 +84,16 @@ bool wl_shm_create_buffer(wl_shm* shm, uint32_t width, uint32_t height, WlShmBuf
 void wl_shm_destroy_buffer(WlShmBuffer& buf);
 
 struct DcompSyntheticUnderlay {
+    uint64_t magic{kWlSynthMagic};
     std::mutex mutex;
     DcompWindow* owner_window{nullptr};
     wl_display* display{nullptr};
     wl_shm* shm{nullptr};
+
+    // Protected by `mutex`: plane attachment snapshot so background render_frame never races plane teardown
     DcompPlane* attached_plane{nullptr};
+    wl_surface* attached_surface{nullptr};
+    bool attached_visible{false};
 
     WlShmBuffer buffers[2];
     int front_idx{0};
@@ -129,6 +138,12 @@ struct WlOutputInfo {
     int32_t scale{1};
 };
 
+struct WlOfferFormats {
+    bool has_utf8{false};
+    bool has_plain{false};
+    std::string preferred_mime;
+};
+
 struct DcompWindow {
     // Wayland core objects
     wl_display* display{nullptr};
@@ -169,26 +184,33 @@ struct DcompWindow {
     wl_touch* touch{nullptr};
     wp_cursor_shape_device_v1* cursor_shape_dev{nullptr};
     wl_cursor_theme* cursor_theme{nullptr};
+    int32_t cursor_theme_scale{1};
     wl_surface* cursor_surface{nullptr};
     uint32_t pointer_enter_serial{0};
     uint32_t last_input_serial{0};
 
-    // XKB keyboard state
+    // XKB keyboard & dead-key compose state
     xkb_context* xkb_ctx{nullptr};
     xkb_keymap* xkb_km{nullptr};
     xkb_state* xkb_st{nullptr};
+    xkb_compose_table* xkb_compose_tbl{nullptr};
+    xkb_compose_state* xkb_compose_st{nullptr};
     int32_t repeat_rate{25};
     int32_t repeat_delay_ms{400};
     uint32_t repeat_key{0};
     uint64_t next_repeat_ms{0};
 
-    // Clipboard state
+    // Clipboard state (per-offer MIME tracking + single-transfer probe/fetch cache)
+    std::unordered_map<wl_data_offer*, WlOfferFormats> pending_offers;
     wl_data_offer* current_selection_offer{nullptr};
     bool offer_has_utf8{false};
     bool offer_has_plain{false};
     std::string offer_preferred_mime;
     wl_data_source* owned_selection_source{nullptr};
     std::string owned_clipboard_utf8;
+    wl_data_offer* cached_clip_offer{nullptr};
+    std::vector<uint16_t> cached_clip_utf16;
+    bool cached_clip_valid{false};
 
     // Wakeup pipe / eventfd for cross-thread dcomp_window_wake()
     int wake_fd{-1};
@@ -268,12 +290,13 @@ struct DcompWindow {
     std::vector<DcompPlane*> overlay_planes;
     bool planes_need_commit{false};
 
-    // Pre-swap framebuffer snapshot for thread-safe verification capture (active only in debug/capture mode)
+    // Pre-swap framebuffer snapshot for thread-safe verification capture (active only in debug mode or one-shot)
     std::mutex capture_mutex;
     std::atomic<bool> capture_armed{false};
     std::vector<uint8_t> last_compose_rgba;
     uint32_t last_compose_w{0};
     uint32_t last_compose_h{0};
+    std::string app_id_utf8{"dev.composedcomp"};
 };
 
 // Internal cross-file helpers

@@ -648,6 +648,7 @@ DCOMP_API DcompResult dcomp_global_init(uint32_t abi_version, uint32_t flags) {
 }
 
 DCOMP_API DcompResult dcomp_prewarm_d3d12_async(uint32_t flags) {
+    std::lock_guard<std::mutex> op_lock(g_state.prewarm_op_mutex);
     discard_prewarmed_d3d12();
 
     const bool use_debug = ((flags & DCOMP_INIT_FLAG_DEBUG_LAYER) != 0) ||

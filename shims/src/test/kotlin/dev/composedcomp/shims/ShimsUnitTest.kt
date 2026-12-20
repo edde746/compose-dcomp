@@ -12,8 +12,10 @@ import androidx.compose.ui.text.intl.isRtl
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -108,6 +110,29 @@ class ShimsUnitTest {
             assertTrue(dispatches.get() >= 1)
         } finally {
             Win32RuntimeHooks.uiDispatcher = prev
+        }
+    }
+
+    @Test
+    fun `Dispatchers Main works cleanly via fallback executor when no window is active`() = runBlocking {
+        val prevDispatcher = Win32RuntimeHooks.uiDispatcher
+        val prevIsOnUi = Win32RuntimeHooks.isOnUiThread
+        Win32RuntimeHooks.uiDispatcher = null
+        Win32RuntimeHooks.isOnUiThread = null
+        try {
+            val res = withTimeout(5_000L) {
+                withContext(Dispatchers.Main) {
+                    delay(15L)
+                    Thread.currentThread().name
+                }
+            }
+            assertTrue(
+                res.contains("compose-dcomp-main-fallback"),
+                "Expected fallback daemon thread, got '$res'"
+            )
+        } finally {
+            Win32RuntimeHooks.uiDispatcher = prevDispatcher
+            Win32RuntimeHooks.isOnUiThread = prevIsOnUi
         }
     }
 }

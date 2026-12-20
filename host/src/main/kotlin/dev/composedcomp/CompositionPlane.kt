@@ -16,6 +16,7 @@ import androidx.compose.ui.layout.positionInWindow
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
 import java.lang.foreign.MemorySegment
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hardware compositing layer relative to the Compose UI swapchain visual.
@@ -72,8 +73,7 @@ internal class NativeCompositionPlane(
     private val onClosed: (NativeCompositionPlane) -> Unit,
 ) : CompositionPlane {
 
-    @Volatile
-    private var closed = false
+    private val closed = AtomicBoolean(false)
     private var visibleFlag = true
     private var lastBounds: Rect? = null
     private var lastClip: Rect? = null
@@ -81,7 +81,7 @@ internal class NativeCompositionPlane(
     override var isVisible: Boolean
         get() = visibleFlag
         set(value) {
-            if (closed) return
+            if (closed.get()) return
             assertUiThread()
             if (visibleFlag == value) return
             val res = native.setPlaneVisible(handle, value)
@@ -92,7 +92,7 @@ internal class NativeCompositionPlane(
         }
 
     override fun setBounds(boundsPx: Rect, clipPx: Rect) {
-        if (closed) return
+        if (closed.get()) return
         assertUiThread()
         if (boundsPx == lastBounds && clipPx == lastClip) return
         val res = native.setPlaneBounds(
@@ -120,11 +120,11 @@ internal class NativeCompositionPlane(
 
     @UnsafeNativeHandleApi
     override val nativeVisualHandle: Long
-        get() = if (closed) 0L else native.getPlaneNativeVisual(handle)
+        get() = if (closed.get()) 0L else native.getPlaneNativeVisual(handle)
 
     @UnsafeNativeHandleApi
     override fun attachDxgiSwapChain(swapChainPtr: Long) {
-        if (closed) return
+        if (closed.get()) return
         assertUiThread()
         val res = native.setPlaneSwapchain(handle, swapChainPtr)
         check(res == DcompAbi.OK) { "dcomp_plane_set_content_swapchain failed: ${DcompAbi.resultName(res)}" }
@@ -133,7 +133,7 @@ internal class NativeCompositionPlane(
 
     @UnsafeNativeHandleApi
     override fun attachCompositionVisual(visualPtr: Long) {
-        if (closed) return
+        if (closed.get()) return
         assertUiThread()
         val res = native.setPlaneVisual(handle, visualPtr)
         check(res == DcompAbi.OK) { "dcomp_plane_set_content_visual failed: ${DcompAbi.resultName(res)}" }
@@ -141,8 +141,8 @@ internal class NativeCompositionPlane(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        assertUiThread()
+        if (!closed.compareAndSet(false, true)) return
         onClosed(this)
         native.destroyPlane(handle)
         onVisualDirty()

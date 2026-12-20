@@ -111,9 +111,9 @@ internal object Win32InputTranslator {
         0x79 -> Key.F10
         0x7A -> Key.F11
         0x7B -> Key.F12
-        // F13..F24: use AWT/JVM VK_F13..VK_F24 codepoints (0xF000..0xF00B) shifted to Compose's
-        // desktop Key bit layout so VK_F16 (Win32 0x7F) never collides with Key.Delete (0x7F).
-        in 0x7C..0x87 -> Key((0xF000L + (vk - 0x7C)) shl 32)
+        // F13..F24: use AWT/JVM VK_F13..VK_F24 codepoints (0xF000..0xF00B) with standard key location (1)
+        // matching Compose Desktop's Key(nativeKeyCode, location) encoding so VK_F16 (0x7F) never collides with Key.Delete.
+        in 0x7C..0x87 -> Key(0xF000 + (vk - 0x7C), 1)
         0x90 -> Key.NumLock
         0x91 -> Key.ScrollLock
         // Browser & media keys

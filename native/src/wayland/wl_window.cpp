@@ -1,7 +1,10 @@
 #include "wl_host_internal.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -14,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+extern char** environ;
 
 // ---- Monotonic time & UTF-16 <-> UTF-8 helpers ----
 
@@ -32,13 +37,15 @@ std::string utf16_to_utf8(const uint16_t* str, int32_t max_chars) {
         if (ch == 0 && max_chars < 0) break;
         uint32_t cp = ch;
         if (ch >= 0xD800u && ch <= 0xDBFFu) {
-            if (max_chars < 0 || static_cast<int32_t>(i) < max_chars) {
-                uint16_t lo = str[i];
-                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                    ++i;
-                    cp = 0x10000u + ((static_cast<uint32_t>(ch - 0xD800u) << 10) | static_cast<uint32_t>(lo - 0xDC00u));
-                }
+            if ((max_chars < 0 || static_cast<int32_t>(i) < max_chars) &&
+                str[i] >= 0xDC00u && str[i] <= 0xDFFFu) {
+                uint16_t lo = str[i++];
+                cp = 0x10000u + ((static_cast<uint32_t>(ch - 0xD800u) << 10) | static_cast<uint32_t>(lo - 0xDC00u));
+            } else {
+                cp = 0xFFFDu; // Lone high surrogate -> replacement character (valid UTF-8)
             }
+        } else if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+            cp = 0xFFFDu; // Lone low surrogate -> replacement character (valid UTF-8)
         }
         if (cp < 0x80u) {
             out.push_back(static_cast<char>(cp));
@@ -64,28 +71,32 @@ std::vector<uint16_t> utf8_to_utf16(const std::string& s) {
     out.reserve(s.size());
     size_t i = 0;
     const size_t n = s.size();
+    auto is_cont = [](uint8_t b) { return (b & 0xC0u) == 0x80u; };
     while (i < n) {
-        uint32_t cp = 0;
+        uint32_t cp = 0xFFFDu;
         const uint8_t b0 = static_cast<uint8_t>(s[i]);
         if ((b0 & 0x80u) == 0) {
             cp = b0;
             i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
-            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
-            cp = ((b0 & 0x0Fu) << 12) |
-                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
-            i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
-            cp = ((b0 & 0x07u) << 18) |
-                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
-                 ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
-            i += 4;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && is_cont(static_cast<uint8_t>(s[i + 1]))) {
+            uint32_t v = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+            if (v >= 0x80u) { cp = v; i += 2; } else { i += 1; }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n &&
+                   is_cont(static_cast<uint8_t>(s[i + 1])) && is_cont(static_cast<uint8_t>(s[i + 2]))) {
+            uint32_t v = ((b0 & 0x0Fu) << 12) |
+                         ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                         (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3; } else { i += 1; }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n &&
+                   is_cont(static_cast<uint8_t>(s[i + 1])) &&
+                   is_cont(static_cast<uint8_t>(s[i + 2])) &&
+                   is_cont(static_cast<uint8_t>(s[i + 3]))) {
+            uint32_t v = ((b0 & 0x07u) << 18) |
+                         ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                         ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                         (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4; } else { i += 1; }
         } else {
-            cp = 0xFFFDu;
             i += 1;
         }
         if (cp <= 0xFFFFu) {
@@ -188,6 +199,28 @@ static int32_t xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
     }
 }
 
+// Physical US-layout evdev fallback so Ctrl+C/V/A and Ctrl+digit shortcuts keep working on Cyrillic/Greek/AZERTY layouts
+static int32_t evdev_key_to_us_vk(uint32_t key) {
+    switch (key) {
+        case KEY_A: return 'A'; case KEY_B: return 'B'; case KEY_C: return 'C'; case KEY_D: return 'D';
+        case KEY_E: return 'E'; case KEY_F: return 'F'; case KEY_G: return 'G'; case KEY_H: return 'H';
+        case KEY_I: return 'I'; case KEY_J: return 'J'; case KEY_K: return 'K'; case KEY_L: return 'L';
+        case KEY_M: return 'M'; case KEY_N: return 'N'; case KEY_O: return 'O'; case KEY_P: return 'P';
+        case KEY_Q: return 'Q'; case KEY_R: return 'R'; case KEY_S: return 'S'; case KEY_T: return 'T';
+        case KEY_U: return 'U'; case KEY_V: return 'V'; case KEY_W: return 'W'; case KEY_X: return 'X';
+        case KEY_Y: return 'Y'; case KEY_Z: return 'Z';
+        case KEY_0: return '0'; case KEY_1: return '1'; case KEY_2: return '2'; case KEY_3: return '3';
+        case KEY_4: return '4'; case KEY_5: return '5'; case KEY_6: return '6'; case KEY_7: return '7';
+        case KEY_8: return '8'; case KEY_9: return '9';
+        case KEY_MINUS: return 0xBD; case KEY_EQUAL: return 0xBB;
+        case KEY_LEFTBRACE: return 0xDB; case KEY_RIGHTBRACE: return 0xDD;
+        case KEY_SEMICOLON: return 0xBA; case KEY_APOSTROPHE: return 0xDE;
+        case KEY_GRAVE: return 0xC0; case KEY_BACKSLASH: return 0xDC;
+        case KEY_COMMA: return 0xBC; case KEY_DOT: return 0xBE; case KEY_SLASH: return 0xBF;
+        default: return 0;
+    }
+}
+
 static uint32_t query_xkb_modifiers(xkb_state* st) {
     if (!st) return 0;
     uint32_t m = 0;
@@ -247,9 +280,14 @@ void wl_window_update_cursor(DcompWindow* win) {
         return;
     }
 
-    if (!win->cursor_theme && win->shm) {
-        const int sz = std::max(24, static_cast<int>(24.0f * win->dpi_scale + 0.5f));
-        win->cursor_theme = wl_cursor_theme_load(nullptr, sz, win->shm);
+    const int32_t int_scale = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(win->dpi_scale)));
+    if ((!win->cursor_theme || win->cursor_theme_scale != int_scale) && win->shm) {
+        if (win->cursor_theme) {
+            wl_cursor_theme_destroy(win->cursor_theme);
+            win->cursor_theme = nullptr;
+        }
+        win->cursor_theme = wl_cursor_theme_load(nullptr, 24 * int_scale, win->shm);
+        win->cursor_theme_scale = int_scale;
     }
     if (!win->cursor_surface && win->compositor) {
         win->cursor_surface = wl_compositor_create_surface(win->compositor);
@@ -268,11 +306,12 @@ void wl_window_update_cursor(DcompWindow* win) {
         win->pointer,
         win->pointer_enter_serial,
         win->cursor_surface,
-        static_cast<int32_t>(img->hotspot_x),
-        static_cast<int32_t>(img->hotspot_y)
+        static_cast<int32_t>(img->hotspot_x) / int_scale,
+        static_cast<int32_t>(img->hotspot_y) / int_scale
     );
+    wl_surface_set_buffer_scale(win->cursor_surface, int_scale);
     wl_surface_attach(win->cursor_surface, buf, 0, 0);
-    wl_surface_damage(win->cursor_surface, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
+    wl_surface_damage_buffer(win->cursor_surface, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
     wl_surface_commit(win->cursor_surface);
 }
 
@@ -483,6 +522,9 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
         (win->fullscreen != win->pending_fullscreen);
     win->maximized = win->pending_maximized;
     win->fullscreen = win->pending_fullscreen;
+    if (win->pending_activated || win->maximized || win->fullscreen) {
+        win->minimized = false;
+    }
     if (state_changed && was_configured) {
         DcompEvent ev{};
         ev.type = DCOMP_EVENT_STATE_CHANGED;
@@ -502,6 +544,11 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
         win->logical_height = new_lh;
         win->width_px = new_px_w;
         win->height_px = new_px_h;
+        xdg_surface_set_window_geometry(
+            xdg_surf, 0, 0,
+            static_cast<int32_t>(win->logical_width),
+            static_cast<int32_t>(win->logical_height)
+        );
 
         if (size_changed && was_configured && win->egl_valid) {
             if (win->on_sync_resize) {
@@ -703,8 +750,19 @@ static void keyboard_keymap(void* data, wl_keyboard*, uint32_t format, int32_t f
 
     if (win->xkb_st) { xkb_state_unref(win->xkb_st); win->xkb_st = nullptr; }
     if (win->xkb_km) { xkb_keymap_unref(win->xkb_km); win->xkb_km = nullptr; }
+    if (win->xkb_compose_st) { xkb_compose_state_unref(win->xkb_compose_st); win->xkb_compose_st = nullptr; }
+    if (win->xkb_compose_tbl) { xkb_compose_table_unref(win->xkb_compose_tbl); win->xkb_compose_tbl = nullptr; }
     win->xkb_km = km;
     win->xkb_st = xkb_state_new(km);
+
+    const char* locale = std::getenv("LC_ALL");
+    if (!locale || !*locale) locale = std::getenv("LC_CTYPE");
+    if (!locale || !*locale) locale = std::getenv("LANG");
+    if (!locale || !*locale) locale = "C";
+    win->xkb_compose_tbl = xkb_compose_table_new_from_locale(win->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (win->xkb_compose_tbl) {
+        win->xkb_compose_st = xkb_compose_state_new(win->xkb_compose_tbl, XKB_COMPOSE_STATE_NO_FLAGS);
+    }
 }
 
 static void keyboard_enter(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface, wl_array*) {
@@ -738,11 +796,14 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
     const xkb_keycode_t kc = evdev_key + 8u;
     const xkb_keysym_t sym = xkb_state_key_get_one_sym(win->xkb_st, kc);
     int32_t loc = DCOMP_KEY_LOC_STANDARD;
-    const int32_t vk = xkb_keysym_to_vk(sym, loc);
-    const uint32_t cp = down ? xkb_state_key_get_utf32(win->xkb_st, kc) : 0u;
+    int32_t vk = xkb_keysym_to_vk(sym, loc);
+    if (vk == 0) {
+        // Non-Latin layout / AZERTY fallback so shortcuts (Ctrl+C/V/A, Ctrl+digits) keep working
+        vk = evdev_key_to_us_vk(evdev_key);
+    }
+
     const bool is_ctrl_or_meta = (win->modifiers & (DCOMP_MOD_CTRL | DCOMP_MOD_META)) != 0;
     const bool is_plain_alt = ((win->modifiers & DCOMP_MOD_ALT) != 0) && ((win->modifiers & DCOMP_MOD_ALT_GRAPH) == 0);
-    const bool printable = (cp >= 0x20u && cp != 0x7Fu && !is_ctrl_or_meta && !is_plain_alt);
 
     DcompEvent ev{};
     ev.type = DCOMP_EVENT_KEY;
@@ -755,13 +816,53 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
     ev.timestamp_ms = time_ms;
     wl_emit_event(win, ev);
 
-    if (down && printable) {
-        DcompEvent cev{};
-        cev.type = DCOMP_EVENT_CHAR;
-        cev.modifiers = win->modifiers;
-        cev.i2 = static_cast<int32_t>(cp);
-        cev.timestamp_ms = time_ms;
-        wl_emit_event(win, cev);
+    if (down && !is_ctrl_or_meta && !is_plain_alt) {
+        // Support dead keys via libxkbcommon compose state when available
+        if (win->xkb_compose_st) {
+            if (xkb_compose_state_feed(win->xkb_compose_st, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
+                const xkb_compose_status st = xkb_compose_state_get_status(win->xkb_compose_st);
+                if (st == XKB_COMPOSE_COMPOSING) {
+                    return; // Waiting for next dead-key sequence character
+                }
+                if (st == XKB_COMPOSE_COMPOSED) {
+                    char utf8_buf[64]{};
+                    const int len = xkb_compose_state_get_utf8(win->xkb_compose_st, utf8_buf, sizeof(utf8_buf));
+                    xkb_compose_state_reset(win->xkb_compose_st);
+                    if (len > 0) {
+                        std::vector<uint16_t> u16 = utf8_to_utf16(std::string(utf8_buf, static_cast<size_t>(len)));
+                        for (size_t i = 0; i < u16.size(); ++i) {
+                            uint32_t cp = u16[i];
+                            if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u16.size() &&
+                                u16[i + 1] >= 0xDC00u && u16[i + 1] <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (u16[++i] - 0xDC00u));
+                            }
+                            if (cp >= 0x20u && cp != 0x7Fu) {
+                                DcompEvent cev{};
+                                cev.type = DCOMP_EVENT_CHAR;
+                                cev.modifiers = win->modifiers;
+                                cev.i2 = static_cast<int32_t>(cp);
+                                cev.timestamp_ms = time_ms;
+                                wl_emit_event(win, cev);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (st == XKB_COMPOSE_CANCELLED) {
+                    xkb_compose_state_reset(win->xkb_compose_st);
+                    return;
+                }
+            }
+        }
+        const uint32_t cp = xkb_state_key_get_utf32(win->xkb_st, kc);
+        if (cp >= 0x20u && cp != 0x7Fu) {
+            DcompEvent cev{};
+            cev.type = DCOMP_EVENT_CHAR;
+            cev.modifiers = win->modifiers;
+            cev.i2 = static_cast<int32_t>(cp);
+            cev.timestamp_ms = time_ms;
+            wl_emit_event(win, cev);
+        }
     }
 }
 
@@ -944,17 +1045,25 @@ static const wl_seat_listener kSeatListener = {
 
 static void data_offer_offer(void* data, wl_data_offer* offer, const char* mime_type) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !mime_type) return;
-    if (win->current_selection_offer && win->current_selection_offer != offer) return;
+    if (!win || !offer || !mime_type) return;
+    auto it = win->pending_offers.find(offer);
+    if (it == win->pending_offers.end()) return;
+    WlOfferFormats& fmt = it->second;
     if (std::strcmp(mime_type, "text/plain;charset=utf-8") == 0) {
-        win->offer_has_utf8 = true;
-        win->offer_preferred_mime = "text/plain;charset=utf-8";
-    } else if (std::strcmp(mime_type, "UTF8_STRING") == 0 && !win->offer_has_utf8) {
-        win->offer_has_utf8 = true;
-        win->offer_preferred_mime = "UTF8_STRING";
-    } else if (std::strcmp(mime_type, "text/plain") == 0 && !win->offer_has_utf8) {
-        win->offer_has_plain = true;
-        if (win->offer_preferred_mime.empty()) win->offer_preferred_mime = "text/plain";
+        fmt.has_utf8 = true;
+        fmt.preferred_mime = "text/plain;charset=utf-8";
+    } else if (std::strcmp(mime_type, "UTF8_STRING") == 0 && !fmt.has_utf8) {
+        fmt.has_utf8 = true;
+        fmt.preferred_mime = "UTF8_STRING";
+    } else if (std::strcmp(mime_type, "text/plain") == 0 && !fmt.has_utf8) {
+        fmt.has_plain = true;
+        if (fmt.preferred_mime.empty()) fmt.preferred_mime = "text/plain";
+    }
+    // If compositor adds a format after selection() already bound this offer, sync live state too
+    if (win->current_selection_offer == offer) {
+        win->offer_has_utf8 = fmt.has_utf8;
+        win->offer_has_plain = fmt.has_plain;
+        win->offer_preferred_mime = fmt.preferred_mime;
     }
 }
 
@@ -970,10 +1079,15 @@ static const wl_data_offer_listener kDataOfferListener = {
 static void data_device_data_offer(void* data, wl_data_device*, wl_data_offer* id) {
     auto* win = static_cast<DcompWindow*>(data);
     if (!win || !id) return;
+    win->pending_offers[id] = WlOfferFormats{};
     wl_data_offer_add_listener(id, &kDataOfferListener, win);
 }
-static void data_device_enter(void*, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer* id) {
-    if (id) wl_data_offer_destroy(id);
+static void data_device_enter(void* data, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer* id) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (id) {
+        if (win) win->pending_offers.erase(id);
+        wl_data_offer_destroy(id);
+    }
 }
 static void data_device_leave(void*, wl_data_device*) {}
 static void data_device_motion(void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) {}
@@ -982,10 +1096,26 @@ static void data_device_selection(void* data, wl_data_device*, wl_data_offer* id
     auto* win = static_cast<DcompWindow*>(data);
     if (!win) return;
     if (win->current_selection_offer && win->current_selection_offer != id) {
+        win->pending_offers.erase(win->current_selection_offer);
         wl_data_offer_destroy(win->current_selection_offer);
     }
     win->current_selection_offer = id;
+    win->cached_clip_valid = false;
+    win->cached_clip_offer = nullptr;
+    win->cached_clip_utf16.clear();
+
     if (!id) {
+        win->offer_has_utf8 = false;
+        win->offer_has_plain = false;
+        win->offer_preferred_mime.clear();
+        return;
+    }
+    auto it = win->pending_offers.find(id);
+    if (it != win->pending_offers.end()) {
+        win->offer_has_utf8 = it->second.has_utf8;
+        win->offer_has_plain = it->second.has_plain;
+        win->offer_preferred_mime = it->second.preferred_mime;
+    } else {
         win->offer_has_utf8 = false;
         win->offer_has_plain = false;
         win->offer_preferred_mime.clear();
@@ -1006,13 +1136,29 @@ static void data_source_send(void* data, wl_data_source*, const char* mime_type,
     (void)mime_type;
     auto* win = static_cast<DcompWindow*>(data);
     if (win && fd >= 0 && !win->owned_clipboard_utf8.empty()) {
+        // Non-blocking bounded write so a slow or hung clipboard receiver can never freeze the UI thread
+        const int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         const char* p = win->owned_clipboard_utf8.data();
         size_t rem = win->owned_clipboard_utf8.size();
+        const uint64_t deadline = wl_now_ms() + 250ull;
         while (rem > 0) {
             ssize_t w = write(fd, p, rem);
-            if (w <= 0) break;
-            p += w;
-            rem -= static_cast<size_t>(w);
+            if (w > 0) {
+                p += w;
+                rem -= static_cast<size_t>(w);
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const uint64_t now = wl_now_ms();
+                if (now >= deadline) break;
+                struct pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                if (poll(&pfd, 1, static_cast<int>(deadline - now)) <= 0) break;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
         }
     }
     if (fd >= 0) close(fd);
@@ -1283,6 +1429,12 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
         wl_data_source_destroy(win->owned_selection_source);
         win->owned_selection_source = nullptr;
     }
+    for (auto& kv : win->pending_offers) {
+        if (kv.first && kv.first != win->current_selection_offer) {
+            wl_data_offer_destroy(kv.first);
+        }
+    }
+    win->pending_offers.clear();
     if (win->current_selection_offer) {
         wl_data_offer_destroy(win->current_selection_offer);
         win->current_selection_offer = nullptr;
@@ -1309,6 +1461,8 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     if (win->keyboard) { wl_keyboard_destroy(win->keyboard); win->keyboard = nullptr; }
     if (win->touch) { wl_touch_destroy(win->touch); win->touch = nullptr; }
 
+    if (win->xkb_compose_st) { xkb_compose_state_unref(win->xkb_compose_st); win->xkb_compose_st = nullptr; }
+    if (win->xkb_compose_tbl) { xkb_compose_table_unref(win->xkb_compose_tbl); win->xkb_compose_tbl = nullptr; }
     if (win->xkb_st) { xkb_state_unref(win->xkb_st); win->xkb_st = nullptr; }
     if (win->xkb_km) { xkb_keymap_unref(win->xkb_km); win->xkb_km = nullptr; }
     if (win->xkb_ctx) { xkb_context_unref(win->xkb_ctx); win->xkb_ctx = nullptr; }
@@ -1471,8 +1625,12 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     }
 
     pump_key_repeat(win);
-    if (out_frame_ready && wait_for_frame_latency && win->frame_ready.load(std::memory_order_acquire)) {
-        *out_frame_ready = 1;
+    if (out_frame_ready && wait_for_frame_latency) {
+        if (win->frame_ready.load(std::memory_order_acquire)) {
+            *out_frame_ready = 1;
+        } else if (pr == 0) {
+            *out_frame_ready = -1; // Genuine poll timeout (distinguished from input wakeup 0)
+        }
     }
     return DCOMP_OK;
 }
@@ -1492,6 +1650,15 @@ DCOMP_API void dcomp_window_set_title(DcompWindow* win, const uint16_t* title_ut
     if (!win || !win->toplevel) return;
     win->title_utf8 = title_utf16 ? utf16_to_utf8(title_utf16) : "";
     xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
+    if (win->display) wl_display_flush(win->display);
+}
+
+DCOMP_API void dcomp_window_set_app_id(DcompWindow* win, const uint16_t* app_id_utf16) {
+    if (!win || !win->toplevel) return;
+    std::string id = app_id_utf16 ? utf16_to_utf8(app_id_utf16) : "";
+    if (id.empty()) id = "dev.composedcomp";
+    win->app_id_utf8 = id;
+    xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
     if (win->display) wl_display_flush(win->display);
 }
 
@@ -1582,10 +1749,30 @@ DCOMP_API DcompResult dcomp_window_set_icon_bgra(
             xdg_toplevel_icon_v1_destroy(win->current_icon);
             win->current_icon = nullptr;
         }
-        if (!wl_shm_create_buffer(win->shm, width, height, win->icon_buffer)) {
+        // xdg_toplevel_icon_v1 requires a strictly square, premultiplied ARGB8888 wl_shm buffer
+        // (non-square buffers raise a fatal invalid_buffer protocol error).
+        const uint32_t side = std::max(width, height);
+        if (!wl_shm_create_buffer(win->shm, side, side, win->icon_buffer)) {
             return DCOMP_ERR_OUT_OF_MEMORY;
         }
-        std::memcpy(win->icon_buffer.data, bgra_pixels, static_cast<size_t>(width) * height * 4u);
+        auto* dst = static_cast<uint8_t*>(win->icon_buffer.data);
+        std::memset(dst, 0, static_cast<size_t>(side) * side * 4u);
+        const uint32_t ox = (side - width) / 2u;
+        const uint32_t oy = (side - height) / 2u;
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* src_row = bgra_pixels + static_cast<size_t>(y) * width * 4u;
+            uint8_t* dst_row = dst + (static_cast<size_t>(y + oy) * side + ox) * 4u;
+            for (uint32_t x = 0; x < width; ++x) {
+                const uint32_t b = src_row[x * 4u + 0];
+                const uint32_t g = src_row[x * 4u + 1];
+                const uint32_t r = src_row[x * 4u + 2];
+                const uint32_t a = src_row[x * 4u + 3];
+                dst_row[x * 4u + 0] = static_cast<uint8_t>((b * a + 127u) / 255u);
+                dst_row[x * 4u + 1] = static_cast<uint8_t>((g * a + 127u) / 255u);
+                dst_row[x * 4u + 2] = static_cast<uint8_t>((r * a + 127u) / 255u);
+                dst_row[x * 4u + 3] = static_cast<uint8_t>(a);
+            }
+        }
         win->current_icon = xdg_toplevel_icon_manager_v1_create_icon(win->icon_mgr);
         if (win->current_icon) {
             xdg_toplevel_icon_v1_add_buffer(win->current_icon, win->icon_buffer.buffer, 1);
@@ -1637,6 +1824,11 @@ DCOMP_API DcompResult dcomp_window_set_bounds_px(
     (void)y;
     if (!win || width_px == 0 || height_px == 0) return DCOMP_ERR_INVALID_ARG;
 
+    // Respect xdg-shell contract: never override compositor-enforced maximized/fullscreen geometry
+    if (win->maximized || win->fullscreen) {
+        return DCOMP_OK;
+    }
+
     uint32_t w = width_px;
     uint32_t h = height_px;
     if (win->min_width_px > 0 && w < win->min_width_px) w = win->min_width_px;
@@ -1648,6 +1840,14 @@ DCOMP_API DcompResult dcomp_window_set_bounds_px(
     win->height_px = h;
     win->logical_width = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(w / win->dpi_scale)));
     win->logical_height = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(h / win->dpi_scale)));
+
+    if (win->xdg_surf) {
+        xdg_surface_set_window_geometry(
+            win->xdg_surf, 0, 0,
+            static_cast<int32_t>(win->logical_width),
+            static_cast<int32_t>(win->logical_height)
+        );
+    }
 
     if (win->on_sync_resize) {
         win->on_sync_resize(win->user_data, win->width_px, win->height_px, win->dpi_scale);
@@ -1681,41 +1881,69 @@ DCOMP_API DcompResult dcomp_clipboard_get_text(
 ) {
     if (!win) return DCOMP_ERR_INVALID_ARG;
 
-    std::string utf8;
+    std::vector<uint16_t> u16;
     if (win->owned_selection_source) {
         // Fast path: we currently own the Wayland clipboard selection (avoids self-pipe deadlock)
-        utf8 = win->owned_clipboard_utf8;
+        u16 = utf8_to_utf16(win->owned_clipboard_utf8);
     } else if (win->current_selection_offer && !win->offer_preferred_mime.empty() && win->display) {
-        int fds[2]{-1, -1};
-        if (pipe(fds) != 0) return DCOMP_ERR_WIN32;
-        wl_data_offer_receive(win->current_selection_offer, win->offer_preferred_mime.c_str(), fds[1]);
-        close(fds[1]);
-        wl_display_flush(win->display);
+        // Reuse cached transfer from the immediately preceding length-probe call for the same offer
+        if (win->cached_clip_valid && win->cached_clip_offer == win->current_selection_offer &&
+            out_utf16 != nullptr && cap_chars > 0) {
+            u16 = win->cached_clip_utf16;
+        } else {
+            int fds[2]{-1, -1};
+            if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return DCOMP_ERR_WIN32;
+            wl_data_offer_receive(win->current_selection_offer, win->offer_preferred_mime.c_str(), fds[1]);
+            close(fds[1]);
+            wl_display_flush(win->display);
 
-        struct pollfd pfd{};
-        pfd.fd = fds[0];
-        pfd.events = POLLIN;
-        char buf[4096];
-        const uint64_t deadline = wl_now_ms() + 250ull;
-        while (wl_now_ms() < deadline) {
-            const int rem = static_cast<int>(deadline - wl_now_ms());
-            int r = poll(&pfd, 1, std::max(1, rem));
-            if (r <= 0) break;
-            if (pfd.revents & POLLIN) {
-                ssize_t n = read(fds[0], buf, sizeof(buf));
-                if (n <= 0) break;
-                utf8.append(buf, static_cast<size_t>(n));
-            } else {
-                break;
+            std::string utf8;
+            struct pollfd pfd{};
+            pfd.fd = fds[0];
+            pfd.events = POLLIN;
+            char buf[8192];
+            bool saw_eof = false;
+            const uint64_t deadline = wl_now_ms() + 1000ull;
+            while (true) {
+                const uint64_t now = wl_now_ms();
+                if (now >= deadline) break;
+                const int rem = static_cast<int>(deadline - now);
+                int r = poll(&pfd, 1, std::max(1, rem));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                if (pfd.revents & POLLIN) {
+                    ssize_t n = read(fds[0], buf, sizeof(buf));
+                    if (n > 0) {
+                        utf8.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0) {
+                        saw_eof = true;
+                        break;
+                    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        break;
+                    }
+                } else if (pfd.revents & POLLHUP) {
+                    saw_eof = true;
+                    break;
+                } else {
+                    break;
+                }
             }
+            close(fds[0]);
+            if (!saw_eof) {
+                // Do not return silently truncated text on timeout
+                if (out_len_chars) *out_len_chars = 0;
+                return DCOMP_ERR_WIN32;
+            }
+            u16 = utf8_to_utf16(utf8);
+            win->cached_clip_offer = win->current_selection_offer;
+            win->cached_clip_utf16 = u16;
+            win->cached_clip_valid = true;
         }
-        close(fds[0]);
     } else {
         if (out_len_chars) *out_len_chars = 0;
         return DCOMP_ERR_NOT_FOUND;
     }
 
-    std::vector<uint16_t> u16 = utf8_to_utf16(utf8);
     const uint32_t len = static_cast<uint32_t>(u16.size());
     if (out_len_chars) *out_len_chars = len;
     if (!out_utf16 || cap_chars == 0) return DCOMP_OK;
@@ -1731,6 +1959,9 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(
     uint32_t len_chars
 ) {
     if (!win) return DCOMP_ERR_INVALID_ARG;
+    win->cached_clip_valid = false;
+    win->cached_clip_offer = nullptr;
+    win->cached_clip_utf16.clear();
     win->owned_clipboard_utf8 = (text_utf16 && len_chars > 0)
         ? utf16_to_utf8(text_utf16, static_cast<int32_t>(len_chars))
         : "";
@@ -1754,17 +1985,33 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(
     return DCOMP_OK;
 }
 
+static bool is_allowed_uri_scheme_utf8(const std::string& uri) {
+    auto starts_ci = [&](const char* prefix) {
+        const size_t n = std::strlen(prefix);
+        if (uri.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            char a = uri[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (a != prefix[i]) return false;
+        }
+        return true;
+    };
+    return starts_ci("http://") || starts_ci("https://") || starts_ci("mailto:");
+}
+
 DCOMP_API DcompResult dcomp_open_uri(const uint16_t* uri_utf16) {
     if (!uri_utf16) return DCOMP_ERR_INVALID_ARG;
     std::string uri = utf16_to_utf8(uri_utf16);
-    if (uri.empty()) return DCOMP_ERR_INVALID_ARG;
+    if (uri.empty() || !is_allowed_uri_scheme_utf8(uri)) return DCOMP_ERR_INVALID_ARG;
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        execlp("xdg-open", "xdg-open", uri.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    return (pid > 0) ? DCOMP_OK : DCOMP_ERR_WIN32;
+    // Defense-in-depth native fallback using posix_spawn (Kotlin host prefers ProcessBuilder on Linux)
+    char prog[] = "xdg-open";
+    std::vector<char> arg_buf(uri.begin(), uri.end());
+    arg_buf.push_back('\0');
+    char* argv[] = { prog, arg_buf.data(), nullptr };
+    pid_t pid = 0;
+    const int rc = posix_spawnp(&pid, prog, nullptr, nullptr, argv, environ);
+    return (rc == 0) ? DCOMP_OK : DCOMP_ERR_WIN32;
 }
 
 DCOMP_API uint64_t dcomp_window_get_hwnd(DcompWindow* win) {

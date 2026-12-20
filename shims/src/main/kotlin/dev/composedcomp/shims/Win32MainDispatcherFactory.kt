@@ -2,12 +2,13 @@ package dev.composedcomp.shims
 
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Delay
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.internal.MainDispatcherFactory
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -18,8 +19,8 @@ import kotlin.coroutines.CoroutineContext
  * High-priority zero-AWT [MainDispatcherFactory] registered via `META-INF/services`.
  *
  * Outranks `kotlinx-coroutines-swing`'s `SwingDispatcherFactory` (priority 0) so `Dispatchers.Main`
- * and Compose's `FontListFontFamilyTypefaceAdapter` always dispatch onto the Win32 DirectComposition
- * UI thread and never initialize `javax.swing.SwingUtilities` / AWT EDT.
+ * and Compose's `FontListFontFamilyTypefaceAdapter` always dispatch onto the native UI thread
+ * and never initialize `javax.swing.SwingUtilities` / AWT EDT.
  */
 @OptIn(InternalCoroutinesApi::class)
 public class Win32MainDispatcherFactory : MainDispatcherFactory {
@@ -29,7 +30,7 @@ public class Win32MainDispatcherFactory : MainDispatcherFactory {
     override fun createDispatcher(allFactories: List<MainDispatcherFactory>): MainCoroutineDispatcher =
         Win32MainCoroutineDispatcher(invokeImmediately = false)
 
-    override fun hintOnError(): String = "compose-dcomp Win32 DirectComposition UI thread dispatcher"
+    override fun hintOnError(): String = "compose-dcomp zero-AWT UI thread dispatcher"
 }
 
 @OptIn(InternalCoroutinesApi::class, ExperimentalCoroutinesApi::class)
@@ -38,12 +39,15 @@ internal class Win32MainCoroutineDispatcher(
 ) : MainCoroutineDispatcher(), Delay {
 
     private companion object {
-        // Lazily initialized only if delay()/withTimeout() is invoked on Dispatchers.Main
-        // outside an active DirectCompositionWindow host (e.g., headless unit tests).
-        val fallbackTimer: ScheduledExecutorService by lazy {
+        // Lazily initialized only if Dispatchers.Main is used outside an active
+        // DirectCompositionWindow host (e.g. headless unit tests or pre-window startup).
+        val fallbackExecutor: ScheduledExecutorService by lazy {
             Executors.newSingleThreadScheduledExecutor { runnable ->
-                Thread(runnable, "compose-dcomp-main-fallback-timer").apply { isDaemon = true }
+                Thread(runnable, "compose-dcomp-main-fallback").apply { isDaemon = true }
             }
+        }
+        val fallbackDispatcher: ExecutorCoroutineDispatcher by lazy {
+            fallbackExecutor.asCoroutineDispatcher()
         }
     }
 
@@ -60,7 +64,7 @@ internal class Win32MainCoroutineDispatcher(
     }
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        val target = Win32RuntimeHooks.uiDispatcher ?: Dispatchers.Unconfined
+        val target = Win32RuntimeHooks.uiDispatcher ?: fallbackDispatcher
         target.dispatch(context, block)
     }
 
@@ -70,13 +74,9 @@ internal class Win32MainCoroutineDispatcher(
             uiDelay.scheduleResumeAfterDelay(timeMillis, continuation)
             return
         }
-        if (timeMillis <= 0L) {
-            with(continuation) { resumeUndispatched(Unit) }
-            return
-        }
-        val future = fallbackTimer.schedule(
+        val future = fallbackExecutor.schedule(
             { with(continuation) { resumeUndispatched(Unit) } },
-            timeMillis,
+            timeMillis.coerceAtLeast(0L),
             TimeUnit.MILLISECONDS,
         )
         continuation.invokeOnCancellation { future.cancel(false) }
@@ -87,7 +87,7 @@ internal class Win32MainCoroutineDispatcher(
         if (uiDelay != null) {
             return uiDelay.invokeOnTimeout(timeMillis, block, context)
         }
-        val future = fallbackTimer.schedule(block, timeMillis.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        val future = fallbackExecutor.schedule(block, timeMillis.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
         return DisposableHandle { future.cancel(false) }
     }
 

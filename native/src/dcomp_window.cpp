@@ -184,6 +184,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_ENTERSIZEMOVE: {
             win->in_size_move = true;
+            SetTimer(hwnd, 0xDC01u, 16u, nullptr);
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_ENTER_SIZE_MOVE;
             emit_event(win, ev);
@@ -191,11 +192,22 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_EXITSIZEMOVE: {
+            KillTimer(hwnd, 0xDC01u);
             win->in_size_move = false;
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_EXIT_SIZE_MOVE;
             emit_event(win, ev);
             return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == 0xDC01u && win->in_size_move) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_WAKE;
+                emit_event(win, ev);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         case WM_SIZE: {
@@ -628,6 +640,11 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
     const int win_y = (cfg->y == INT32_MIN) ? CW_USEDEFAULT : cfg->y;
     const wchar_t* title = cfg->title_utf16 ? reinterpret_cast<const wchar_t*>(cfg->title_utf16) : L"Compose DirectComposition";
 
+    // Enforce Per-Monitor DPI v2 on this window even if the host launcher manifest (e.g. java.exe / jpackage)
+    // already locked process-level DPI awareness to System-Aware.
+    const DPI_AWARENESS_CONTEXT prev_dpi_ctx =
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     HWND hwnd = CreateWindowExW(
         ex_style,
         kWindowClassName,
@@ -642,6 +659,9 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         GetModuleHandleW(nullptr),
         win
     );
+    if (prev_dpi_ctx) {
+        SetThreadDpiAwarenessContext(prev_dpi_ctx);
+    }
     if (!hwnd) {
         delete win;
         return DCOMP_ERR_WIN32;
@@ -776,6 +796,13 @@ DCOMP_API DcompResult dcomp_window_wait_events(
         }
         if (r == WAIT_OBJECT_0) {
             if (out_frame_ready) *out_frame_ready = 1;
+        } else if (r == WAIT_OBJECT_0 + 1) {
+            // MWMO_INPUTAVAILABLE returns WAIT_OBJECT_0 + 1 even when `h` is also signaled; poll non-blocking!
+            if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+                if (out_frame_ready) *out_frame_ready = 1;
+            }
+        } else if (r == WAIT_TIMEOUT) {
+            if (out_frame_ready) *out_frame_ready = -1; // Genuine DWM wait timeout (distinct from input wakeup 0)
         }
     } else {
         DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -800,6 +827,12 @@ DCOMP_API void dcomp_window_wake(DcompWindow* win) {
 DCOMP_API void dcomp_window_set_title(DcompWindow* win, const uint16_t* utf16_title) {
     if (!win || !win->hwnd || !utf16_title) return;
     SetWindowTextW(win->hwnd, reinterpret_cast<const wchar_t*>(utf16_title));
+}
+
+DCOMP_API void dcomp_window_set_app_id(DcompWindow* win, const uint16_t* utf16_app_id) {
+    // Wayland xdg_toplevel app_id hook; no-op on Win32.
+    (void)win;
+    (void)utf16_app_id;
 }
 
 DCOMP_API void dcomp_window_set_cursor(DcompWindow* win, int32_t cursor_id) {
@@ -1194,12 +1227,21 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(DcompWindow* win, const uint16_t*
     return DCOMP_OK;
 }
 
+static bool is_allowed_uri_scheme_w(const wchar_t* uri) {
+    if (!uri) return false;
+    return (_wcsnicmp(uri, L"http://", 7) == 0) ||
+           (_wcsnicmp(uri, L"https://", 8) == 0) ||
+           (_wcsnicmp(uri, L"mailto:", 7) == 0);
+}
+
 DCOMP_API DcompResult dcomp_open_uri(const uint16_t* utf16_uri) {
     if (!utf16_uri) return DCOMP_ERR_INVALID_ARG;
+    const auto* wuri = reinterpret_cast<const wchar_t*>(utf16_uri);
+    if (!is_allowed_uri_scheme_w(wuri)) return DCOMP_ERR_INVALID_ARG;
     HINSTANCE res = ShellExecuteW(
         nullptr,
         L"open",
-        reinterpret_cast<const wchar_t*>(utf16_uri),
+        wuri,
         nullptr,
         nullptr,
         SW_SHOWNORMAL

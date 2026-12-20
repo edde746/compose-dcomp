@@ -2,12 +2,16 @@ package dev.composedcomp.internal
 
 import androidx.compose.ui.platform.PlatformOutOfFrameExecutor
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancel
 import java.util.TreeSet
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,10 +25,16 @@ internal class Win32UiDispatcher(
     private val wakeWindow: () -> Unit,
 ) : CoroutineDispatcher(), Delay {
 
+    private class ImmediateTask(
+        val context: CoroutineContext,
+        val block: Runnable,
+    )
+
     private class DelayedTask(
         val deadlineNanos: Long,
         val seq: Long,
         @Volatile var action: (() -> Unit)?,
+        val onShutdown: ((CancellationException) -> Unit)?,
         private val onCancel: (DelayedTask) -> Unit,
     ) : Comparable<DelayedTask>, DisposableHandle {
         @Volatile
@@ -50,7 +60,7 @@ internal class Win32UiDispatcher(
         }
     }
 
-    private val immediateQueue = ConcurrentLinkedQueue<Runnable>()
+    private val immediateQueue = ConcurrentLinkedQueue<ImmediateTask>()
     private val immediateSize = AtomicInteger(0)
     private val delayedLock = Any()
     private val delayedSet = TreeSet<DelayedTask>()
@@ -62,16 +72,35 @@ internal class Win32UiDispatcher(
 
     fun isOnUiThread(): Boolean = Thread.currentThread().threadId() == uiThreadId
 
+    private fun rejectTask(context: CoroutineContext, block: Runnable, cause: CancellationException) {
+        // Coroutines always carry a Job in their context: cancel and hand off to Dispatchers.Default so
+        // waiting callers receive CancellationException instead of hanging forever. Plain UI-thread
+        // Runnables with EmptyCoroutineContext (no Job) are safely dropped once the window is closed.
+        if (context[Job] != null) {
+            context.cancel(cause)
+            Dispatchers.Default.dispatch(context, block)
+        }
+    }
+
     fun shutdown() {
-        closed.set(true)
-        immediateQueue.clear()
-        immediateSize.set(0)
-        synchronized(delayedLock) {
-            for (t in delayedSet) {
+        if (!closed.compareAndSet(false, true)) return
+        val cause = CancellationException("DirectComposition window closed")
+        while (true) {
+            val task = immediateQueue.poll() ?: break
+            immediateSize.decrementAndGet()
+            rejectTask(task.context, task.block, cause)
+        }
+        val pendingDelayed = synchronized(delayedLock) {
+            val snapshot = delayedSet.toList()
+            for (t in snapshot) {
                 t.cancelled = true
                 t.action = null
             }
             delayedSet.clear()
+            snapshot
+        }
+        for (t in pendingDelayed) {
+            t.onShutdown?.invoke(cause)
         }
     }
 
@@ -92,37 +121,69 @@ internal class Win32UiDispatcher(
     override fun isDispatchNeeded(context: CoroutineContext): Boolean = true
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
-        if (closed.get()) return
-        immediateQueue.add(block)
+        if (closed.get()) {
+            rejectTask(context, block, CancellationException("DirectComposition window closed"))
+            return
+        }
+        immediateQueue.add(ImmediateTask(context, block))
         immediateSize.incrementAndGet()
+        if (closed.get()) {
+            val cause = CancellationException("DirectComposition window closed")
+            while (true) {
+                val task = immediateQueue.poll() ?: break
+                immediateSize.decrementAndGet()
+                rejectTask(task.context, task.block, cause)
+            }
+            return
+        }
         requestWake()
     }
 
     override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
-        val handle = scheduleDelayed(timeMillis) {
-            with(continuation) { resumeUndispatched(Unit) }
+        val handle = scheduleDelayed(
+            timeMillis = timeMillis,
+            action = { with(continuation) { resumeUndispatched(Unit) } },
+            onShutdown = { cause -> continuation.cancel(cause) },
+        )
+        if (handle == null) {
+            continuation.cancel(CancellationException("DirectComposition window closed"))
+            return
         }
         continuation.invokeOnCancellation { handle.dispose() }
     }
 
-    override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle =
-        scheduleDelayed(timeMillis) { block.run() }
+    override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle {
+        val handle = scheduleDelayed(
+            timeMillis = timeMillis,
+            action = { block.run() },
+            onShutdown = { cause -> rejectTask(context, block, cause) },
+        )
+        if (handle == null) {
+            rejectTask(context, block, CancellationException("DirectComposition window closed"))
+            return NOOP_HANDLE
+        }
+        return handle
+    }
 
-    private fun scheduleDelayed(timeMillis: Long, action: () -> Unit): DisposableHandle {
-        if (closed.get()) return NOOP_HANDLE
+    private fun scheduleDelayed(
+        timeMillis: Long,
+        action: () -> Unit,
+        onShutdown: ((CancellationException) -> Unit)?,
+    ): DisposableHandle? {
+        if (closed.get()) return null
         // Guard Long overflow on delay(Long.MAX_VALUE) / Duration.INFINITE (> ~106 years -> effectively never fires)
         if (timeMillis >= MAX_SAFE_DELAY_MS) {
             return NOOP_HANDLE
         }
         val delayNanos = timeMillis.coerceAtLeast(0L) * 1_000_000L
         val deadline = System.nanoTime() + delayNanos
-        val task = DelayedTask(deadline, seqGen.incrementAndGet(), action) { t ->
+        val task = DelayedTask(deadline, seqGen.incrementAndGet(), action, onShutdown) { t ->
             synchronized(delayedLock) {
                 delayedSet.remove(t)
             }
         }
         synchronized(delayedLock) {
-            if (closed.get()) return NOOP_HANDLE
+            if (closed.get()) return null
             delayedSet.add(task)
         }
         requestWake()
@@ -182,7 +243,7 @@ internal class Win32UiDispatcher(
                 budget--
                 ranAny = true
                 try {
-                    task.run()
+                    task.block.run()
                 } catch (t: Throwable) {
                     onException(t)
                 }

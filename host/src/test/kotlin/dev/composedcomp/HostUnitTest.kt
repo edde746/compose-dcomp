@@ -1,12 +1,21 @@
 package dev.composedcomp
 
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.nativeKeyCode
+import androidx.compose.ui.input.key.nativeKeyLocation
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.lang.foreign.MemoryLayout
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
@@ -42,9 +51,13 @@ class HostUnitTest {
 
     @Test
     fun `Win32InputTranslator avoids AWT VK collisions and maps extended keys`() {
-        // Critical regression: VK_F16 (0x7F) must NOT collide with AWT VK_DELETE (0x7F)
-        assertEquals(Key(0xF003L shl 32), Win32InputTranslator.toComposeKey(0x7F, 1))
-        assertTrue(Win32InputTranslator.toComposeKey(0x7F, 1) != Key.Delete)
+        // Critical regression: VK_F16 (0x7F) must NOT collide with AWT VK_DELETE (0x7F),
+        // and must encode nativeKeyCode in low 32 bits + KEY_LOCATION_STANDARD (1) in high 32 bits.
+        val f16 = Win32InputTranslator.toComposeKey(0x7F, 1)
+        assertEquals(Key(0xF003, 1), f16)
+        assertEquals(0xF003, f16.nativeKeyCode)
+        assertEquals(1, f16.nativeKeyLocation)
+        assertTrue(f16 != Key.Delete)
         assertEquals(Key.Delete, Win32InputTranslator.toComposeKey(0x2E, 1))
 
         // Critical regression: VK_HELP (0x2F) must NOT collide with AWT VK_SLASH (0x2F)
@@ -60,7 +73,10 @@ class HostUnitTest {
         assertEquals(Key.AltRight, Win32InputTranslator.toComposeKey(0xA5, 3))
 
         // F13..F24 & media keys
-        assertEquals(Key(0xF00BL shl 32), Win32InputTranslator.toComposeKey(0x87, 1))
+        val f24 = Win32InputTranslator.toComposeKey(0x87, 1)
+        assertEquals(Key(0xF00B, 1), f24)
+        assertEquals(0xF00B, f24.nativeKeyCode)
+        assertEquals(1, f24.nativeKeyLocation)
         assertEquals(Key.MediaPlayPause, Win32InputTranslator.toComposeKey(0xB3, 1))
 
         // Unmapped VK returns Key.Unknown
@@ -132,6 +148,61 @@ class HostUnitTest {
         }
         assertFailsWith<IllegalArgumentException> {
             state.setIconBgra(ByteArray(4), width = 2, height = 2)
+        }
+    }
+
+    @Test
+    fun `Win32UiDispatcher cancels coroutines cleanly on and after shutdown instead of hanging`() = runBlocking {
+        val disp = Win32UiDispatcher(Thread.currentThread().threadId()) {}
+        val bodyExecutedAfterShutdown = AtomicBoolean(false)
+
+        // 1. Coroutine suspended in delay() on disp must be cancelled when shutdown() runs
+        val delayedJob = launch(disp) {
+            delay(10_000L)
+            bodyExecutedAfterShutdown.set(true)
+        }
+        disp.drainDueTasks { throw it }
+
+        disp.shutdown()
+
+        withTimeout(3_000L) {
+            delayedJob.join()
+        }
+        assertTrue(delayedJob.isCancelled)
+        assertFalse(bodyExecutedAfterShutdown.get())
+
+        // 2. withContext(disp) dispatched AFTER shutdown() must cancel cleanly rather than hanging
+        assertFailsWith<CancellationException> {
+            withTimeout(3_000L) {
+                withContext(disp) {
+                    bodyExecutedAfterShutdown.set(true)
+                }
+            }
+        }
+        assertFalse(bodyExecutedAfterShutdown.get())
+    }
+
+    @Test
+    fun `validateAndNormalizeUri allows only http https and mailto schemes`() {
+        assertEquals("https://example.com/path?a=1", validateAndNormalizeUri("https://example.com/path?a=1"))
+        assertEquals("http://localhost:8080/test", validateAndNormalizeUri("  http://localhost:8080/test  "))
+        assertEquals("mailto:hello@example.com", validateAndNormalizeUri("mailto:hello@example.com"))
+
+        val forbidden = listOf(
+            "",
+            "   ",
+            "C:\\Windows\\System32\\cmd.exe",
+            "\\\\fileserver\\share\\payload.exe",
+            "file:///etc/passwd",
+            "ms-msdt:/id",
+            "javascript:alert(1)",
+            "search-ms:query=test",
+            "/usr/bin/sh",
+        )
+        for (bad in forbidden) {
+            assertFailsWith<IllegalArgumentException>("Expected URI to be rejected: '$bad'") {
+                validateAndNormalizeUri(bad)
+            }
         }
     }
 }

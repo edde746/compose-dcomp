@@ -271,6 +271,7 @@ DCOMP_API uint64_t    dcomp_plane_get_native_visual(DcompPlane* plane);
 
 // Desktop window properties, cursor, clipboard, shell URI
 DCOMP_API void        dcomp_window_set_title(DcompWindow* win, const uint16_t* utf16_title);
+DCOMP_API void        dcomp_window_set_app_id(DcompWindow* win, const uint16_t* utf16_app_id);
 DCOMP_API void        dcomp_window_set_cursor(DcompWindow* win, int32_t cursor_id);
 DCOMP_API void        dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode);
 DCOMP_API void        dcomp_window_set_always_on_top(DcompWindow* win, int32_t enabled);

@@ -53,6 +53,7 @@ import dev.composedcomp.runDirectCompositionWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -142,6 +143,7 @@ internal fun runWaylandSuite() {
     runL1LaunchZeroAwtAndVisual()
     runL2ResizeIdleAndPlanes()
     runL3DesktopHardeningAndStress()
+    runL3WaylandRegressions()
 }
 
 @OptIn(UnsafeNativeHandleApi::class)
@@ -950,4 +952,186 @@ private fun runL3DesktopHardeningAndStress() {
     check(runRes.debugErrorCount == 0) { "L3-1 failed: debugErrorCount=${runRes.debugErrorCount}" }
     check(runRes.liveObjectCount == 0) { "L3-1 failed: liveObjectCount=${runRes.liveObjectCount}" }
     println("  PASS: Wayland desktop hardening, clipboard, exception resilience & 8-thread stress passed with 0 errors & 0 leaks!")
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun runL3WaylandRegressions() {
+    println("[L3-2] Running Wayland regressions (Rect.Zero clip, concurrent renderFrame/close, foreign handle, non-square icon, multi-clipboard, yield() VSync)...")
+
+    val clippedGreenHits = AtomicInteger(-1)
+    val unclippedGreenHits = AtomicInteger(-1)
+    val foreignRejected = AtomicBoolean(false)
+    val clipFirst = AtomicReference<String?>(null)
+    val clipSecond = AtomicReference<String?>(null)
+    val yieldAnimFrames = AtomicLong(0L)
+    val concurrentCycles = AtomicInteger(0)
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-2 Wayland Regressions")
+
+    val runRes = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(
+            title = state.title,
+            widthDp = 760,
+            heightDp = 480,
+            appId = "dev.composedcomp.harness",
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onCloseRequest = { state.close() },
+    ) {
+        var animateDuringYield by remember { mutableStateOf(false) }
+
+        val pulse = if (animateDuringYield) {
+            rememberInfiniteTransition(label = "l32-pulse").animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(400, easing = LinearEasing), RepeatMode.Reverse),
+                label = "p",
+            ).value
+        } else {
+            0.25f
+        }
+
+        LaunchedEffect(Unit) {
+            try {
+                delay(100L)
+
+                // 1. Non-square icon (48x32) must pad to square without breaking the Wayland connection
+                val nonSquareIcon = ByteArray(48 * 32 * 4) { idx ->
+                    when (idx % 4) {
+                        0 -> 0xE0.toByte()
+                        1 -> 0x80.toByte()
+                        2 -> 0x30.toByte()
+                        else -> 0xC0.toByte()
+                    }
+                }
+                windowState.setIconBgra(nonSquareIcon, 48, 32)
+                delay(40L)
+
+                // 2. Clipboard updated twice sequentially (proves offer-format map + cache invalidation)
+                setClipboardText("clip-first-1")
+                delay(30L)
+                clipFirst.set(getClipboardText())
+                setClipboardText("clip-second-\u03BB-2")
+                delay(30L)
+                clipSecond.set(getClipboardText())
+
+                // 3. Plane clip = Rect.Zero must hide the underlay completely; restoring clip shows it
+                val clipPlane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
+                val clipSynth = createSyntheticUnderlay(320, 240)
+                // Foreign pointer validation: arbitrary non-synth handle must fail cleanly with exception
+                val rejected = try {
+                    clipPlane.attachDxgiSwapChain(0x123456L)
+                    false
+                } catch (_: IllegalStateException) {
+                    true
+                }
+                foreignRejected.set(rejected)
+
+                clipPlane.attachDxgiSwapChain(clipSynth.swapChainHandle)
+                clipPlane.setBounds(Rect(20f, 20f, 340f, 260f), clipPx = Rect.Zero)
+                clipSynth.renderFrame(0.4f)
+                delay(60L)
+                val capHidden = WaylandTestBridge.captureClient(nativeSurfaceHandle)
+                if (capHidden != null) {
+                    clippedGreenHits.set(capHidden.countGreenBorderPixels(20, 20, 340, 260))
+                }
+
+                clipPlane.setBounds(Rect(20f, 20f, 340f, 260f), clipPx = Rect(20f, 20f, 340f, 260f))
+                clipSynth.renderFrame(0.8f)
+                delay(60L)
+                val capVisible = WaylandTestBridge.captureClient(nativeSurfaceHandle)
+                if (capVisible != null) {
+                    unclippedGreenHits.set(capVisible.countGreenBorderPixels(20, 20, 340, 260))
+                }
+                clipSynth.close()
+                clipPlane.close()
+
+                // 4. Concurrent background renderFrame() while UI thread destroys plane & synth repeatedly
+                repeat(8) { cycle ->
+                    val p = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
+                    val s = createSyntheticUnderlay(200, 150)
+                    p.attachDxgiSwapChain(s.swapChainHandle)
+                    p.setBounds(Rect(10f, 10f, 210f, 160f))
+                    val stop = AtomicBoolean(false)
+                    val t = Thread({
+                        var f = 0.1f
+                        while (!stop.get()) {
+                            s.renderFrame(f)
+                            f += 0.05f
+                        }
+                    }, "wl-race-$cycle").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    delay(12L)
+                    // Close plane FIRST while background producer thread is actively rendering!
+                    p.close()
+                    delay(6L)
+                    stop.set(true)
+                    t.join(1000L)
+                    s.close()
+                    concurrentCycles.incrementAndGet()
+                }
+
+                // 5. Continuous Dispatchers.Main yield() loop must NOT starve VSync animation frames
+                animateDuringYield = true
+                delay(50L)
+                val framesBefore = windowState.composePresentCount
+                withContext(Dispatchers.Main) {
+                    val deadline = System.nanoTime() + 400_000_000L
+                    while (System.nanoTime() < deadline) {
+                        yield()
+                    }
+                }
+                yieldAnimFrames.set(windowState.composePresentCount - framesBefore)
+                animateDuringYield = false
+            } finally {
+                windowState.close()
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0x00000000))
+                .padding(16.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .background(Color(0xD0162238).copy(alpha = 0.7f + 0.25f * pulse))
+                    .padding(12.dp)
+            ) {
+                BasicText(
+                    text = "L3-2 Regressions pulse=${(pulse * 100).roundToInt()}",
+                    style = TextStyle(color = Color.White, fontSize = 14.sp),
+                )
+            }
+        }
+    }
+
+    println(
+        "  clippedGreenHits=${clippedGreenHits.get()}, unclippedGreenHits=${unclippedGreenHits.get()}, " +
+            "foreignRejected=${foreignRejected.get()}, clip1='${clipFirst.get()}', clip2='${clipSecond.get()}', " +
+            "concurrentCycles=${concurrentCycles.get()}/8, yieldAnimFrames=${yieldAnimFrames.get()}, " +
+            "debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
+    )
+    check(clippedGreenHits.get() == 0) {
+        "L3-2 failed: Rect.Zero clipped plane still rendered ${clippedGreenHits.get()} green pixels!"
+    }
+    check(unclippedGreenHits.get() >= 50) {
+        "L3-2 failed: unclipped plane expected >= 50 green pixels, got ${unclippedGreenHits.get()}"
+    }
+    check(foreignRejected.get()) { "L3-2 failed: foreign swapchain pointer was not rejected!" }
+    check(clipFirst.get() == "clip-first-1" && clipSecond.get() == "clip-second-\u03BB-2") {
+        "L3-2 failed: multi-clipboard mismatch ('${clipFirst.get()}', '${clipSecond.get()}')"
+    }
+    check(concurrentCycles.get() == 8) { "L3-2 failed: concurrent plane close/render cycles=${concurrentCycles.get()}/8" }
+    check(yieldAnimFrames.get() >= 5L) {
+        "L3-2 failed: continuous yield() starved VSync rendering (only ${yieldAnimFrames.get()} frames in 400ms)"
+    }
+    check(runRes.debugErrorCount == 0) { "L3-2 failed: debugErrorCount=${runRes.debugErrorCount}" }
+    check(runRes.liveObjectCount == 0) { "L3-2 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    println("  PASS: All Wayland P1/P2/P3 regressions verified with 0 errors & 0 leaks!")
 }

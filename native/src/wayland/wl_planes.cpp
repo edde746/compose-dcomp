@@ -123,6 +123,12 @@ static void apply_plane_geometry(DcompPlane* plane) {
     const float scale = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
 
     if (!plane->visible || !plane->has_bounds) {
+        if (plane->synth) {
+            std::lock_guard<std::mutex> lock(plane->synth->mutex);
+            if (plane->synth->attached_plane == plane) {
+                plane->synth->attached_visible = false;
+            }
+        }
         wl_surface_attach(plane->surface, nullptr, 0, 0);
         wl_surface_commit(plane->surface);
         return;
@@ -133,26 +139,33 @@ static void apply_plane_geometry(DcompPlane* plane) {
     const float w = plane->bounds_w;
     const float h = plane->bounds_h;
 
-    // Intersect bounds with clip rect (if valid non-zero clip supplied; negative/zero empty clip hides plane)
-    const bool has_clip = (plane->clip_l != 0.0f || plane->clip_t != 0.0f ||
-                           plane->clip_r != 0.0f || plane->clip_b != 0.0f);
-    float vis_l = x;
-    float vis_t = y;
-    float vis_r = x + w;
-    float vis_b = y + h;
-    if (has_clip) {
-        vis_l = std::max(vis_l, plane->clip_l);
-        vis_t = std::max(vis_t, plane->clip_t);
-        vis_r = std::min(vis_r, plane->clip_r);
-        vis_b = std::min(vis_b, plane->clip_b);
-    }
+    // Always intersect with the supplied clip rect (matching Windows dcomp_planes.cpp):
+    // Compose's boundsInWindow() returns Rect.Zero (0,0,0,0) when scrolled/clipped completely out of view.
+    float vis_l = std::max(x, plane->clip_l);
+    float vis_t = std::max(y, plane->clip_t);
+    float vis_r = std::min(x + w, plane->clip_r);
+    float vis_b = std::min(y + h, plane->clip_b);
 
     const float vis_w = vis_r - vis_l;
     const float vis_h = vis_b - vis_t;
     if (vis_w < 1.0f || vis_h < 1.0f || w < 1.0f || h < 1.0f) {
+        if (plane->synth) {
+            std::lock_guard<std::mutex> lock(plane->synth->mutex);
+            if (plane->synth->attached_plane == plane) {
+                plane->synth->attached_visible = false;
+            }
+        }
         wl_surface_attach(plane->surface, nullptr, 0, 0);
         wl_surface_commit(plane->surface);
         return;
+    }
+
+    if (plane->synth) {
+        std::lock_guard<std::mutex> lock(plane->synth->mutex);
+        if (plane->synth->attached_plane == plane) {
+            plane->synth->attached_surface = plane->surface;
+            plane->synth->attached_visible = plane->visible;
+        }
     }
 
     const int32_t pos_x = static_cast<int32_t>(std::lround(vis_l / scale));
@@ -177,17 +190,19 @@ static void apply_plane_geometry(DcompPlane* plane) {
         }
 
         if (is_clipped && synth_w > 0 && synth_h > 0) {
-            const double sx = (static_cast<double>(vis_l - x) / static_cast<double>(w)) * synth_w;
-            const double sy = (static_cast<double>(vis_t - y) / static_cast<double>(h)) * synth_h;
-            const double sw = (static_cast<double>(vis_w) / static_cast<double>(w)) * synth_w;
-            const double sh = (static_cast<double>(vis_h) / static_cast<double>(h)) * synth_h;
-            wp_viewport_set_source(
-                plane->viewport,
-                wl_fixed_from_double(std::max(0.0, sx)),
-                wl_fixed_from_double(std::max(0.0, sy)),
-                wl_fixed_from_double(std::max(1.0, sw)),
-                wl_fixed_from_double(std::max(1.0, sh))
-            );
+            const double sx = std::clamp((static_cast<double>(vis_l - x) / static_cast<double>(w)) * synth_w, 0.0, static_cast<double>(synth_w - 1));
+            const double sy = std::clamp((static_cast<double>(vis_t - y) / static_cast<double>(h)) * synth_h, 0.0, static_cast<double>(synth_h - 1));
+            const double sw = std::clamp((static_cast<double>(vis_w) / static_cast<double>(w)) * synth_w, 1.0, static_cast<double>(synth_w));
+            const double sh = std::clamp((static_cast<double>(vis_h) / static_cast<double>(h)) * synth_h, 1.0, static_cast<double>(synth_h));
+
+            // Clamp in wl_fixed_t units so rounding can never exceed buffer dimensions (out_of_buffer error)
+            const wl_fixed_t max_w_fx = wl_fixed_from_int(static_cast<int>(synth_w));
+            const wl_fixed_t max_h_fx = wl_fixed_from_int(static_cast<int>(synth_h));
+            const wl_fixed_t fx_x = std::clamp(wl_fixed_from_double(sx), 0, std::max(0, max_w_fx - wl_fixed_from_int(1)));
+            const wl_fixed_t fx_y = std::clamp(wl_fixed_from_double(sy), 0, std::max(0, max_h_fx - wl_fixed_from_int(1)));
+            const wl_fixed_t fx_w = std::clamp(wl_fixed_from_double(sw), wl_fixed_from_int(1), max_w_fx - fx_x);
+            const wl_fixed_t fx_h = std::clamp(wl_fixed_from_double(sh), wl_fixed_from_int(1), max_h_fx - fx_y);
+            wp_viewport_set_source(plane->viewport, fx_x, fx_y, fx_w, fx_h);
         } else {
             // Unset source crop so wp_viewport always maps the full attached buffer regardless of buffer resolution
             wp_viewport_set_source(
@@ -270,8 +285,13 @@ void wl_planes_detach_all(DcompWindow* win) {
     auto detach_vec = [](std::vector<DcompPlane*>& vec) {
         for (DcompPlane* p : vec) {
             if (!p) continue;
-            if (p->synth && p->synth->attached_plane == p) {
-                p->synth->attached_plane = nullptr;
+            if (p->synth) {
+                std::lock_guard<std::mutex> lock(p->synth->mutex);
+                if (p->synth->attached_plane == p) {
+                    p->synth->attached_plane = nullptr;
+                    p->synth->attached_surface = nullptr;
+                    p->synth->attached_visible = false;
+                }
             }
             p->synth = nullptr;
             if (p->external_child_subsurface) {
@@ -335,18 +355,10 @@ void wl_planes_composite_for_capture(
         const float bh = p->bounds_h;
         if (bw < 1.0f || bh < 1.0f) continue;
 
-        const bool has_clip = (p->clip_l != 0.0f || p->clip_t != 0.0f ||
-                               p->clip_r != 0.0f || p->clip_b != 0.0f);
-        float cl = bx;
-        float ct = by;
-        float cr = bx + bw;
-        float cb = by + bh;
-        if (has_clip) {
-            cl = std::max(cl, p->clip_l);
-            ct = std::max(ct, p->clip_t);
-            cr = std::min(cr, p->clip_r);
-            cb = std::min(cb, p->clip_b);
-        }
+        float cl = std::max(bx, p->clip_l);
+        float ct = std::max(by, p->clip_t);
+        float cr = std::min(bx + bw, p->clip_r);
+        float cb = std::min(by + bh, p->clip_b);
 
         const int32_t x0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(cl)));
         const int32_t y0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(ct)));
@@ -433,8 +445,13 @@ DCOMP_API DcompResult dcomp_plane_create(
 
 DCOMP_API void dcomp_plane_destroy(DcompPlane* plane) {
     if (!plane) return;
-    if (plane->synth && plane->synth->attached_plane == plane) {
-        plane->synth->attached_plane = nullptr;
+    if (plane->synth) {
+        std::lock_guard<std::mutex> lock(plane->synth->mutex);
+        if (plane->synth->attached_plane == plane) {
+            plane->synth->attached_plane = nullptr;
+            plane->synth->attached_surface = nullptr;
+            plane->synth->attached_visible = false;
+        }
     }
     plane->synth = nullptr;
 
@@ -469,16 +486,44 @@ DCOMP_API void dcomp_plane_destroy(DcompPlane* plane) {
 DCOMP_API DcompResult dcomp_plane_set_content_swapchain(DcompPlane* plane, uint64_t swapchain_ptr) {
     if (!plane) return DCOMP_ERR_INVALID_ARG;
 
-    if (plane->synth && plane->synth->attached_plane == plane) {
-        plane->synth->attached_plane = nullptr;
+    if (plane->synth) {
+        std::lock_guard<std::mutex> lock(plane->synth->mutex);
+        if (plane->synth->attached_plane == plane) {
+            plane->synth->attached_plane = nullptr;
+            plane->synth->attached_surface = nullptr;
+            plane->synth->attached_visible = false;
+        }
     }
     plane->synth = nullptr;
 
     if (swapchain_ptr != 0) {
-        // On Wayland, synthetic underlay swapchain_ptr is the DcompSyntheticUnderlay* pointer
-        auto* synth = u64_to_ptr<DcompSyntheticUnderlay>(swapchain_ptr);
-        plane->synth = synth;
-        synth->attached_plane = plane;
+        // Validate against live registered DcompSyntheticUnderlay instances (never cast arbitrary foreign pointers)
+        auto* candidate = u64_to_ptr<DcompSyntheticUnderlay>(swapchain_ptr);
+        {
+            std::lock_guard<std::mutex> glock(g_wl_state.mutex);
+            if (g_wl_state.active_synths.find(candidate) == g_wl_state.active_synths.end() ||
+                candidate->magic != kWlSynthMagic) {
+                return DCOMP_ERR_INVALID_ARG;
+            }
+        }
+        DcompPlane* prev_plane = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(candidate->mutex);
+            if (candidate->attached_plane && candidate->attached_plane != plane) {
+                prev_plane = candidate->attached_plane;
+            }
+            candidate->attached_plane = plane;
+            candidate->attached_surface = plane->surface;
+            candidate->attached_visible = plane->visible && plane->has_bounds;
+        }
+        if (prev_plane && prev_plane->synth == candidate) {
+            prev_plane->synth = nullptr;
+            if (prev_plane->surface) {
+                wl_surface_attach(prev_plane->surface, nullptr, 0, 0);
+                wl_surface_commit(prev_plane->surface);
+            }
+        }
+        plane->synth = candidate;
         apply_plane_geometry(plane);
     } else if (plane->surface) {
         wl_surface_attach(plane->surface, nullptr, 0, 0);
@@ -626,6 +671,10 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(
     }
 
     synth->last_bgra.resize(static_cast<size_t>(synth->width) * synth->height * 4u, 0);
+    {
+        std::lock_guard<std::mutex> glock(g_wl_state.mutex);
+        g_wl_state.active_synths.insert(synth);
+    }
     g_wl_state.live_synths.fetch_add(1, std::memory_order_relaxed);
     *out_synth = synth;
     return DCOMP_OK;
@@ -634,15 +683,22 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(
 DCOMP_API void dcomp_synth_underlay_destroy(DcompSyntheticUnderlay* synth) {
     if (!synth) return;
     {
+        std::lock_guard<std::mutex> glock(g_wl_state.mutex);
+        g_wl_state.active_synths.erase(synth);
+    }
+    {
         std::lock_guard<std::mutex> lock(synth->mutex);
         if (synth->attached_plane && synth->attached_plane->synth == synth) {
             synth->attached_plane->synth = nullptr;
-            if (synth->attached_plane->surface) {
-                wl_surface_attach(synth->attached_plane->surface, nullptr, 0, 0);
-                wl_surface_commit(synth->attached_plane->surface);
+            if (synth->attached_surface) {
+                wl_surface_attach(synth->attached_surface, nullptr, 0, 0);
+                wl_surface_commit(synth->attached_surface);
             }
         }
         synth->attached_plane = nullptr;
+        synth->attached_surface = nullptr;
+        synth->attached_visible = false;
+        synth->magic = 0;
         wl_shm_destroy_buffer(synth->buffers[0]);
         wl_shm_destroy_buffer(synth->buffers[1]);
         synth->last_bgra.clear();
@@ -705,16 +761,16 @@ DCOMP_API DcompResult dcomp_synth_underlay_render_frame(DcompSyntheticUnderlay* 
     std::memcpy(synth->last_bgra.data(), buf.data, bytes);
 
     synth->front_idx = target_idx;
-    if (synth->attached_plane && synth->attached_plane->surface && synth->attached_plane->visible) {
+    if (synth->attached_surface && synth->attached_visible) {
         buf.busy = true;
-        wl_surface_attach(synth->attached_plane->surface, buf.buffer, 0, 0);
+        wl_surface_attach(synth->attached_surface, buf.buffer, 0, 0);
         wl_surface_damage_buffer(
-            synth->attached_plane->surface,
+            synth->attached_surface,
             0, 0,
             static_cast<int32_t>(buf.width),
             static_cast<int32_t>(buf.height)
         );
-        wl_surface_commit(synth->attached_plane->surface);
+        wl_surface_commit(synth->attached_surface);
         if (synth->display) {
             wl_display_flush(synth->display);
         }

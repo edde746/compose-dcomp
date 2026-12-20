@@ -608,9 +608,10 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
         win->frame_ready.store(true, std::memory_order_release);
     }
 
-    // Snapshot FBO 0 BEFORE eglSwapBuffers when debug/capture mode is active so
+    // Snapshot FBO 0 BEFORE eglSwapBuffers when debug mode or one-shot capture is active so
     // dcomp_capture_hwnd_client_bgra reads the exact presented pixels without post-swap UB.
-    if (win->debug_layer || win->capture_armed.load(std::memory_order_relaxed)) {
+    const bool one_shot = win->capture_armed.exchange(false, std::memory_order_relaxed);
+    if (win->debug_layer || one_shot) {
         const uint32_t cw = win->width_px;
         const uint32_t ch = win->height_px;
         const uint64_t bytes64 = static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch) * 4ull;
@@ -703,21 +704,17 @@ DCOMP_API DcompResult dcomp_capture_hwnd_client_bgra(
     uint32_t* out_width,
     uint32_t* out_height
 ) {
+    std::lock_guard<std::mutex> glock(g_wl_state.mutex);
     DcompWindow* win = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_wl_state.mutex);
-        for (DcompWindow* candidate : g_wl_state.active_windows) {
-            if (candidate && (ptr_to_u64(candidate->surface) == hwnd_u64 || ptr_to_u64(candidate) == hwnd_u64)) {
-                win = candidate;
-                break;
-            }
+    for (DcompWindow* candidate : g_wl_state.active_windows) {
+        if (candidate && (ptr_to_u64(candidate->surface) == hwnd_u64 || ptr_to_u64(candidate) == hwnd_u64)) {
+            win = candidate;
+            break;
         }
     }
     if (!win || !win->egl_valid || win->width_px == 0 || win->height_px == 0) {
         return DCOMP_ERR_INVALID_ARG;
     }
-
-    win->capture_armed.store(true, std::memory_order_relaxed);
 
     std::vector<uint8_t> rgba;
     uint32_t w = 0;
@@ -732,6 +729,9 @@ DCOMP_API DcompResult dcomp_capture_hwnd_client_bgra(
     }
 
     if (rgba.empty()) {
+        // Arm a one-shot snapshot on the next present if called outside debug_layer mode;
+        // never call eglMakeCurrent from an arbitrary caller thread while the UI thread owns EGL.
+        win->capture_armed.store(true, std::memory_order_relaxed);
         w = win->width_px;
         h = win->height_px;
         const uint64_t required64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
@@ -741,8 +741,8 @@ DCOMP_API DcompResult dcomp_capture_hwnd_client_bgra(
         if (!out_bgra || cap_bytes < static_cast<uint32_t>(required64)) {
             return DCOMP_ERR_BUFFER_TOO_SMALL;
         }
-        if (!wl_egl_make_current(win)) {
-            return DCOMP_ERR_DEVICE_LOST;
+        if (eglGetCurrentContext() != win->egl_context) {
+            return DCOMP_ERR_NOT_FOUND;
         }
         rgba.resize(static_cast<size_t>(required64));
         GLint prev_pack = 4;

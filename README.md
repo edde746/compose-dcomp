@@ -3,8 +3,8 @@
 A standalone, zero-AWT native window host for **Compose Multiplatform (Skiko)** on **Windows** (**Win32 + DirectComposition + D3D12**) and **Linux Wayland** (**Wayland + EGL/GLES 3.0 + `wl_subsurface`**) targeting Java 25+ FFM.
 
 `compose-dcomp` completely eliminates `java.awt` / `javax.swing` / `java.desktop` (and X11/XWayland on Linux) by hosting Compose Multiplatform's `CanvasLayersComposeScene` directly on native compositor surfaces backed by Skiko's Ganesh GPU `DirectContext`:
-- **Windows 10/11 (`x64` / `arm64`):** `WS_EX_NOREDIRECTIONBITMAP` Win32 window + DXGI flip-model composition swapchain + DirectComposition visual tree + Skiko D3D12 (`DirectContext.makeDirect3D`).
-- **Linux Wayland (`x64` / `arm64`, Wayland-only):** `xdg-shell` + `wayland-egl` (GLES 3.0) + `wl_subsurface`/`wp_viewport` + Skiko GLES (`GLAssembledInterface` + `DirectContext.makeGLWithInterface`), running cleanly with `DISPLAY` unset.
+- **Windows 10/11 (`x64` prebuilt; `arm64` source-portable):** `WS_EX_NOREDIRECTIONBITMAP` Win32 window + DXGI flip-model composition swapchain + DirectComposition visual tree + Skiko D3D12 (`DirectContext.makeDirect3D`).
+- **Linux Wayland (`x64` prebuilt; `arm64` source-portable, Wayland-only):** `xdg-shell` + `wayland-egl` (GLES 3.0) + `wl_subsurface`/`wp_viewport` + Skiko GLES (`GLAssembledInterface` + `DirectContext.makeGLWithInterface`), running cleanly with `DISPLAY` unset.
 
 ## Key Capabilities
 
@@ -132,7 +132,7 @@ env -u DISPLAY gradle :sample:run
 ./scripts/run_harness_linux.sh linux
 ```
 
-When `:host:jar` runs after the native build, it bundles `dcomp_host.dll` or `libdcomp_host.so` into `/natives/<os>-<arch>/` and extracts it to a SHA-256 content-hashed cache directory on first run (override with `-Dcompose.dcomp.native.path=...`).
+When `:host:jar` runs after the native build, it bundles `dcomp_host.dll` or `libdcomp_host.so` into `/natives/<os>-<arch>/` and extracts it to a SHA-256 verified cache directory on first run (override with `-Dcompose.dcomp.native.path=...`). Published CI artifacts currently ship prebuilt `windows-x64` and `linux-x64` binaries; `arm64` targets can be built locally from source with `-Arch arm64` (Windows) or `./scripts/build_native_linux.sh` (Linux arm64).
 
 **Sample flags:** `--debug-layer`, `--prefer-warp` (WARP on Windows / `LIBGL_ALWAYS_SOFTWARE=1` on Linux), `--static-ui`, `--no-underlay`, `--auto-exit-frames <N>`, `--auto-exit-ms <ms>`.
 

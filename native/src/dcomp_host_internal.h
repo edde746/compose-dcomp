@@ -91,9 +91,17 @@ struct DcompGlobalState {
     std::atomic<uint64_t> plane_seq_gen{0};
 
     // Optional async D3D12 core pre-initialization state
+    std::mutex prewarm_op_mutex;
     std::mutex prewarm_mutex;
     std::thread prewarm_thread;
     std::unique_ptr<DcompPrewarmedD3D12> prewarmed;
+
+    ~DcompGlobalState() {
+        // Guard against std::terminate during DLL_PROCESS_DETACH if a caller never invoked global_shutdown
+        if (prewarm_thread.joinable()) {
+            prewarm_thread.detach();
+        }
+    }
 };
 
 extern DcompGlobalState g_state;

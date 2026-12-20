@@ -20,6 +20,7 @@ public data class DirectCompositionConfig(
     public val enableDebugLayer: Boolean = false,
     public val vsync: Boolean = true,
     public val nativeLibraryPath: Path? = null,
+    public val appId: String = "dev.composedcomp",
 ) {
     init {
         require(widthDp > 0) { "widthDp must be > 0, got $widthDp" }

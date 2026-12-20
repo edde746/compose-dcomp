@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -302,6 +303,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private val mhPlaneGetNativeVisual by lazyDowncall("dcomp_plane_get_native_visual", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
 
     private val mhSetTitle by lazyDowncall("dcomp_window_set_title", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS))
+    private val mhSetAppId by lazyDowncall("dcomp_window_set_app_id", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhSetCursor by lazyDowncall("dcomp_window_set_cursor", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhSetPlacementMode by lazyDowncall("dcomp_window_set_placement_mode", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhSetAlwaysOnTop by lazyDowncall("dcomp_window_set_always_on_top", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
@@ -424,10 +426,10 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         return quitOut.get(ValueLayout.JAVA_INT, 0L) != 0
     }
 
-    fun waitEvents(win: MemorySegment, timeoutMs: Int, waitForFrameLatency: Boolean, frameReadyOut: MemorySegment): Boolean {
+    fun waitEvents(win: MemorySegment, timeoutMs: Int, waitForFrameLatency: Boolean, frameReadyOut: MemorySegment): Int {
         val res = mhWindowWaitEvents.invokeExact(win, timeoutMs, if (waitForFrameLatency) 1 else 0, frameReadyOut) as Int
         checkOk(res, "dcomp_window_wait_events")
-        return frameReadyOut.get(ValueLayout.JAVA_INT, 0L) != 0
+        return frameReadyOut.get(ValueLayout.JAVA_INT, 0L)
     }
 
     fun getBackendType(win: MemorySegment): Int = mhGetBackendType.invokeExact(win) as Int
@@ -527,6 +529,13 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     fun setTitle(win: MemorySegment, title: String) {
         Arena.ofConfined().use { arena ->
             mhSetTitle.invokeExact(win, allocateUtf16(arena, title))
+            Unit
+        }
+    }
+
+    fun setAppId(win: MemorySegment, appId: String) {
+        Arena.ofConfined().use { arena ->
+            mhSetAppId.invokeExact(win, allocateUtf16(arena, appId))
             Unit
         }
     }
@@ -737,11 +746,11 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
             val archTag = currentArchTag()
             val resourcePath = "/natives/$archTag/$libName"
 
-            // 1. Prefer packaged classpath resource (content-hashed cache dir avoids temp-dir leaks)
+            // 1. Prefer packaged classpath resource (content-hashed cache dir with full SHA-256 verification)
             DcompNative::class.java.getResourceAsStream(resourcePath)?.use { input ->
                 val bytes = input.readAllBytes()
-                val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
-                    .joinToString("") { "%02x".format(it) }.take(16)
+                val expectedDigest = MessageDigest.getInstance("SHA-256").digest(bytes)
+                val sha = expectedDigest.joinToString("") { "%02x".format(it) }.take(16)
                 val baseCache = if (isWin) {
                     System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
                         ?.let { Path.of(it, "compose-dcomp", "natives", "$archTag-$sha") }
@@ -749,18 +758,41 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
                 } else {
                     val xdg = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }
                     val home = System.getProperty("user.home")?.takeIf { it.isNotBlank() }
+                    val user = System.getProperty("user.name", "user").replace(Regex("[^A-Za-z0-9._-]"), "_")
                     when {
                         xdg != null -> Path.of(xdg, "compose-dcomp", "natives", "$archTag-$sha")
                         home != null -> Path.of(home, ".cache", "compose-dcomp", "natives", "$archTag-$sha")
-                        else -> Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives", "$archTag-$sha")
+                        else -> Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-natives-$user", "$archTag-$sha")
                     }
                 }
-                Files.createDirectories(baseCache)
+                if (!isWin) {
+                    val ownerDirAttr = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+                    try {
+                        Files.createDirectories(baseCache, ownerDirAttr)
+                        Files.setPosixFilePermissions(baseCache, PosixFilePermissions.fromString("rwx------"))
+                    } catch (_: UnsupportedOperationException) {
+                        Files.createDirectories(baseCache)
+                    }
+                } else {
+                    Files.createDirectories(baseCache)
+                }
                 val out = baseCache.resolve(libName)
-                if (!Files.isRegularFile(out) || Files.size(out) != bytes.size.toLong()) {
+                val cachedValid = Files.isRegularFile(out) &&
+                    Files.size(out) == bytes.size.toLong() &&
+                    MessageDigest.isEqual(
+                        MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(out)),
+                        expectedDigest,
+                    )
+                if (!cachedValid) {
                     val tmp = Files.createTempFile(baseCache, "dcomp_host_", ".tmp")
                     try {
                         Files.write(tmp, bytes)
+                        if (!isWin) {
+                            try {
+                                Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rwx------"))
+                            } catch (_: UnsupportedOperationException) {
+                            }
+                        }
                         Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING)
                     } finally {
                         Files.deleteIfExists(tmp)

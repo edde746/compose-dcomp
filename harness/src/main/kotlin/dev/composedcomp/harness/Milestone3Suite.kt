@@ -1447,7 +1447,79 @@ private fun runM3PlezyFeaturesVerification() {
         oversized.width > workW && oversized.height > workH &&
         oversized.mode == WindowPlacementMode.Normal
 
-    // 11. Nested show/hide/close regression: start hidden, show in onReady, hide (and in the second
+    // 11. Startup / first-frame callback throws: must NOT log & hang a hidden Win32 window;
+    //     must skip onReady (on startup show), close/tear down cleanly, and surface the error.
+    //     Running this BEFORE step 12 also proves activeHostWindowGate was released and zero
+    //     DXGI/D3D12 objects leaked in the process after failed-startup teardown.
+    val startupBoom = IllegalStateException("M3_STARTUP_FRAME0_BOOM")
+    val startupOnReadyCalled = AtomicBoolean(false)
+    val startupHandlerCalled = AtomicBoolean(false)
+    var startupCaught: Throwable? = null
+    try {
+        val st = DirectCompositionWindowState(initialTitle = "compose-dcomp M3-6 Startup Frame0 Throw")
+        runDirectCompositionWindow(
+            state = st,
+            config = DirectCompositionConfig(
+                title = st.title,
+                widthDp = 420,
+                heightDp = 280,
+                visibleOnStart = true,
+                enableDebugLayer = true,
+                vsync = true,
+            ),
+            exceptionHandler = DirectCompositionExceptionHandler { startupHandlerCalled.set(true) },
+            onFramePresented = { throw startupBoom },
+            onReady = { startupOnReadyCalled.set(true) },
+        ) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF221A33)))
+        }
+    } catch (t: Throwable) {
+        startupCaught = t
+    }
+    val startupThrowOk = (startupCaught === startupBoom) && !startupOnReadyCalled.get() && !startupHandlerCalled.get()
+
+    val firstShowBoom = IllegalStateException("M3_FIRST_SHOW_FRAME0_BOOM")
+    val firstShowAfterSetReached = AtomicBoolean(false)
+    val firstShowHandlerCalled = AtomicBoolean(false)
+    val firstShowHwndVisible = AtomicBoolean(true)
+    var firstShowCaught: Throwable? = null
+    try {
+        val st = DirectCompositionWindowState(initialTitle = "compose-dcomp M3-6 FirstShow Frame0 Throw")
+        val hwndRef = AtomicLong(0L)
+        runDirectCompositionWindow(
+            state = st,
+            config = DirectCompositionConfig(
+                title = st.title,
+                widthDp = 420,
+                heightDp = 280,
+                visibleOnStart = false,
+                enableDebugLayer = true,
+                vsync = true,
+            ),
+            exceptionHandler = DirectCompositionExceptionHandler { firstShowHandlerCalled.set(true) },
+            onFramePresented = {
+                val h = hwndRef.get()
+                firstShowHwndVisible.set(if (h != 0L) Win32TestBridge.isWindowVisible(h) else false)
+                throw firstShowBoom
+            },
+            onReady = { scope ->
+                hwndRef.set(scope.hwnd)
+                st.isVisible = true
+                firstShowAfterSetReached.set(true)
+            },
+        ) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF221A33)))
+        }
+    } catch (t: Throwable) {
+        firstShowCaught = t
+    }
+    val firstShowThrowOk = (firstShowCaught === firstShowBoom) &&
+        !firstShowAfterSetReached.get() &&
+        !firstShowHandlerCalled.get() &&
+        !firstShowHwndVisible.get()
+    val startupFailureOk = startupThrowOk && firstShowThrowOk
+
+    // 12. Nested show/hide/close regression: start hidden, show in onReady, hide (and in the second
     //     run also close) in the first onFramePresented -> HWND must NEVER become visible.
     fun runNestedVisibilityCase(closeInCallback: Boolean): Triple<Boolean, Int, Int> {
         val hwndRef = AtomicLong(0L)
@@ -1513,6 +1585,7 @@ private fun runM3PlezyFeaturesVerification() {
             "win32Visible=(hidden=${hiddenWin32Visible.get()}, shown=${shownWin32Visible.get()}, postShowDelta=${postShowPresentDelta.get()}), " +
             "ime=(${imeWin32Summary.get()}, ok=${imeWin32Ok.get()}), " +
             "maxStart=(first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()}, syncResizes=${maxRes.syncResizeCount}), " +
+            "startupFail=(startup=$startupThrowOk, firstShow=$firstShowThrowOk, ok=$startupFailureOk), " +
             "nestedHideClose=(hideOnly=$nestedHideOnlyOk, hideAndClose=$nestedHideAndCloseOk, ok=$nestedHideCloseOk), " +
             "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount + oversizedRes.debugErrorCount + nestedDebugErrors}, " +
             "liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount + oversizedRes.liveObjectCount + nestedLiveObjects}"
@@ -1559,6 +1632,11 @@ private fun runM3PlezyFeaturesVerification() {
     }
     check(maxIsZoomed.get() && maxFirstFrameSize.get() == maxFinalSize.get() && maxRes.syncResizeCount == 0L && maxNormalSavedOk.get()) {
         "M3-6 failed: pre-show Maximized startup rendered at wrong size or resized after show (first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, syncResizes=${maxRes.syncResizeCount}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()})"
+    }
+    check(startupFailureOk) {
+        "M3-6 failed: first-frame failure did not close/teardown and propagate cleanly " +
+            "(startup=$startupThrowOk caught=$startupCaught onReady=${startupOnReadyCalled.get()} handler=${startupHandlerCalled.get()}, " +
+            "firstShow=$firstShowThrowOk caught=$firstShowCaught afterSet=${firstShowAfterSetReached.get()} hwndVis=${firstShowHwndVisible.get()} handler=${firstShowHandlerCalled.get()})"
     }
     check(nestedHideCloseOk) {
         "M3-6 failed: nested start-hidden -> show-in-onReady -> hide/close-in-first-onFramePresented showed the window " +

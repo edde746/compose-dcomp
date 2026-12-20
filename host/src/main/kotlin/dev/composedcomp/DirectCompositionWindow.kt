@@ -61,6 +61,7 @@ import dev.composedcomp.internal.UiWindowMutationQueue
 import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
+import dev.composedcomp.internal.WindowVisibilityCoordinator
 import dev.composedcomp.shims.Win32ClipText
 import dev.composedcomp.shims.Win32PointerIcon
 import dev.composedcomp.shims.Win32RuntimeHooks
@@ -76,6 +77,7 @@ import java.net.URISyntaxException
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -414,12 +416,11 @@ public fun runDirectCompositionWindow(
 
     val running = AtomicBoolean(true)
     val shouldClose = AtomicBoolean(false)
+    val fatalError = AtomicReference<Throwable?>(null)
     val dirtyCompose = AtomicBoolean(true)
     val dirtyVisuals = AtomicBoolean(true)
     val isMinimized = AtomicBoolean(false)
     val isVisible = AtomicBoolean(false)
-    val requestedVisible = AtomicBoolean(false)
-    val hideRequestSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     var frameSlotAcquired = false
     var frameWaitStartNanos = 0L
@@ -429,6 +430,7 @@ public fun runDirectCompositionWindow(
     var inSyncResize = false
     var inModalSizeMove = false
     var sceneDispatchDepth = 0
+    var nativeCallbackDepth = 0
     var inFlushSafeWork = false
     var pendingResize: Triple<Int, Int, Float>? = null
     var mouseEntered = false
@@ -471,10 +473,12 @@ public fun runDirectCompositionWindow(
     var hooksInstalled = false
 
     val safeHandleException: (Throwable) -> Unit = { throwable ->
-        try {
-            exceptionHandler.onException(throwable)
-        } catch (nested: Throwable) {
-            System.err.println("[compose-dcomp] Exception inside exceptionHandler: ${nested.stackTraceToString()}")
+        if (fatalError.get() !== throwable) {
+            try {
+                exceptionHandler.onException(throwable)
+            } catch (nested: Throwable) {
+                System.err.println("[compose-dcomp] Exception inside exceptionHandler: ${nested.stackTraceToString()}")
+            }
         }
     }
 
@@ -560,7 +564,19 @@ public fun runDirectCompositionWindow(
             },
             isUnsafeNow = { inRenderFrame || inSyncResize || sceneDispatchDepth > 0 },
             isClosed = { !running.get() || shouldClose.get() || !handleAlive.get() },
-            onException = safeHandleException,
+            onException = { t ->
+                if (fatalError.get() != null) {
+                    if (nativeCallbackDepth == 0) {
+                        throw t
+                    }
+                } else {
+                    safeHandleException(t)
+                }
+            },
+        )
+        val visibilityCoordinator = WindowVisibilityCoordinator(
+            queue = mutationQueue,
+            isClosed = { !running.get() || shouldClose.get() || !handleAlive.get() },
         )
 
         val isLinuxHost = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("linux")
@@ -1356,94 +1372,94 @@ public fun runDirectCompositionWindow(
                 check(res == DcompAbi.OK) { "dcomp_window_set_bounds_px failed: ${DcompAbi.resultName(res)}" }
             }
         }
-        fun canShowOrActivateNow(expectedHideSeq: Long): Boolean =
-            !shouldClose.get() &&
-                handleAlive.get() &&
-                requestedVisible.get() &&
-                hideRequestSeq.get() == expectedHideSeq
+        fun failWindow(throwable: Throwable) {
+            fatalError.compareAndSet(null, throwable)
+            shouldClose.set(true)
+            pendingResize = null
+            mutationQueue.clear()
+            safeWakeWindow()
+        }
 
-        fun applyVisibleState(wantVisible: Boolean, expectedHideSeq: Long) {
-            if (shouldClose.get() || !handleAlive.get()) return
-            if (!wantVisible) {
-                if (requestedVisible.get() && !isVisible.get()) return
-                isVisible.set(false)
-                isMinimized.set(false)
-                state.updateVisibleFromHost(false)
-                loadedNative.showWindow(wh, false)
-                return
-            }
-            if (!canShowOrActivateNow(expectedHideSeq) || isVisible.get()) return
-            if (isWaylandBackend) {
-                isVisible.set(true)
-                state.updateVisibleFromHost(true)
-                loadedNative.showWindow(wh, true)
-                when (state.placementMode) {
-                    WindowPlacementMode.Maximized -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
-                    WindowPlacementMode.Fullscreen -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_FULLSCREEN)
-                    WindowPlacementMode.Minimized, WindowPlacementMode.Normal -> {}
+        fun applyVisibleState(wantVisible: Boolean, expectedGeneration: Long) {
+            if (!visibilityCoordinator.isCurrent(wantVisible, expectedGeneration)) return
+            try {
+                if (!wantVisible) {
+                    isVisible.set(false)
+                    isMinimized.set(false)
+                    state.updateVisibleFromHost(false)
+                    loadedNative.showWindow(wh, false)
+                    return
                 }
-                frameSlotAcquired = false
-                frameWaitStartNanos = 0L
-                dirtyCompose.set(true)
-                // Always map the first buffer BEFORE requesting Wayland minimization so the compositor
-                // registers and can reactivate the toplevel. On remap after hide, wait asynchronously
-                // in the main loop until xdg_surface.configure arrives; setPlacementMode(Minimized)
-                // latches pending_minimize_after_map in native when unmapped.
-                if (loadedNative.isConfigured(wh)) {
-                    renderComposeFrame(syncInterval = 0)
+                if (isVisible.get()) {
+                    state.updateVisibleFromHost(true)
+                    return
                 }
-                // Recheck after Frame 0 callbacks (which may have requested hide or close)
-                if (!canShowOrActivateNow(expectedHideSeq)) {
-                    if (isVisible.get() && !shouldClose.get() && handleAlive.get() && !requestedVisible.get()) {
-                        isVisible.set(false)
-                        isMinimized.set(false)
-                        state.updateVisibleFromHost(false)
-                        loadedNative.showWindow(wh, false)
+                if (isWaylandBackend) {
+                    isVisible.set(true)
+                    state.updateVisibleFromHost(true)
+                    loadedNative.showWindow(wh, true)
+                    when (state.placementMode) {
+                        WindowPlacementMode.Maximized -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
+                        WindowPlacementMode.Fullscreen -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_FULLSCREEN)
+                        WindowPlacementMode.Minimized, WindowPlacementMode.Normal -> {}
                     }
-                    return
+                    frameSlotAcquired = false
+                    frameWaitStartNanos = 0L
+                    dirtyCompose.set(true)
+                    // Always map the first buffer BEFORE requesting Wayland minimization so the compositor
+                    // registers and can reactivate the toplevel. On remap after hide, wait asynchronously
+                    // in the main loop until xdg_surface.configure arrives; setPlacementMode(Minimized)
+                    // latches pending_minimize_after_map in native when unmapped.
+                    if (loadedNative.isConfigured(wh)) {
+                        renderComposeFrame(syncInterval = 0)
+                    }
+                    // Recheck after Frame 0 callbacks (which may have requested hide or close).
+                    // Any non-closing hide was atomically enqueued behind this show and runs next
+                    // in the same drain loop to unmap cleanly.
+                    if (!visibilityCoordinator.isCurrent(wantVisible = true, expectedGeneration = expectedGeneration)) {
+                        return
+                    }
+                    if (state.placementMode == WindowPlacementMode.Minimized) {
+                        loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
+                    }
+                } else {
+                    // Establish final hidden geometry (including fullscreen and maximized client size)
+                    // BEFORE rendering Frame 0 so the first visible frame never flashes at normal size.
+                    loadedNative.setPlacementMode(wh, placementModeToNative(state.placementMode))
+                    if (composePresentCount == 0L || dirtyCompose.get()) {
+                        renderComposeFrame(syncInterval = 0)
+                    }
+                    // Recheck close and latest requested visibility before actually showing the HWND
+                    if (!visibilityCoordinator.isCurrent(wantVisible = true, expectedGeneration = expectedGeneration)) {
+                        return
+                    }
+                    isVisible.set(true)
+                    state.updateVisibleFromHost(true)
+                    loadedNative.showWindow(wh, true)
                 }
-                if (state.placementMode == WindowPlacementMode.Minimized) {
-                    loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
-                }
-            } else {
-                // Establish final hidden geometry (including fullscreen and maximized client size)
-                // BEFORE rendering Frame 0 so the first visible frame never flashes at normal size.
-                loadedNative.setPlacementMode(wh, placementModeToNative(state.placementMode))
-                if (composePresentCount == 0L || dirtyCompose.get()) {
-                    renderComposeFrame(syncInterval = 0)
-                }
-                // Recheck close and latest requested visibility before actually showing the HWND
-                if (!canShowOrActivateNow(expectedHideSeq)) {
-                    return
-                }
-                isVisible.set(true)
-                state.updateVisibleFromHost(true)
-                loadedNative.showWindow(wh, true)
+            } catch (t: Throwable) {
+                failWindow(t)
+                throw t
             }
         }
 
         state.onVisibleChanged = { wantVisible ->
-            val hideGen = if (wantVisible) {
-                requestedVisible.set(true)
-                hideRequestSeq.get()
-            } else {
-                requestedVisible.set(false)
-                hideRequestSeq.incrementAndGet()
-            }
-            runWindowMutationSafe(deferIfInFrame = true) {
-                applyVisibleState(wantVisible, hideGen)
-            }
+            visibilityCoordinator.requestVisible(wantVisible, ::applyVisibleState)
         }
         state.onBringToFront = { token ->
-            requestedVisible.set(true)
-            val hideGen = hideRequestSeq.get()
-            runWindowMutationSafe(deferIfInFrame = true) {
-                if (!canShowOrActivateNow(hideGen)) return@runWindowMutationSafe
-                if (!isVisible.get()) {
-                    applyVisibleState(true, hideGen)
+            visibilityCoordinator.requestBringToFront(token) { tok, expectedGen ->
+                if (!visibilityCoordinator.isCurrent(wantVisible = true, expectedGeneration = expectedGen)) {
+                    return@requestBringToFront
                 }
-                if (!canShowOrActivateNow(hideGen)) return@runWindowMutationSafe
-                loadedNative.bringToFront(wh, token)
+                if (!isVisible.get()) {
+                    applyVisibleState(true, expectedGen)
+                } else {
+                    state.updateVisibleFromHost(true)
+                }
+                if (!visibilityCoordinator.isCurrent(wantVisible = true, expectedGeneration = expectedGen)) {
+                    return@requestBringToFront
+                }
+                loadedNative.bringToFront(wh, tok)
             }
         }
 
@@ -1629,8 +1645,28 @@ public fun runDirectCompositionWindow(
                 get() = handleLock.read { if (handleAlive.get()) host.d3d12CommandQueuePtr else 0L }
         }
 
-        loadedNative.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)
+        loadedNative.setCallbacks(
+            cbArena,
+            wh,
+            onEvent = { ev ->
+                nativeCallbackDepth++
+                try {
+                    handleNativeEvent(ev)
+                } finally {
+                    nativeCallbackDepth--
+                }
+            },
+            onSyncResize = { w, h, dpi ->
+                nativeCallbackDepth++
+                try {
+                    applySyncResize(w, h, dpi)
+                } finally {
+                    nativeCallbackDepth--
+                }
+            },
+        )
         loadedNative.setImeCallback(cbArena, wh) { update ->
+            nativeCallbackDepth++
             sceneDispatchDepth++
             try {
                 imeController.onNativeImeUpdate(update)
@@ -1641,6 +1677,7 @@ public fun runDirectCompositionWindow(
                 if (sceneDispatchDepth == 0) {
                     flushSafeDeferredWork()
                 }
+                nativeCallbackDepth--
             }
         }
 
@@ -1659,15 +1696,13 @@ public fun runDirectCompositionWindow(
         }
 
         if (config.visibleOnStart) {
-            requestedVisible.set(true)
-            val hideGen = hideRequestSeq.get()
-            runWindowMutationSafe(deferIfInFrame = true) {
-                applyVisibleState(true, hideGen)
-            }
+            visibilityCoordinator.requestVisible(true, ::applyVisibleState)
         }
+        fatalError.get()?.let { throw it }
         if (!shouldClose.get()) {
             onReady?.invoke(scope)
         }
+        fatalError.get()?.let { throw it }
 
         // Main native frame loop (Win32 + DirectComposition / Linux Wayland + EGL)
         var drainedBeforeFrame = false
@@ -1744,6 +1779,7 @@ public fun runDirectCompositionWindow(
                 loadedNative.waitEvents(wh, waitMs, waitForFrameLatency = false, frameReadyOut)
             }
         }
+        fatalError.get()?.let { throw it }
     } finally {
         running.set(false)
         pendingResize = null

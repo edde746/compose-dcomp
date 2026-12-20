@@ -6,6 +6,9 @@ package dev.composedcomp.internal
  * Guarantees:
  * - Every mutation (off-UI-thread, deferred, and inline UI-thread) appends under one lock in
  *   exact submission order, so cross-thread and UI-thread work never reorder.
+ * - [submit] with a `beforeEnqueue` hook executes state/generation updates and appends the
+ *   resulting queue entry inside the same critical section, so concurrent producers cannot
+ *   observe a state/generation transition out of order with its queued action.
  * - All executions run through a single non-reentrant drain (`draining = true`). A mutation
  *   submitted while another mutation is actively executing (e.g. `isVisible = false` inside an
  *   `onFramePresented` callback fired during `applyVisibleState(true)`) is queued behind the
@@ -40,10 +43,28 @@ internal class UiWindowMutationQueue(
         }
     }
 
-    fun submit(deferIfUnsafe: Boolean = false, action: () -> Unit) {
+    fun submit(deferIfUnsafe: Boolean = false, action: () -> Unit): Boolean =
+        submit(
+            deferIfUnsafe = deferIfUnsafe,
+            beforeEnqueue = {},
+            action = { action() },
+        )
+
+    /**
+     * Atomically executes [beforeEnqueue] and appends [action] to the FIFO queue under the
+     * queue's monitor, guaranteeing strict cross-thread ordering between state/generation
+     * publication and queue placement.
+     *
+     * Returns `true` if the mutation was accepted, or `false` if the window is already closed.
+     */
+    fun <T> submit(
+        deferIfUnsafe: Boolean = false,
+        beforeEnqueue: () -> T,
+        action: (T) -> Unit,
+    ): Boolean {
         if (isClosed()) {
             clear()
-            return
+            return false
         }
         val onUi = isOnUiThread()
         var needPostDrain = false
@@ -52,9 +73,10 @@ internal class UiWindowMutationQueue(
             if (isClosed()) {
                 pending.clear()
                 drainPosted = false
-                return
+                return false
             }
-            pending.addLast(QueuedMutation(deferIfUnsafe = deferIfUnsafe, action = action))
+            val token = beforeEnqueue()
+            pending.addLast(QueuedMutation(deferIfUnsafe = deferIfUnsafe) { action(token) })
             if (onUi) {
                 val head = pending.first()
                 canStartDrain = !draining && !(head.deferIfUnsafe && isUnsafeNow())
@@ -73,6 +95,7 @@ internal class UiWindowMutationQueue(
         } else if (canStartDrain) {
             flushIfSafe()
         }
+        return true
     }
 
     fun flushIfSafe(): Boolean {
@@ -109,10 +132,10 @@ internal class UiWindowMutationQueue(
                         onException(t)
                     }
                 }
+            } finally {
                 if (isClosed()) {
                     clear()
                 }
-            } finally {
                 draining = false
             }
             val moreReady = synchronized(pending) {

@@ -187,11 +187,10 @@ public class DirectCompositionWindowState(
     public var isVisible: Boolean
         get() = visibleState
         set(value) {
-            val changed = visibleState != value
-            visibleState = value
-            if (changed || !value) {
-                onVisibleChanged?.invoke(value)
+            if (visibleState != value) {
+                visibleState = value
             }
+            onVisibleChanged?.invoke(value)
         }
 
     /**
@@ -324,7 +323,9 @@ public class DirectCompositionWindowState(
     }
 
     internal fun updateVisibleFromHost(visible: Boolean) {
-        visibleState = visible
+        if (visibleState != visible) {
+            visibleState = visible
+        }
     }
 
     internal fun updateSystemTheme(theme: WindowSystemTheme) {

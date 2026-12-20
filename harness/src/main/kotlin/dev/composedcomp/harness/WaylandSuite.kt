@@ -1625,8 +1625,43 @@ private fun runL3PlezyFeaturesVerification() {
         }
     }
 
-    // 7. Nested show/hide/close regression on Wayland: start hidden, show in onReady, hide and close
-    //    in the first onFramePresented callback -> state stays hidden and teardown is clean with 0 leaks.
+    // 7a. Startup first-frame callback throws on Wayland: must skip onReady, close/tear down cleanly,
+    //     and surface the error without swallowing it into exceptionHandler.
+    val wlStartupBoom = IllegalStateException("L3_STARTUP_FRAME0_BOOM")
+    val wlStartupOnReadyCalled = AtomicBoolean(false)
+    val wlStartupHandlerCalled = AtomicBoolean(false)
+    var wlStartupCaught: Throwable? = null
+    try {
+        val st = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Startup Frame0 Throw")
+        runDirectCompositionWindow(
+            state = st,
+            config = DirectCompositionConfig(
+                title = st.title,
+                widthDp = 420,
+                heightDp = 280,
+                visibleOnStart = true,
+                enableDebugLayer = true,
+                vsync = true,
+            ),
+            exceptionHandler = DirectCompositionExceptionHandler { wlStartupHandlerCalled.set(true) },
+            onFramePresented = { throw wlStartupBoom },
+            onReady = { wlStartupOnReadyCalled.set(true) },
+        ) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF221A33)))
+        }
+    } catch (t: Throwable) {
+        wlStartupCaught = t
+    }
+    val wlStartupThrowOk = (wlStartupCaught === wlStartupBoom) &&
+        !wlStartupOnReadyCalled.get() &&
+        !wlStartupHandlerCalled.get()
+
+    // 7b. Nested show/hide/close AND hide-only unmap/remap regressions on Wayland:
+    //     Case 1: start hidden, show in onReady, hide and close in first onFramePresented.
+    //     Case 2: start hidden, show in onReady, hide-only in first onFramePresented -> verify
+    //             state==false and surface actually unmapped (remap isVisible=true waits async on
+    //             compositor xdg_surface.configure instead of drawing synchronously) -> Frame 2
+    //             presents after real configure -> close cleanly with 0 leaks.
     val wlNestedFrameSeen = AtomicBoolean(false)
     val wlNestedVisibleAfterShow = AtomicBoolean(true)
     val wlNestedState = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Nested Show/Hide/Close")
@@ -1653,10 +1688,54 @@ private fun runL3PlezyFeaturesVerification() {
     ) {
         Box(Modifier.fillMaxSize().background(Color(0xFF1A2233)))
     }
-    val wlNestedOk = wlNestedFrameSeen.get() &&
+    val wlNestedCloseOk = wlNestedFrameSeen.get() &&
         !wlNestedVisibleAfterShow.get() &&
         wlNestedRes.debugErrorCount == 0 &&
         wlNestedRes.liveObjectCount == 0
+
+    val wlHideOnlyVisibleAfterShow = AtomicBoolean(true)
+    val wlHideOnlyPresentsAfterHide = AtomicLong(-1L)
+    val wlHideOnlyPresentsSyncAfterRemap = AtomicLong(-1L)
+    val wlHideOnlyRemapFrameSeen = AtomicBoolean(false)
+    val wlHideOnlyState = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Nested Hide-Only Unmap/Remap")
+    val wlHideOnlyRes = runDirectCompositionWindow(
+        state = wlHideOnlyState,
+        config = DirectCompositionConfig(
+            title = wlHideOnlyState.title,
+            widthDp = 420,
+            heightDp = 280,
+            visibleOnStart = false,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onFramePresented = { telemetry ->
+            if (telemetry.composePresentCount == 1L) {
+                wlHideOnlyState.isVisible = false
+            } else if (telemetry.composePresentCount >= 2L) {
+                wlHideOnlyRemapFrameSeen.set(true)
+                wlHideOnlyState.close()
+            }
+        },
+        onReady = {
+            wlHideOnlyState.isVisible = true
+            wlHideOnlyVisibleAfterShow.set(wlHideOnlyState.isVisible)
+            wlHideOnlyPresentsAfterHide.set(wlHideOnlyState.composePresentCount)
+            // Remap: if hide truly unmapped the surface (configured=false, awaiting_remap_configure=true),
+            // this must NOT synchronously draw Frame 2; Frame 2 arrives asynchronously after compositor configure.
+            wlHideOnlyState.isVisible = true
+            wlHideOnlyPresentsSyncAfterRemap.set(wlHideOnlyState.composePresentCount)
+        },
+    ) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF1A2233)))
+    }
+    val wlHideOnlyRemapOk = !wlHideOnlyVisibleAfterShow.get() &&
+        wlHideOnlyPresentsAfterHide.get() == 1L &&
+        wlHideOnlyPresentsSyncAfterRemap.get() == 1L &&
+        wlHideOnlyRemapFrameSeen.get() &&
+        wlHideOnlyRes.composePresentCount >= 2L &&
+        wlHideOnlyRes.debugErrorCount == 0 &&
+        wlHideOnlyRes.liveObjectCount == 0
+    val wlNestedOk = wlNestedCloseOk && wlHideOnlyRemapOk
 
     val appearance = checkNotNull(observedAppearance.get()) { "L3-3 failed: composition never recorded appearance" }
     val autoCsdLayoutOk = if (autoUsesCsd.get()) {
@@ -1674,8 +1753,9 @@ private fun runL3PlezyFeaturesVerification() {
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
             "postRemapDelta=${postRemapPresentDelta.get()}, wlImeOk=${wlImeFieldOk.get()}, " +
             "minCycle=(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()}, minPresents=${minRes.composePresentCount}), " +
-            "nestedHideClose=(seen=${wlNestedFrameSeen.get()}, stateAfter=${wlNestedVisibleAfterShow.get()}, ok=$wlNestedOk), " +
-            "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount + wlNestedRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount + wlNestedRes.liveObjectCount}"
+            "startupFail=$wlStartupThrowOk, " +
+            "nestedHideClose=(closeOk=$wlNestedCloseOk, hideOnlyRemapOk=$wlHideOnlyRemapOk, syncAfterRemap=${wlHideOnlyPresentsSyncAfterRemap.get()}, finalPresents=${wlHideOnlyRes.composePresentCount}, ok=$wlNestedOk), " +
+            "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount + wlNestedRes.debugErrorCount + wlHideOnlyRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount + wlNestedRes.liveObjectCount + wlHideOnlyRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("early-1", "early-2")) {
         "L3-3 failed: pre-window Dispatchers.Main did not flush FIFO onto UI thread ($preWindowOrder, tid=${preWindowThreadId.get()} vs $uiThreadId)"
@@ -1714,15 +1794,20 @@ private fun runL3PlezyFeaturesVerification() {
         "L3-3 failed: Wayland advisory minimize -> Normal -> activate -> present cycle failed " +
             "(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()})"
     }
+    check(wlStartupThrowOk) {
+        "L3-3 failed: startup Frame 0 callback throw did not skip onReady and propagate cleanly " +
+            "(caught=$wlStartupCaught, onReady=${wlStartupOnReadyCalled.get()}, handler=${wlStartupHandlerCalled.get()})"
+    }
     check(wlNestedOk) {
-        "L3-3 failed: nested start-hidden -> show-in-onReady -> hide+close-in-first-onFramePresented failed " +
-            "(seen=${wlNestedFrameSeen.get()}, stateAfter=${wlNestedVisibleAfterShow.get()})"
+        "L3-3 failed: nested show/hide/close or hide-only unmap/remap failed " +
+            "(closeOk=$wlNestedCloseOk, hideOnlyRemapOk=$wlHideOnlyRemapOk, visAfterHide=${wlHideOnlyVisibleAfterShow.get()}, " +
+            "afterHide=${wlHideOnlyPresentsAfterHide.get()}, syncAfterRemap=${wlHideOnlyPresentsSyncAfterRemap.get()}, final=${wlHideOnlyRes.composePresentCount})"
     }
-    check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0 && wlNestedRes.debugErrorCount == 0) {
-        "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}/${wlNestedRes.debugErrorCount}"
+    check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0 && wlNestedRes.debugErrorCount == 0 && wlHideOnlyRes.debugErrorCount == 0) {
+        "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}/${wlNestedRes.debugErrorCount}/${wlHideOnlyRes.debugErrorCount}"
     }
-    check(runRes.liveObjectCount == 0 && minRes.liveObjectCount == 0 && wlNestedRes.liveObjectCount == 0) {
-        "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}/${wlNestedRes.liveObjectCount}"
+    check(runRes.liveObjectCount == 0 && minRes.liveObjectCount == 0 && wlNestedRes.liveObjectCount == 0 && wlHideOnlyRes.liveObjectCount == 0) {
+        "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}/${wlNestedRes.liveObjectCount}/${wlHideOnlyRes.liveObjectCount}"
     }
     println("  PASS: All Wayland Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

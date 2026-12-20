@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dcomp_host.h"
+#include "wl_keymap.h"
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -194,7 +195,8 @@ struct DcompWindow {
     wl_surface* cursor_surface{nullptr};
     uint32_t pointer_enter_serial{0};
     uint32_t last_input_serial{0};
-    uint32_t last_button_serial{0};
+    uint32_t active_pointer_press_serial{0};
+    uint32_t active_touch_press_serial{0};
 
     // XKB keyboard & dead-key compose state
     xkb_context* xkb_ctx{nullptr};
@@ -202,6 +204,7 @@ struct DcompWindow {
     xkb_state* xkb_st{nullptr};
     xkb_compose_table* xkb_compose_tbl{nullptr};
     xkb_compose_state* xkb_compose_st{nullptr};
+    std::unordered_map<uint32_t, WlPressedKey> pressed_keys;
     int32_t repeat_rate{25};
     int32_t repeat_delay_ms{400};
     uint32_t repeat_key{0};
@@ -231,12 +234,18 @@ struct DcompWindow {
     float dpi_scale{1.0f};
     bool has_fractional_scale{false};
     bool configured{false};
+    bool awaiting_remap_configure{false};
     bool visible{false};
     bool mapped{false};
     bool was_ever_mapped{false};
     bool resizable{true};
     bool decorated{true};
     int32_t decoration_mode{DCOMP_DECORATION_NONE};
+    int32_t pending_decoration_mode{DCOMP_DECORATION_NONE};
+    bool has_pending_decoration{false};
+    bool requested_maximized{false};
+    bool requested_fullscreen{false};
+    std::string startup_activation_token;
     bool debug_layer{false};
     bool debug_layer_active{false};
     bool prefer_software{false};
@@ -316,6 +325,7 @@ bool wl_egl_make_current(DcompWindow* win);
 void wl_egl_arm_frame_callback(DcompWindow* win);
 void wl_window_update_cursor(DcompWindow* win);
 void wl_portal_init(DcompWindow* win);
+void wl_portal_retire(DcompWindow* win);
 void wl_portal_destroy(DcompWindow* win);
 int wl_portal_get_fd(DcompWindow* win);
 void wl_portal_dispatch(DcompWindow* win);

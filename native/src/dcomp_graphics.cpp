@@ -24,8 +24,9 @@ static_assert(offsetof(DcompEvent, f3) == 44);
 static_assert(offsetof(DcompEvent, timestamp_ms) == 48);
 static_assert(offsetof(DcompEvent, reserved) == 56);
 
-static_assert(sizeof(DcompWindowConfig) == 56, "DcompWindowConfig must be 56 bytes on 64-bit Windows");
+static_assert(sizeof(DcompWindowConfig) == 64, "DcompWindowConfig must be 64 bytes on 64-bit Windows");
 static_assert(offsetof(DcompWindowConfig, title_utf16) == 48);
+static_assert(offsetof(DcompWindowConfig, initial_placement) == 56);
 
 static_assert(sizeof(DcompD3D12Handles) == 56, "DcompD3D12Handles must be 56 bytes");
 static_assert(offsetof(DcompD3D12Handles, dpi_scale) == 24);
@@ -392,6 +393,8 @@ DcompResult dcomp_graphics_init(DcompWindow* win) {
         dcomp_graphics_destroy(win);
         return DCOMP_ERR_DXGI;
     }
+    win->swapchain_width_px = sc_desc.Width;
+    win->swapchain_height_px = sc_desc.Height;
 
     hr = win->swap_chain->SetMaximumFrameLatency(kMaxFrameLatency);
     if (FAILED(hr)) {
@@ -509,6 +512,8 @@ void dcomp_graphics_destroy(DcompWindow* win) {
     }
     dcomp_graphics_release_backbuffers(win);
     win->swap_chain.Reset();
+    win->swapchain_width_px = 0;
+    win->swapchain_height_px = 0;
 
     // 5. Release fence and command queue
     win->fence.Reset();
@@ -782,8 +787,8 @@ DCOMP_API DcompResult dcomp_window_get_d3d12_handles(DcompWindow* win, DcompD3D1
     out_handles->buffer_count = kSwapChainBufferCount;
     out_handles->dxgi_format = static_cast<uint32_t>(DXGI_FORMAT_B8G8R8A8_UNORM);
     out_handles->is_warp = win->is_warp ? 1u : 0u;
-    out_handles->width_px = win->width_px;
-    out_handles->height_px = win->height_px;
+    out_handles->width_px = (win->swapchain_width_px > 0) ? win->swapchain_width_px : win->width_px;
+    out_handles->height_px = (win->swapchain_height_px > 0) ? win->swapchain_height_px : win->height_px;
     out_handles->dpi_scale = win->dpi_scale;
     out_handles->reserved = 0;
     out_handles->adapter_ptr = ptr_to_u64(win->adapter.Get());
@@ -896,6 +901,8 @@ DCOMP_API DcompResult dcomp_window_resize_swapchain(DcompWindow* win, uint32_t w
 
     win->width_px = w;
     win->height_px = h;
+    win->swapchain_width_px = w;
+    win->swapchain_height_px = h;
 
     DcompResult acq = dcomp_graphics_acquire_backbuffers(win);
     dcomp_graphics_drain_info_queue(win);

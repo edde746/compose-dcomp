@@ -28,8 +28,9 @@ static_assert(offsetof(DcompEvent, f3) == 44);
 static_assert(offsetof(DcompEvent, timestamp_ms) == 48);
 static_assert(offsetof(DcompEvent, reserved) == 56);
 
-static_assert(sizeof(DcompWindowConfig) == 56, "DcompWindowConfig must be 56 bytes");
+static_assert(sizeof(DcompWindowConfig) == 64, "DcompWindowConfig must be 64 bytes");
 static_assert(offsetof(DcompWindowConfig, title_utf16) == 48);
+static_assert(offsetof(DcompWindowConfig, initial_placement) == 56);
 
 static_assert(sizeof(DcompD3D12Handles) == 56, "DcompD3D12Handles must be 56 bytes");
 static_assert(offsetof(DcompD3D12Handles, dpi_scale) == 24);
@@ -638,10 +639,15 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
         return DCOMP_ERR_DXGI;
     }
 
+    const bool first_map = !win->was_ever_mapped;
     win->mapped = true;
     win->was_ever_mapped = true;
     win->planes_need_commit = false;
     win->present_count.fetch_add(1, std::memory_order_relaxed);
+    if (first_map && !win->startup_activation_token.empty() && win->activation_mgr) {
+        xdg_activation_v1_activate(win->activation_mgr, win->startup_activation_token.c_str(), win->surface);
+        win->startup_activation_token.clear();
+    }
     wl_display_flush(win->display);
     drain_gl_errors(win);
     return DCOMP_OK;

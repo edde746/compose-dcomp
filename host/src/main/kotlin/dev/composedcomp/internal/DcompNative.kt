@@ -87,6 +87,10 @@ internal object DcompAbi {
     const val DECORATION_SERVER_SIDE: Int = 1
     const val DECORATION_CLIENT_SIDE: Int = 2
 
+    const val SYSTEM_THEME_UNKNOWN: Int = 0
+    const val SYSTEM_THEME_LIGHT: Int = 1
+    const val SYSTEM_THEME_DARK: Int = 2
+
     const val RESIZE_EDGE_NONE: Int = 0
     const val RESIZE_EDGE_TOP: Int = 1
     const val RESIZE_EDGE_BOTTOM: Int = 2
@@ -134,6 +138,7 @@ internal object DcompAbi {
         ValueLayout.JAVA_INT.withName("prefer_warp"),
         ValueLayout.JAVA_INT.withName("debug_layer"),
         ValueLayout.ADDRESS.withName("title_utf16"),
+        ValueLayout.ADDRESS.withName("initial_placement"),
     )
 
     val D3D12_HANDLES_LAYOUT: StructLayout = MemoryLayout.structLayout(
@@ -335,13 +340,18 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private val mhOpenUri by lazyDowncall("dcomp_open_uri", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhGetHwnd by lazyDowncall("dcomp_window_get_hwnd", FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS))
     private val mhGetWheelScrollLines by lazyDowncall("dcomp_get_wheel_scroll_lines", FunctionDescriptor.of(ValueLayout.JAVA_INT))
-    private val mhBringToFront by lazyDowncall("dcomp_window_bring_to_front", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
+    private val mhBringToFront by lazyDowncall("dcomp_window_bring_to_front", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhGetDecorationMode by lazyDowncall("dcomp_window_get_decoration_mode", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhIsConfigured by lazyDowncall("dcomp_window_is_configured", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhBeginMove by lazyDowncall("dcomp_window_begin_move", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
     private val mhBeginResize by lazyDowncall("dcomp_window_begin_resize", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhShowWindowMenu by lazyDowncall("dcomp_window_show_window_menu", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
-    private val mhGetSystemDarkTheme by lazyDowncall("dcomp_get_system_dark_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhGetSystemTheme by lazyDowncall("dcomp_get_system_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     private val mhGetDoubleClickTimeMs by lazyDowncall("dcomp_get_double_click_time_ms", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhGetDoubleClickSizePx by lazyDowncall(
+        "dcomp_window_get_double_click_size_px",
+        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)
+    )
 
     private val mhSynthCreate by lazyDowncall("dcomp_synth_underlay_create", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhSynthDestroy by lazyDowncall("dcomp_synth_underlay_destroy", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
@@ -378,9 +388,22 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         preferWarp: Boolean,
         debugLayer: Boolean,
         title: String,
+        initialPlacement: NativePlacement? = null,
     ): MemorySegment = Arena.ofConfined().use { arena ->
         val cfg = arena.allocate(DcompAbi.WINDOW_CONFIG_LAYOUT)
         val titleSeg = allocateUtf16(arena, title)
+        val placementSeg = if (initialPlacement != null) {
+            val seg = arena.allocate(DcompAbi.WINDOW_PLACEMENT_LAYOUT)
+            seg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.WINDOW_PLACEMENT_LAYOUT.byteSize().toInt())
+            seg.set(ValueLayout.JAVA_INT, 4L, initialPlacement.x)
+            seg.set(ValueLayout.JAVA_INT, 8L, initialPlacement.y)
+            seg.set(ValueLayout.JAVA_INT, 12L, initialPlacement.width)
+            seg.set(ValueLayout.JAVA_INT, 16L, initialPlacement.height)
+            seg.set(ValueLayout.JAVA_INT, 20L, initialPlacement.mode)
+            seg
+        } else {
+            MemorySegment.NULL
+        }
         cfg.set(ValueLayout.JAVA_INT, 0L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteSize().toInt())
         cfg.set(ValueLayout.JAVA_INT, 4L, widthDp)
         cfg.set(ValueLayout.JAVA_INT, 8L, heightDp)
@@ -394,6 +417,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         cfg.set(ValueLayout.JAVA_INT, 40L, if (preferWarp) 1 else 0)
         cfg.set(ValueLayout.JAVA_INT, 44L, if (debugLayer) 1 else 0)
         cfg.set(ValueLayout.ADDRESS, 48L, titleSeg)
+        cfg.set(ValueLayout.ADDRESS, 56L, placementSeg)
 
         val outWin = arena.allocate(ValueLayout.ADDRESS)
         val res = mhWindowCreate.invokeExact(cfg, outWin) as Int
@@ -662,13 +686,25 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
 
     fun getHwnd(win: MemorySegment): Long = mhGetHwnd.invokeExact(win) as Long
     fun getWheelScrollLines(): Int = mhGetWheelScrollLines.invokeExact() as Int
-    fun bringToFront(win: MemorySegment) { mhBringToFront.invokeExact(win) }
+    fun bringToFront(win: MemorySegment, activationToken: String? = null): Boolean = Arena.ofConfined().use { arena ->
+        val tokenSeg = if (!activationToken.isNullOrEmpty()) allocateUtf16(arena, activationToken) else MemorySegment.NULL
+        (mhBringToFront.invokeExact(win, tokenSeg) as Int) != 0
+    }
     fun getDecorationMode(win: MemorySegment): Int = mhGetDecorationMode.invokeExact(win) as Int
+    fun isConfigured(win: MemorySegment): Boolean = (mhIsConfigured.invokeExact(win) as Int) != 0
     fun beginMove(win: MemorySegment) { mhBeginMove.invokeExact(win) }
     fun beginResize(win: MemorySegment, edge: Int) { mhBeginResize.invokeExact(win, edge) }
     fun showWindowMenu(win: MemorySegment, xPx: Int, yPx: Int) { mhShowWindowMenu.invokeExact(win, xPx, yPx) }
-    fun getSystemDarkTheme(): Boolean = (mhGetSystemDarkTheme.invokeExact() as Int) != 0
+    fun getSystemTheme(): Int = mhGetSystemTheme.invokeExact() as Int
     fun getDoubleClickTimeMs(): Long = (mhGetDoubleClickTimeMs.invokeExact() as Int).toLong().coerceIn(100L, 2000L)
+    fun getDoubleClickSizePx(win: MemorySegment): Pair<Int, Int> = Arena.ofConfined().use { arena ->
+        val outW = arena.allocate(ValueLayout.JAVA_INT)
+        val outH = arena.allocate(ValueLayout.JAVA_INT)
+        mhGetDoubleClickSizePx.invokeExact(win, outW, outH)
+        val w = outW.get(ValueLayout.JAVA_INT, 0L).coerceIn(1, 256)
+        val h = outH.get(ValueLayout.JAVA_INT, 0L).coerceIn(1, 256)
+        w to h
+    }
 
     fun synthCreate(win: MemorySegment, width: Int, height: Int): MemorySegment = Arena.ofConfined().use { arena ->
         val out = arena.allocate(ValueLayout.ADDRESS)

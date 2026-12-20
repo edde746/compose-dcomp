@@ -1,10 +1,13 @@
 package consumer
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import dev.composedcomp.ClientSideWindowFrame
@@ -20,21 +23,26 @@ import dev.composedcomp.Win32PointerIcons
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.WindowResizeEdge
+import dev.composedcomp.WindowSystemTheme
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.Dispatchers
+import java.lang.foreign.MemorySegment
+import kotlin.coroutines.CoroutineContext
 
 @Suppress("unused")
 @OptIn(UnsafeNativeHandleApi::class)
 @Composable
 private fun CompileCheckComposable(scope: DirectCompositionWindowScope, plane: CompositionPlane) {
-    ClientSideWindowFrame(scope = scope, resizable = true, onCloseRequest = {}) {
+    val dark = isSystemInDarkTheme()
+    ClientSideWindowFrame(scope = scope, resizable = true, showChrome = dark, onCloseRequest = {}) {
         Box(Modifier.fillMaxSize()) {
             NativeUnderlayPlane(plane = plane, modifier = Modifier.fillMaxSize())
         }
     }
 }
 
-@Suppress("unused")
-private fun compileCheckReference() {
+@OptIn(InternalComposeUiApi::class)
+private fun verifyPublicApiSurface() {
     val state = DirectCompositionWindowState(
         initialTitle = "Consumer Check",
         initialPlacementMode = WindowPlacementMode.Normal,
@@ -56,8 +64,11 @@ private fun compileCheckReference() {
         runDirectCompositionWindow(state = s, config = c, exceptionHandler = h, content = content)
     }
     check(state.title == "Consumer Check" && cfg.widthDp == 800 && handler == DirectCompositionExceptionHandler.Default)
-    check(state.isVisible && state.isCursorVisible && state.doubleClickTimeoutMillis >= 100L)
-    check(!state.usesClientSideDecorations && !state.isSystemDarkTheme || true)
+    check(state.isVisible && state.doubleClickTimeoutMillis in 100L..2000L)
+    check(state.doubleClickSizePx.width > 0 && state.doubleClickSizePx.height > 0)
+    check(!state.usesClientSideDecorations)
+    check(state.systemTheme == WindowSystemTheme.Unknown)
+    check(!state.bringToFront())
     check(CompositionPlaneLayer.Underlay != CompositionPlaneLayer.Overlay)
     check(Win32PointerIcons.Hand != Win32PointerIcons.None)
     check(WindowResizeEdge.TopLeft != WindowResizeEdge.BottomRight)
@@ -65,7 +76,7 @@ private fun compileCheckReference() {
         scope.startWindowMove()
         scope.startWindowResize(WindowResizeEdge.BottomRight)
         scope.showWindowMenu(10, 10)
-        scope.injectKeyEvent(Key.Back, KeyEventType.KeyDown)
+        scope.sendKeyEvent(KeyEvent(Key.Back, KeyEventType.KeyDown))
         scope.requestCommit()
         scope.addOnFramePresentedListener {}.close()
     }
@@ -77,14 +88,36 @@ private fun compileCheckReference() {
 
 fun main(args: Array<String>) {
     // 1. Runs under --limit-modules java.base,java.logging,jdk.unsupported (zero java.desktop!).
-    //    Confirm zero-AWT shims are active and not shadowed.
+    //    Confirm zero-AWT shims, MainDispatcherFactory service, and FFM upcall targets are active.
     val defaultIcon = PointerIcon.Default
     check(defaultIcon::class.java.name == "dev.composedcomp.shims.Win32PointerIcon") {
         "Expected zero-AWT Win32PointerIcon shim, got ${defaultIcon::class.java.name}"
     }
-    val state = DirectCompositionWindowState(initialTitle = "Consumer Check")
-    val config = DirectCompositionConfig(widthDp = 800, heightDp = 600)
-    check(state.title == "Consumer Check" && config.widthDp == 800)
+    check(Dispatchers.Main.toString().contains("Win32MainDispatcher")) {
+        "Expected Dispatchers.Main to resolve to Win32MainDispatcher, got ${Dispatchers.Main}"
+    }
+    val actualsMethod = Class.forName("androidx.compose.ui.Actuals_desktopKt")
+        .getDeclaredMethod("getPostDelayedDispatcher")
+    check(actualsMethod.returnType == CoroutineContext::class.java) {
+        "Expected getPostDelayedDispatcher() to return CoroutineContext, got ${actualsMethod.returnType}"
+    }
+    check(actualsMethod.invoke(null) != null) {
+        "Expected getPostDelayedDispatcher() to return non-null CoroutineContext"
+    }
+
+    val eventUpcall = Class.forName("dev.composedcomp.internal.DcompNative\$EventUpcallBridge")
+        .getDeclaredMethod("invoke", MemorySegment::class.java, MemorySegment::class.java)
+    val resizeUpcall = Class.forName("dev.composedcomp.internal.DcompNative\$SyncResizeUpcallBridge")
+        .getDeclaredMethod(
+            "invoke",
+            MemorySegment::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Float::class.javaPrimitiveType,
+        )
+    check(eventUpcall.returnType == Void.TYPE && resizeUpcall.returnType == Void.TYPE)
+
+    verifyPublicApiSurface()
 
     val cl = DirectCompositionConfig::class.java.classLoader
 
@@ -112,14 +145,14 @@ fun main(args: Array<String>) {
         println("consumer-check: verified bundled native '$res' ($size bytes)")
     }
 
-    // 3. Verify consumer ProGuard rules are packaged in both shims and host JARs.
+    // 3. Verify consumer ProGuard rules are packaged in both shims and host JARs with exact signatures.
     for (pro in listOf(
         "META-INF/proguard/compose-dcomp-shims.pro",
         "META-INF/proguard/compose-dcomp-host.pro",
     )) {
         val text = cl.getResourceAsStream(pro)?.bufferedReader()?.use { it.readText() }
-        check(!text.isNullOrBlank() && text.contains("-keep")) {
-            "Expected non-empty ProGuard rules at '$pro'"
+        check(!text.isNullOrBlank() && text.contains("public static kotlin.coroutines.CoroutineContext getPostDelayedDispatcher();")) {
+            "Expected ProGuard rules at '$pro' with exact getPostDelayedDispatcher() CoroutineContext signature"
         }
         println("consumer-check: verified ProGuard rules '$pro' (${text.length} chars)")
     }

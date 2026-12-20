@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.positionInWindow
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -73,43 +76,43 @@ public fun ClientSideWindowFrame(
     resizable: Boolean,
     onCloseRequest: () -> Unit,
     modifier: Modifier = Modifier,
+    showChrome: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val windowState = scope.windowState
     val mode = windowState.placementMode
-    if (mode == WindowPlacementMode.Fullscreen) {
-        Box(modifier = modifier.fillMaxSize()) {
-            content()
-        }
-        return
-    }
+    val drawChrome = showChrome && mode != WindowPlacementMode.Fullscreen
+    val isNormal = (mode == WindowPlacementMode.Normal)
+    val isMaximized = (mode == WindowPlacementMode.Maximized)
 
-    val useDark = windowState.darkTitleBar || windowState.isSystemDarkTheme
+    val useDark = windowState.darkTitleBar || isSystemInDarkTheme()
     val barBg = if (useDark) Color(0xFF1E222B) else Color(0xFFF2F3F5)
     val barFg = if (useDark) Color(0xFFE6EAF0) else Color(0xFF1F2329)
     val barMuted = if (useDark) Color(0xFF9EA6B2) else Color(0xFF5A6270)
     val borderCol = if (useDark) Color(0xFF343B48) else Color(0xFFD0D5DD)
     val hoverBg = if (useDark) Color(0x28FFFFFF) else Color(0x18000000)
-    val isNormal = (mode == WindowPlacementMode.Normal)
-    val isMaximized = (mode == WindowPlacementMode.Maximized)
 
+    // Keep one stable composition slot for `content()` regardless of chrome/fullscreen toggles so
+    // remembered state, effects, and native video surfaces are never disposed on transitions.
     Box(
         modifier = modifier
             .fillMaxSize()
-            .then(if (isNormal) Modifier.border(1.dp, borderCol) else Modifier)
+            .then(if (drawChrome && isNormal) Modifier.border(1.dp, borderCol) else Modifier)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            CsdTitleBar(
-                scope = scope,
-                resizable = resizable,
-                isMaximized = isMaximized,
-                barBg = barBg,
-                titleColor = if (windowState.isFocused) barFg else barMuted,
-                iconColor = if (windowState.isFocused) barFg else barMuted,
-                hoverBg = hoverBg,
-                dividerColor = borderCol,
-                onCloseRequest = onCloseRequest,
-            )
+            if (drawChrome) {
+                CsdTitleBar(
+                    scope = scope,
+                    resizable = resizable,
+                    isMaximized = isMaximized,
+                    barBg = barBg,
+                    titleColor = if (windowState.isFocused) barFg else barMuted,
+                    iconColor = if (windowState.isFocused) barFg else barMuted,
+                    hoverBg = hoverBg,
+                    dividerColor = borderCol,
+                    onCloseRequest = onCloseRequest,
+                )
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -119,8 +122,8 @@ public fun ClientSideWindowFrame(
             }
         }
 
-        // 8-direction invisible resize hit zones around the perimeter when resizable & unmaximized
-        if (resizable && isNormal) {
+        // 8-direction invisible resize hit zones around the perimeter when chrome is shown, resizable & unmaximized
+        if (drawChrome && resizable && isNormal) {
             val edgeThickness = 6.dp
             val cornerSize = 10.dp
 
@@ -209,7 +212,10 @@ private fun ResizeZone(
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
-                        if (event.type == PointerEventType.Press && event.button == PointerButton.Primary) {
+                        val firstChange = event.changes.firstOrNull()
+                        if (event.type == PointerEventType.Press && firstChange != null &&
+                            (firstChange.type == PointerType.Touch || event.button == PointerButton.Primary)
+                        ) {
                             scope.startWindowResize(edge)
                         }
                     }
@@ -232,7 +238,7 @@ private fun CsdTitleBar(
 ) {
     val windowState = scope.windowState
     var barOriginPx by remember { mutableStateOf(Offset.Zero) }
-    var lastPrimaryPressMs by remember { mutableStateOf(0L) }
+    var lastPrimaryPressUptimeMs by remember { mutableStateOf(-1L) }
     var lastPrimaryPressPos by remember { mutableStateOf(Offset.Zero) }
 
     Column(modifier = Modifier.fillMaxWidth().background(barBg)) {
@@ -243,7 +249,7 @@ private fun CsdTitleBar(
                 .onGloballyPositioned { barOriginPx = it.positionInWindow() },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Draggable title region: supports drag-move, double-click maximize/restore, right-click window menu
+            // Draggable title region: supports mouse & touch drag-move, double-click maximize/restore, right-click window menu
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -255,24 +261,30 @@ private fun CsdTitleBar(
                             var moveInitiated = false
                             while (true) {
                                 val event = awaitPointerEvent()
-                                val pos = event.changes.firstOrNull()?.position ?: Offset.Zero
+                                val firstChange = event.changes.firstOrNull()
+                                val pos = firstChange?.position ?: Offset.Zero
+                                val isTouch = firstChange?.type == PointerType.Touch
+                                val eventTimeMs = firstChange?.uptimeMillis ?: 0L
                                 when (event.type) {
                                     PointerEventType.Press -> {
-                                        if (event.button == PointerButton.Secondary) {
+                                        if (!isTouch && event.button == PointerButton.Secondary) {
                                             val wx = (barOriginPx.x + pos.x).roundToInt()
                                             val wy = (barOriginPx.y + pos.y).roundToInt()
                                             scope.showWindowMenu(wx, wy)
                                             primaryDown = false
                                             moveInitiated = false
-                                        } else if (event.button == PointerButton.Primary) {
-                                            val now = System.currentTimeMillis()
+                                        } else if (isTouch || event.button == PointerButton.Primary) {
                                             val dblTimeout = windowState.doubleClickTimeoutMillis
-                                            val dist = hypot(
-                                                (pos.x - lastPrimaryPressPos.x).toDouble(),
-                                                (pos.y - lastPrimaryPressPos.y).toDouble(),
-                                            )
-                                            if (resizable && (now - lastPrimaryPressMs) <= dblTimeout && dist <= 12.0) {
-                                                lastPrimaryPressMs = 0L
+                                            val dblSize = windowState.doubleClickSizePx
+                                            val dx = abs(pos.x - lastPrimaryPressPos.x)
+                                            val dy = abs(pos.y - lastPrimaryPressPos.y)
+                                            val dt = eventTimeMs - lastPrimaryPressUptimeMs
+                                            val withinDoubleClick = lastPrimaryPressUptimeMs >= 0L &&
+                                                dt in 0L..dblTimeout &&
+                                                dx <= dblSize.width.toFloat() &&
+                                                dy <= dblSize.height.toFloat()
+                                            if (resizable && withinDoubleClick) {
+                                                lastPrimaryPressUptimeMs = -1L
                                                 primaryDown = false
                                                 moveInitiated = false
                                                 windowState.placementMode = if (windowState.placementMode == WindowPlacementMode.Maximized) {
@@ -281,7 +293,7 @@ private fun CsdTitleBar(
                                                     WindowPlacementMode.Maximized
                                                 }
                                             } else {
-                                                lastPrimaryPressMs = now
+                                                lastPrimaryPressUptimeMs = eventTimeMs
                                                 lastPrimaryPressPos = pos
                                                 primaryDown = true
                                                 pressPos = pos

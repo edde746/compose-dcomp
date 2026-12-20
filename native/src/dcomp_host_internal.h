@@ -144,6 +144,8 @@ struct DcompWindow {
     bool owns_thread_com{false};
     uint32_t width_px{1};
     uint32_t height_px{1};
+    uint32_t swapchain_width_px{0};
+    uint32_t swapchain_height_px{0};
     float dpi_scale{1.0f};
     bool resizable{true};
     bool decorated{true};
@@ -162,6 +164,11 @@ struct DcompWindow {
     uint32_t max_height_px{0};
     wchar_t high_surrogate{0};
     uint32_t active_mouse_buttons{0};
+
+    // Pre-TranslateMessage key-down character capture (preserves composed dead-key parity on WM_KEYDOWN)
+    bool has_pre_translated_keydown{false};
+    WPARAM pre_translated_keydown_vk{0};
+    uint32_t pre_translated_keydown_cp{0};
 
     // Saved window state for clean fullscreen restore (even from maximized/minimized)
     DWORD saved_style{0};

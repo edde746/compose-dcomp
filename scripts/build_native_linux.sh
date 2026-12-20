@@ -9,4 +9,5 @@ BUILD_DIR="$NATIVE_DIR/build"
 
 cmake -S "$NATIVE_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG"
 cmake --build "$BUILD_DIR" --config "$CONFIG"
+ctest --test-dir "$BUILD_DIR" --output-on-failure
 ls -lh "$BUILD_DIR/libdcomp_host.so"

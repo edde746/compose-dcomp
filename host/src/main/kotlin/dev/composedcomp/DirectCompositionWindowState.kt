@@ -5,10 +5,18 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+
+/**
+ * OS color-scheme preference reported by the native host (Windows registry / Linux XDG Desktop Portal).
+ */
+public enum class WindowSystemTheme {
+    Unknown,
+    Light,
+    Dark,
+}
 
 /**
  * Window placement states supported by the native Win32 host.
@@ -69,9 +77,9 @@ public class DirectCompositionWindowState(
     private var isWarpAdapterState by mutableStateOf(false)
     private var syncResizeCountState by mutableLongStateOf(0L)
     private var visibleState by mutableStateOf(true)
-    private var cursorVisibleState by mutableStateOf(true)
-    private var systemDarkThemeState by mutableStateOf(false)
+    private var systemThemeState by mutableStateOf(WindowSystemTheme.Unknown)
     private var doubleClickTimeoutMillisState by mutableLongStateOf(400L)
+    private var doubleClickSizePxState by mutableStateOf(IntSize(8, 8))
     private var usesClientSideDecorationsState by mutableStateOf(false)
 
     @Volatile
@@ -88,9 +96,7 @@ public class DirectCompositionWindowState(
     internal var onRequestClose: (() -> Unit)? = null
     internal var onSetBoundsPx: ((Int, Int, Int, Int) -> Unit)? = null
     internal var onVisibleChanged: ((Boolean) -> Unit)? = null
-    internal var onBringToFront: (() -> Unit)? = null
-    internal var onCursorVisibleChanged: ((Boolean) -> Unit)? = null
-    internal var onSendKeyEvent: ((KeyEvent) -> Boolean)? = null
+    internal var onBringToFront: ((String?) -> Boolean)? = null
 
     public var title: String
         get() = titleState
@@ -166,26 +172,20 @@ public class DirectCompositionWindowState(
         }
 
     /**
-     * Global window cursor visibility override (defaults to `true`).
-     * Set to `false` to hide the pointer (e.g. during video playback or keyboard/gamepad navigation),
-     * and back to `true` to restore the active hover cursor.
+     * Current OS color-scheme preference ([WindowSystemTheme.Dark], [WindowSystemTheme.Light], or
+     * [WindowSystemTheme.Unknown]), tracked live from Windows registry / Linux XDG Desktop Portal and
+     * automatically supplied to Compose so `isSystemInDarkTheme()` stays synchronized with zero polling.
      */
-    public var isCursorVisible: Boolean
-        get() = cursorVisibleState
-        set(value) {
-            if (cursorVisibleState != value) {
-                cursorVisibleState = value
-                onCursorVisibleChanged?.invoke(value)
-            }
-        }
+    public val systemTheme: WindowSystemTheme
+        get() = systemThemeState
 
-    /** Current OS dark/light theme preference (`true` = dark; tracks Windows registry & Linux XDG Portal live). */
-    public val isSystemDarkTheme: Boolean
-        get() = systemDarkThemeState
-
-    /** OS double-click interval in milliseconds (Windows `GetDoubleClickTime`, Linux XDG Portal / desktop config). */
+    /** OS double-click interval in milliseconds (Windows `GetDoubleClickTime`, Linux XDG Portal). */
     public val doubleClickTimeoutMillis: Long
         get() = doubleClickTimeoutMillisState
+
+    /** OS double-click spatial tolerance in physical pixels (Windows `SM_CXDOUBLECLK`/`SM_CYDOUBLECLK`, Linux XDG Portal). */
+    public val doubleClickSizePx: IntSize
+        get() = doubleClickSizePxState
 
     /**
      * `true` when the window is decorated and the compositor does not provide server-side title bars
@@ -194,25 +194,20 @@ public class DirectCompositionWindowState(
     public val usesClientSideDecorations: Boolean
         get() = usesClientSideDecorationsState
 
-    public fun show() {
-        isVisible = true
-    }
-
-    public fun hide() {
-        isVisible = false
-    }
-
-    /** Requests the OS/compositor to raise and activate this window (Win32 `SetForegroundWindow` / Wayland `xdg-activation-v1`). */
-    public fun bringToFront() {
-        onBringToFront?.invoke()
-    }
-
     /**
-     * Injects a synthetic [KeyEvent] into the Compose scene's focused element (safe from any thread).
-     * Returns whether Compose consumed the event when called on the UI thread (`false` when marshaled off-thread).
+     * Requests the OS/compositor to raise and activate this window.
+     *
+     * On Wayland, pass an explicit `xdg-activation-v1` [activationToken] forwarded from a launcher or
+     * second instance (if `null`, a startup `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID` consumed at
+     * launch is used once; otherwise the request is best-effort).
+     * On Windows, attempts `SetForegroundWindow` and falls back to `FlashWindowEx` taskbar attention
+     * when the OS denies foreground stealing.
+     *
+     * Returns `true` when called on the UI thread and foreground/activation was granted, or `false`
+     * when denied, best-effort, unmapped, or marshaled off-thread.
      */
-    public fun sendKeyEvent(event: KeyEvent): Boolean =
-        onSendKeyEvent?.invoke(event) ?: false
+    public fun bringToFront(activationToken: String? = null): Boolean =
+        onBringToFront?.invoke(activationToken) ?: false
 
     public fun setMinMaxSizePx(minWidthPx: Int = 0, minHeightPx: Int = 0, maxWidthPx: Int = 0, maxHeightPx: Int = 0) {
         require(minWidthPx >= 0 && minHeightPx >= 0 && maxWidthPx >= 0 && maxHeightPx >= 0) {
@@ -262,8 +257,6 @@ public class DirectCompositionWindowState(
         onSetBoundsPx = null
         onVisibleChanged = null
         onBringToFront = null
-        onCursorVisibleChanged = null
-        onSendKeyEvent = null
     }
 
     internal fun syncInitialFlags(darkTitleBar: Boolean, alwaysOnTop: Boolean) {
@@ -301,12 +294,16 @@ public class DirectCompositionWindowState(
         visibleState = visible
     }
 
-    internal fun updateSystemDarkTheme(isDark: Boolean) {
-        systemDarkThemeState = isDark
+    internal fun updateSystemTheme(theme: WindowSystemTheme) {
+        systemThemeState = theme
     }
 
     internal fun updateDoubleClickTimeoutMillis(timeoutMs: Long) {
         doubleClickTimeoutMillisState = timeoutMs.coerceIn(100L, 2000L)
+    }
+
+    internal fun updateDoubleClickSizePx(sizePx: IntSize) {
+        doubleClickSizePxState = IntSize(sizePx.width.coerceAtLeast(1), sizePx.height.coerceAtLeast(1))
     }
 
     internal fun updateUsesClientSideDecorations(usesCsd: Boolean) {

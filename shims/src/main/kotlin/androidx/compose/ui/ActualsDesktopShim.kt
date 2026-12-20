@@ -14,4 +14,4 @@ import kotlin.coroutines.CoroutineContext
  * startup and cross-thread layout/snapshot races.
  */
 public val PostDelayedDispatcher: CoroutineContext
-    get() = Win32RuntimeHooks.uiDispatcher ?: Dispatchers.Unconfined
+    get() = Win32RuntimeHooks.uiDispatcher ?: Dispatchers.Main

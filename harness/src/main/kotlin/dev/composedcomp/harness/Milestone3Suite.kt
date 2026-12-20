@@ -3,6 +3,7 @@ package dev.composedcomp.harness
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -37,20 +39,26 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onLayoutRectChanged
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.composedcomp.ClientSideWindowFrame
@@ -59,19 +67,23 @@ import dev.composedcomp.CompositionPlaneLayer
 import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionExceptionHandler
 import dev.composedcomp.DirectCompositionWindowState
+import dev.composedcomp.FrameTelemetry
 import dev.composedcomp.NativeUnderlayPlane
 import dev.composedcomp.SyntheticUnderlaySurface
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.Win32PointerIcons
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
+import dev.composedcomp.WindowSystemTheme
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -862,15 +874,16 @@ private fun runM3InteractiveNoDesktopModuleProof() {
     println("  PASS: full interactive desktop feature suite passed with java.desktop & java.datatransfer excluded from the JVM!")
 }
 
-@OptIn(UnsafeNativeHandleApi::class)
+@OptIn(UnsafeNativeHandleApi::class, InternalComposeUiApi::class)
 private fun runM3PlezyFeaturesVerification() {
-    println("[M3-6] Verifying pre-window Dispatchers.Main queue, initialPlacement before first show, hide/show/bringToFront, hidden cursor, KeyDown utf16CodePoint, key injection, OS theme/dblclick, commit/present hooks & CSD frame...")
+    println("[M3-6] Event-driven verification: pre-window Main FIFO, Frame 1 initialPlacement + off-monitor clamp, isSystemInDarkTheme/dblclick, actual hidden HCURSOR, real WM_KEYDOWN utf16CodePoint, sync UI sendKeyEvent, composition survival, static-UI bare commits & hide/show/bringToFront...")
 
     val uiThreadId = Thread.currentThread().threadId()
     val preWindowOrder = CopyOnWriteArrayList<String>()
     val preWindowThreadId = AtomicLong(-1L)
+    val preWindowFlushed = CompletableDeferred<Unit>()
 
-    // Queue work on Dispatchers.Main BEFORE runDirectCompositionWindow starts!
+    // Queue work on Dispatchers.Main BEFORE runDirectCompositionWindow starts (no Thread.sleep!)
     val preScope = CoroutineScope(Dispatchers.Main)
     preScope.launch {
         preWindowThreadId.set(Thread.currentThread().threadId())
@@ -878,17 +891,35 @@ private fun runM3PlezyFeaturesVerification() {
     }
     preScope.launch {
         preWindowOrder.add("win-early-2")
+        preWindowFlushed.complete(Unit)
     }
-    Thread.sleep(25L)
     check(preWindowOrder.isEmpty()) { "M3-6 failed: pre-window Dispatchers.Main work ran prematurely: $preWindowOrder" }
 
+    val firstFrameSize = AtomicReference<Pair<Int, Int>?>(null)
     val initialPlacementOk = AtomicBoolean(false)
+    val offMonitorClampedOk = AtomicBoolean(false)
     val realKeyDownCp = AtomicInteger(0)
+    val injectedBackConsumed = AtomicBoolean(false)
     val injectedBackSeen = AtomicBoolean(false)
-    val frameListenerHits = AtomicInteger(0)
-    val postShowFrames = AtomicLong(0L)
+    val offThreadSendRejected = AtomicBoolean(false)
+    val hiddenCursorHandle = AtomicLong(-1L)
+    val restoredCursorHandle = AtomicLong(0L)
+    val observedDarkTheme = AtomicReference<Boolean?>(null)
+    val observedDoubleTapMs = AtomicLong(-1L)
+    val observedIdentity = AtomicReference<Any?>(null)
+    val contentMountCount = AtomicInteger(0)
+    val unexpectedDisposeCount = AtomicInteger(0)
+    val closingForTestEnd = AtomicBoolean(false)
+    val identityPreservedAcrossTransitions = AtomicBoolean(false)
+    val staticBaselinePresents = AtomicLong(-1L)
+    val bareCommit1Presents = AtomicLong(-1L)
+    val bareCommit2Presents = AtomicLong(-1L)
+    val bareCommit1SamePresents = AtomicBoolean(false)
+    val bareCommit2SamePresents = AtomicBoolean(false)
+    val postShowPresentDelta = AtomicLong(0L)
     val dblClickMs = AtomicLong(0L)
-    val hiddenCursorVerified = AtomicBoolean(false)
+    val dblClickSize = AtomicReference(IntSize.Zero)
+    val systemThemeRef = AtomicReference(WindowSystemTheme.Unknown)
 
     val winState = DirectCompositionWindowState(
         initialTitle = "compose-dcomp M3-6 Plezy Features",
@@ -905,77 +936,241 @@ private fun runM3PlezyFeaturesVerification() {
             enableDebugLayer = true,
             vsync = true,
         ),
-        onCloseRequest = { winState.close() },
+        onFramePresented = { telemetry ->
+            if (telemetry.composePresentCount == 1L) {
+                firstFrameSize.compareAndSet(null, winState.sizePx.width to winState.sizePx.height)
+            }
+        },
+        onCloseRequest = {
+            closingForTestEnd.set(true)
+            winState.close()
+        },
     ) {
         val focusRequester = remember { FocusRequester() }
+        val focusedDeferred = remember { CompletableDeferred<Unit>() }
+        val hoverNoneDeferred = remember { CompletableDeferred<Unit>() }
+        val hoverDefaultDeferred = remember { CompletableDeferred<Unit>() }
+        val realKeyDeferred = remember { CompletableDeferred<Int>() }
+        val settleTargetTick = remember { AtomicReference<Pair<Int, CompletableDeferred<Unit>>?>(null) }
         var tick by remember { mutableIntStateOf(0) }
+        var showInnerChrome by remember { mutableStateOf(true) }
+        var hideCursorIcon by remember { mutableStateOf(true) }
 
-        DisposableEffect(Unit) {
-            val reg = addOnFramePresentedListener {
-                frameListenerHits.incrementAndGet()
+        suspend fun awaitCommit(
+            predicate: (FrameTelemetry) -> Boolean = { true },
+            trigger: () -> Unit,
+        ): FrameTelemetry {
+            val deferred = CompletableDeferred<FrameTelemetry>()
+            val reg = addOnFramePresentedListener { telemetry ->
+                if (predicate(telemetry)) {
+                    deferred.complete(telemetry)
+                }
             }
-            onDispose { reg.close() }
+            try {
+                trigger()
+                return withTimeout(5_000L) { deferred.await() }
+            } finally {
+                reg.close()
+            }
+        }
+
+        suspend fun uiBarrier() {
+            val d = CompletableDeferred<Unit>()
+            runOnUiThread { d.complete(Unit) }
+            withTimeout(5_000L) { d.await() }
         }
 
         LaunchedEffect(Unit) {
             try {
-                delay(100L)
+                // 1. Pre-window Main queue flushed FIFO on Win32 UI thread
+                withTimeout(5_000L) { preWindowFlushed.await() }
+
+                // 2. Verify initialPlacement applied before Frame 0 graphics creation
                 val snap = windowState.capturePlacement()
                 initialPlacementOk.set(snap.x == 140 && snap.y == 110 && snap.width == 780 && snap.height == 480)
                 dblClickMs.set(windowState.doubleClickTimeoutMillis)
+                dblClickSize.set(windowState.doubleClickSizePx)
+                systemThemeRef.set(windowState.systemTheme)
 
-                // Hide cursor imperatively and verify Win32 cursor state updates cleanly
-                windowState.isCursorVisible = false
-                delay(30L)
-                hiddenCursorVerified.set(!windowState.isCursorVisible)
-                windowState.isCursorVisible = true
+                // 3. Verify actual hidden Win32 HCURSOR via Win32PointerIcons.None + WM_SETCURSOR(HTCLIENT)
+                Win32TestBridge.postMessage(
+                    hwnd,
+                    Win32TestBridge.WM_MOUSEMOVE,
+                    0L,
+                    Win32TestBridge.makeLParam(120, 120),
+                )
+                withTimeout(5_000L) { hoverNoneDeferred.await() }
+                Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 1L /* HTCLIENT */)
+                hiddenCursorHandle.set(Win32TestBridge.getCurrentCursorHandle())
 
-                // Focus element and verify BOTH real Win32 WM_KEYDOWN typed character AND injected gamepad Key.Back
-                focusRequester.requestFocus()
-                delay(40L)
-                Win32TestBridge.postKeyTap(hwnd, vk = 'A'.code, ch = null)
-                injectKeyEvent(Key.Back, KeyEventType.KeyDown)
-                injectKeyEvent(Key.Back, KeyEventType.KeyUp)
-                delay(60L)
-
-                // Commit hook + frame listener
-                requestCommit()
-                tick++
-                delay(60L)
-
-                // Hide -> Show -> BringToFront
-                windowState.hide()
-                delay(80L)
-                val beforeShow = windowState.composePresentCount
-                windowState.show()
-                windowState.bringToFront()
-                repeat(3) {
-                    tick++
-                    delay(40L)
+                var prevPresents = windowState.composePresentCount
+                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
+                    hideCursorIcon = false
                 }
-                postShowFrames.set(windowState.composePresentCount - beforeShow)
+                Win32TestBridge.postMessage(
+                    hwnd,
+                    Win32TestBridge.WM_MOUSEMOVE,
+                    0L,
+                    Win32TestBridge.makeLParam(130, 130),
+                )
+                withTimeout(5_000L) { hoverDefaultDeferred.await() }
+                Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 1L /* HTCLIENT */)
+                restoredCursorHandle.set(Win32TestBridge.getCurrentCursorHandle())
+
+                // 4. Focus element and verify real Win32 WM_KEYDOWN utf16CodePoint + sync UI sendKeyEvent
+                focusRequester.requestFocus()
+                withTimeout(5_000L) { focusedDeferred.await() }
+                Win32TestBridge.postKeyTap(hwnd, vk = 'A'.code, ch = null)
+                val cp = withTimeout(5_000L) { realKeyDeferred.await() }
+                realKeyDownCp.set(cp)
+
+                val consumed = sendKeyEvent(KeyEvent(Key.Back, KeyEventType.KeyDown))
+                injectedBackConsumed.set(consumed)
+                sendKeyEvent(KeyEvent(Key.Back, KeyEventType.KeyUp))
+                val rejected = withContext(Dispatchers.Default) {
+                    try {
+                        sendKeyEvent(KeyEvent(Key.Back, KeyEventType.KeyDown))
+                        false
+                    } catch (_: IllegalStateException) {
+                        true
+                    }
+                }
+                offThreadSendRejected.set(rejected)
+
+                // 5. Composition identity survival across showChrome toggle & Normal -> Fullscreen -> Normal
+                val baselineIdentity = observedIdentity.get()
+                prevPresents = windowState.composePresentCount
+                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
+                    showInnerChrome = false
+                }
+                val idAfterHideChrome = observedIdentity.get()
+
+                prevPresents = windowState.composePresentCount
+                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
+                    showInnerChrome = true
+                }
+                val idAfterShowChrome = observedIdentity.get()
+
+                prevPresents = windowState.composePresentCount
+                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
+                    windowState.placementMode = WindowPlacementMode.Fullscreen
+                    tick++
+                }
+                val idInFullscreen = observedIdentity.get()
+
+                prevPresents = windowState.composePresentCount
+                awaitCommit(predicate = { it.composePresentCount > prevPresents }) {
+                    windowState.placementMode = WindowPlacementMode.Normal
+                    tick++
+                }
+                val idAfterExitFullscreen = observedIdentity.get()
+
+                identityPreservedAcrossTransitions.set(
+                    baselineIdentity != null &&
+                        idAfterHideChrome === baselineIdentity &&
+                        idAfterShowChrome === baselineIdentity &&
+                        idInFullscreen === baselineIdentity &&
+                        idAfterExitFullscreen === baselineIdentity &&
+                        contentMountCount.get() == 1 &&
+                        unexpectedDisposeCount.get() == 0
+                )
+
+                // 6. Off-monitor placement restore clamps cleanly onto an active monitor
+                windowState.restorePlacement(WindowPlacementSnapshot(50_000, 50_000, 640, 420, WindowPlacementMode.Normal))
+                uiBarrier()
+                val clamped = windowState.capturePlacement()
+                offMonitorClampedOk.set(clamped.x < 40_000 && clamped.y < 40_000 && clamped.width == 640 && clamped.height == 420)
+
+                // 7. Static-UI bare parent commits advance addOnFramePresentedListener with 0 Compose redraws
+                val targetTick = tick + 1
+                val drawnTarget = CompletableDeferred<Unit>()
+                settleTargetTick.set(targetTick to drawnTarget)
+                val settled = awaitCommit(predicate = { drawnTarget.isCompleted }) {
+                    tick = targetTick
+                }
+                settleTargetTick.set(null)
+                val staticPresents = settled.composePresentCount
+                staticBaselinePresents.set(staticPresents)
+                val bare1 = awaitCommit { requestCommit() }
+                val bare2 = awaitCommit { requestCommit() }
+                bareCommit1Presents.set(bare1.composePresentCount)
+                bareCommit2Presents.set(bare2.composePresentCount)
+                bareCommit1SamePresents.set(bare1.composePresentCount == staticPresents)
+                bareCommit2SamePresents.set(bare2.composePresentCount == staticPresents)
+
+                // 8. Hide -> Show -> BringToFront via unified isVisible property
+                windowState.isVisible = false
+                uiBarrier()
+                val beforeShow = windowState.composePresentCount
+                val postShow = awaitCommit(predicate = { it.composePresentCount > beforeShow }) {
+                    windowState.isVisible = true
+                    windowState.bringToFront()
+                    tick++
+                }
+                postShowPresentDelta.set(postShow.composePresentCount - beforeShow)
             } finally {
+                closingForTestEnd.set(true)
                 preScope.cancel()
                 windowState.close()
             }
         }
 
+        val localDark = isSystemInDarkTheme()
+        val localViewConfig = LocalViewConfiguration.current
+        observedDarkTheme.set(localDark)
+        observedDoubleTapMs.set(localViewConfig.doubleTapTimeoutMillis)
+
         ClientSideWindowFrame(
             scope = this,
             resizable = true,
-            onCloseRequest = { windowState.close() },
+            showChrome = showInnerChrome,
+            onCloseRequest = {
+                closingForTestEnd.set(true)
+                windowState.close()
+            },
         ) {
+            val identityToken = remember { Any() }
+            observedIdentity.set(identityToken)
+            DisposableEffect(Unit) {
+                contentMountCount.incrementAndGet()
+                onDispose {
+                    if (!closingForTestEnd.get()) {
+                        unexpectedDisposeCount.incrementAndGet()
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color(0xF0151C2C))
-                    .pointerHoverIcon(Win32PointerIcons.None)
+                    .drawBehind {
+                        settleTargetTick.get()?.let { (expected, deferred) ->
+                            if (tick == expected) deferred.complete(Unit)
+                        }
+                    }
+                    .pointerHoverIcon(if (hideCursorIcon) Win32PointerIcons.None else Win32PointerIcons.Default)
+                    .pointerInput(hideCursorIcon) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                if (ev.type == PointerEventType.Enter || ev.type == PointerEventType.Move) {
+                                    if (hideCursorIcon) {
+                                        hoverNoneDeferred.complete(Unit)
+                                    } else {
+                                        hoverDefaultDeferred.complete(Unit)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .focusRequester(focusRequester)
+                    .onFocusChanged { if (it.isFocused) focusedDeferred.complete(Unit) }
                     .focusable()
                     .onKeyEvent { ev ->
                         if (ev.type == KeyEventType.KeyDown) {
                             if (ev.key == Key.A && ev.utf16CodePoint != 0) {
-                                realKeyDownCp.set(ev.utf16CodePoint)
+                                realKeyDeferred.complete(ev.utf16CodePoint)
                                 return@onKeyEvent true
                             }
                             if (ev.key == Key.Back) {
@@ -988,7 +1183,7 @@ private fun runM3PlezyFeaturesVerification() {
                     .padding(16.dp)
             ) {
                 BasicText(
-                    text = "M3-6 tick=$tick dark=${windowState.isSystemDarkTheme} dbl=${windowState.doubleClickTimeoutMillis}ms",
+                    text = "M3-6 tick=$tick dark=$localDark dbl=${windowState.doubleClickTimeoutMillis}ms size=${windowState.doubleClickSizePx}",
                     style = TextStyle(color = Color.White, fontSize = 14.sp),
                 )
             }
@@ -997,23 +1192,52 @@ private fun runM3PlezyFeaturesVerification() {
 
     println(
         "  preWindowMainOnUi=${preWindowThreadId.get() == uiThreadId} order=$preWindowOrder, " +
-            "initialPlacementOk=${initialPlacementOk.get()}, realKeyDownCp=${realKeyDownCp.get()} ('${realKeyDownCp.get().toChar()}'), " +
-            "injectedBack=${injectedBackSeen.get()}, frameListenerHits=${frameListenerHits.get()}, " +
-            "postShowFrames=${postShowFrames.get()}, dblClickMs=${dblClickMs.get()}, hiddenCursor=${hiddenCursorVerified.get()}, " +
-            "debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
+            "firstFrameSize=${firstFrameSize.get()}, initialPlacementOk=${initialPlacementOk.get()}, " +
+            "offMonitorClamped=${offMonitorClampedOk.get()}, isSystemInDarkTheme=${observedDarkTheme.get()} (state=${systemThemeRef.get()}), " +
+            "dblClickMs=${dblClickMs.get()} (viewCfg=${observedDoubleTapMs.get()}), dblClickSize=${dblClickSize.get()}, " +
+            "hiddenHcursor=${hiddenCursorHandle.get()}, restoredHcursor=${restoredCursorHandle.get()}, " +
+            "realKeyDownCp=${realKeyDownCp.get()} ('${realKeyDownCp.get().toChar()}'), " +
+            "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
+            "identityPreserved=${identityPreservedAcrossTransitions.get()} (mounts=${contentMountCount.get()}, disposes=${unexpectedDisposeCount.get()}), " +
+            "staticBareCommits=(base=${staticBaselinePresents.get()}, c1=${bareCommit1Presents.get()}, c2=${bareCommit2Presents.get()}, ok=${bareCommit1SamePresents.get() && bareCommit2SamePresents.get()}), " +
+            "postShowDelta=${postShowPresentDelta.get()}, debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("win-early-1", "win-early-2")) {
         "M3-6 failed: pre-window Dispatchers.Main did not flush FIFO onto Win32 UI thread"
     }
     check(initialPlacementOk.get()) { "M3-6 failed: initialPlacement (140,110 780x480) did not apply before first show" }
+    check((firstFrameSize.get()?.first ?: 0) > 650 && (firstFrameSize.get()?.second ?: 0) > 380) {
+        "M3-6 failed: first visible frame buffer size ${firstFrameSize.get()} did not reflect initialPlacement 780x480"
+    }
+    check(offMonitorClampedOk.get()) { "M3-6 failed: off-monitor placement restore was not clamped onto an active monitor" }
+    check(observedDarkTheme.get() == (systemThemeRef.get() == WindowSystemTheme.Dark) && systemThemeRef.get() != WindowSystemTheme.Unknown) {
+        "M3-6 failed: isSystemInDarkTheme() (${observedDarkTheme.get()}) vs windowState.systemTheme (${systemThemeRef.get()})"
+    }
+    check(dblClickMs.get() in 100L..2000L && observedDoubleTapMs.get() == dblClickMs.get()) {
+        "M3-6 failed: doubleClickTimeout mismatch (state=${dblClickMs.get()}, viewCfg=${observedDoubleTapMs.get()})"
+    }
+    check(dblClickSize.get().width > 0 && dblClickSize.get().height > 0) {
+        "M3-6 failed: invalid doubleClickSizePx=${dblClickSize.get()}"
+    }
+    check(hiddenCursorHandle.get() == 0L && restoredCursorHandle.get() != 0L) {
+        "M3-6 failed: expected Win32PointerIcons.None HCURSOR=0 and Default!=0, got hidden=${hiddenCursorHandle.get()} restored=${restoredCursorHandle.get()}"
+    }
     check(realKeyDownCp.get() == 'a'.code || realKeyDownCp.get() == 'A'.code) {
         "M3-6 failed: real Win32 WM_KEYDOWN did not carry typed utf16CodePoint (got ${realKeyDownCp.get()})"
     }
-    check(injectedBackSeen.get()) { "M3-6 failed: injected Key.Back was not delivered to focused node" }
-    check(frameListenerHits.get() >= 2) { "M3-6 failed: addOnFramePresentedListener fired ${frameListenerHits.get()} times" }
-    check(postShowFrames.get() >= 2L) { "M3-6 failed: window did not present after hide()->show()" }
-    check(dblClickMs.get() in 100L..2000L) { "M3-6 failed: invalid GetDoubleClickTime=${dblClickMs.get()}" }
+    check(injectedBackConsumed.get() && injectedBackSeen.get() && offThreadSendRejected.get()) {
+        "M3-6 failed: synchronous UI-thread sendKeyEvent contract failed"
+    }
+    check(identityPreservedAcrossTransitions.get()) {
+        "M3-6 failed: composition identity was disposed across showChrome/fullscreen transitions"
+    }
+    check(bareCommit1SamePresents.get() && bareCommit2SamePresents.get()) {
+        "M3-6 failed: static-UI requestCommit() did not notify addOnFramePresentedListener with 0 Compose redraws"
+    }
+    check(postShowPresentDelta.get() >= 1L) {
+        "M3-6 failed: window did not present after hide->show ($postShowPresentDelta)"
+    }
     check(runRes.debugErrorCount == 0) { "M3-6 failed: debugErrorCount=${runRes.debugErrorCount}" }
     check(runRes.liveObjectCount == 0) { "M3-6 failed: liveObjectCount=${runRes.liveObjectCount}" }
-    println("  PASS: All Windows Plezy feature checks passed with 0 errors & 0 leaks!")
+    println("  PASS: All Windows Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

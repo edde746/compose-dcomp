@@ -93,7 +93,7 @@ pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
 .\gradlew.bat :sample:run
 ```
 
-**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols`, `libxkbcommon`, EGL/GLES dev headers)*
+**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols`, `libxkbcommon`, `libdbus-1-dev`, EGL/GLES dev headers)*
 ```bash
 ./scripts/build_native_linux.sh
 ./gradlew :shims:test :host:test
@@ -116,7 +116,7 @@ For internals, Skiko seams, and protocol details, see [DESIGN.md](DESIGN.md).
 
 - **Platforms:** Windows 10/11 and Linux Wayland only (no X11 or macOS).
 - **Single window:** One active window per JVM process (sequential windows are supported).
-- **Not yet implemented:** CJK IME composition, OS accessibility trees (UIA / AT-SPI), and drag-and-drop.
+- **Not yet implemented:** CJK IME composition, OS accessibility trees (UIA / AT-SPI), drag-and-drop, and custom Win32 `WM_NCHITTEST` Snap Layouts (borderless Windows apps can still initiate interactive move/resize/system-menu via `startWindowMove`, `startWindowResize`, and `showWindowMenu`).
 - **Avoid AWT helpers:** In zero-AWT mode, avoid `SwingPanel`, `toAwtImage()`, `EmbeddedFontFamily`, and `Key.toString()` / `KeyEvent.toString()`.
 
 ## License

@@ -68,6 +68,7 @@ elseif(UNIX AND NOT APPLE)
         xkbcommon
         egl
         glesv2
+        dbus-1
     )
     pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
     pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
@@ -161,6 +162,16 @@ elseif(UNIX AND NOT APPLE)
     set_target_properties(dcomp_host PROPERTIES
         OUTPUT_NAME "dcomp_host"
     )
+
+    enable_testing()
+    add_executable(wl_keymap_test tests/wl_keymap_test.cpp)
+    target_include_directories(wl_keymap_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/wayland
+    )
+    target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wl_keymap_test PRIVATE PkgConfig::WAYLAND_DEPS)
+    add_test(NAME wl_keymap_test COMMAND wl_keymap_test)
 else()
     message(FATAL_ERROR "Unsupported platform: compose-dcomp native host targets Windows and Linux (Wayland).")
 endif()

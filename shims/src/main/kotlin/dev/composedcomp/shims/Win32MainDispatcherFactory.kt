@@ -9,6 +9,7 @@ import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.internal.MainDispatcherFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -38,31 +39,63 @@ internal object PreWindowMainQueue {
 
     private class PendingDelay(
         val deadlineNanos: Long,
+        val infinite: Boolean,
         val continuation: CancellableContinuation<Unit>,
-        @Volatile var cancelled: Boolean = false,
-    )
+    ) {
+        val completed = AtomicBoolean(false)
+        @Volatile
+        var delegate: DisposableHandle? = null
+
+        fun cancelFromContinuation(queueLock: Any, delayedList: MutableList<PendingDelay>) {
+            completed.set(true)
+            val handle = synchronized(queueLock) {
+                delayedList.remove(this)
+                val h = delegate
+                delegate = null
+                h
+            }
+            handle?.dispose()
+        }
+    }
 
     private class PendingTimeout(
         val deadlineNanos: Long,
+        val infinite: Boolean,
         val block: Runnable,
         val context: CoroutineContext,
-        @Volatile var cancelled: Boolean = false,
-        @Volatile var delegate: DisposableHandle? = null,
+        private val queueLock: Any,
+        private val timeoutList: MutableList<PendingTimeout>,
     ) : DisposableHandle {
+        val disposed = AtomicBoolean(false)
+        @Volatile
+        var delegate: DisposableHandle? = null
+
         override fun dispose() {
-            cancelled = true
-            delegate?.dispose()
+            disposed.set(true)
+            val handle = synchronized(queueLock) {
+                timeoutList.remove(this)
+                val h = delegate
+                delegate = null
+                h
+            }
+            handle?.dispose()
         }
     }
 
     private val lock = Any()
+    private var attaching = false
     private val immediate = ArrayDeque<Pair<CoroutineContext, Runnable>>()
     private val delayed = ArrayList<PendingDelay>()
     private val timeouts = ArrayList<PendingTimeout>()
 
+    fun canExecuteImmediately(): Boolean {
+        val ready = synchronized(lock) { !attaching && Win32RuntimeHooks.uiDispatcher != null }
+        return ready && (Win32RuntimeHooks.isOnUiThread?.invoke() ?: false)
+    }
+
     fun dispatchOrEnqueue(context: CoroutineContext, block: Runnable) {
         val target = synchronized(lock) {
-            val live = Win32RuntimeHooks.uiDispatcher
+            val live = if (!attaching) Win32RuntimeHooks.uiDispatcher else null
             if (live != null) {
                 live
             } else {
@@ -74,101 +107,171 @@ internal object PreWindowMainQueue {
     }
 
     fun scheduleDelayOrEnqueue(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
+        if (!continuation.isActive) return
+        var pending: PendingDelay? = null
         val target = synchronized(lock) {
-            val live = Win32RuntimeHooks.uiDispatcher
+            val live = if (!attaching) Win32RuntimeHooks.uiDispatcher else null
             if (live != null) {
                 live
             } else {
+                val infinite = timeMillis >= MAX_SAFE_DELAY_MS
                 val clampedMs = timeMillis.coerceAtLeast(0L).coerceAtMost(MAX_SAFE_DELAY_MS)
-                val entry = PendingDelay(System.nanoTime() + clampedMs * 1_000_000L, continuation)
+                val entry = PendingDelay(
+                    deadlineNanos = if (infinite) 0L else System.nanoTime() + clampedMs * 1_000_000L,
+                    infinite = infinite,
+                    continuation = continuation,
+                )
                 delayed.add(entry)
-                continuation.invokeOnCancellation {
-                    entry.cancelled = true
-                    synchronized(lock) { delayed.remove(entry) }
-                }
+                pending = entry
                 null
             }
         }
         if (target != null) {
             val uiDelay = target as? Delay
-            if (uiDelay != null) {
-                uiDelay.scheduleResumeAfterDelay(timeMillis, continuation)
-            } else {
-                target.dispatch(continuation.context, Runnable {
-                    if (continuation.isActive) {
-                        with(continuation) { target.resumeUndispatched(Unit) }
-                    }
-                })
+                ?: throw IllegalStateException(
+                    "Attached UI dispatcher ${target::class.java.name} must implement kotlinx.coroutines.Delay"
+                )
+            uiDelay.scheduleResumeAfterDelay(timeMillis, continuation)
+        } else {
+            val entry = pending ?: return
+            // Single cancellation owner for this continuation across pre-attach and post-attach states.
+            continuation.invokeOnCancellation {
+                entry.cancelFromContinuation(lock, delayed)
             }
         }
     }
 
     fun invokeOnTimeoutOrEnqueue(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle {
         val target = synchronized(lock) {
-            val live = Win32RuntimeHooks.uiDispatcher
+            val live = if (!attaching) Win32RuntimeHooks.uiDispatcher else null
             if (live != null) {
                 live
             } else {
+                val infinite = timeMillis >= MAX_SAFE_DELAY_MS
                 val clampedMs = timeMillis.coerceAtLeast(0L).coerceAtMost(MAX_SAFE_DELAY_MS)
-                val entry = PendingTimeout(System.nanoTime() + clampedMs * 1_000_000L, block, context)
+                val entry = PendingTimeout(
+                    deadlineNanos = if (infinite) 0L else System.nanoTime() + clampedMs * 1_000_000L,
+                    infinite = infinite,
+                    block = block,
+                    context = context,
+                    queueLock = lock,
+                    timeoutList = timeouts,
+                )
                 timeouts.add(entry)
                 return entry
             }
         }
         val uiDelay = target as? Delay
-        return if (uiDelay != null) {
-            uiDelay.invokeOnTimeout(timeMillis, block, context)
-        } else {
-            target.dispatch(context, block)
-            DisposableHandle {}
-        }
+            ?: throw IllegalStateException(
+                "Attached UI dispatcher ${target::class.java.name} must implement kotlinx.coroutines.Delay"
+            )
+        return uiDelay.invokeOnTimeout(timeMillis, block, context)
     }
 
     fun attach(dispatcher: CoroutineDispatcher) {
-        val flushedImmediate: List<Pair<CoroutineContext, Runnable>>
-        val flushedDelayed: List<PendingDelay>
-        val flushedTimeouts: List<PendingTimeout>
-        synchronized(lock) {
-            Win32RuntimeHooks.uiDispatcher = dispatcher
-            flushedImmediate = immediate.toList()
-            immediate.clear()
-            flushedDelayed = delayed.toList()
-            delayed.clear()
-            flushedTimeouts = timeouts.toList()
-            timeouts.clear()
-        }
-
-        for ((ctx, block) in flushedImmediate) {
-            dispatcher.dispatch(ctx, block)
-        }
-
-        val now = System.nanoTime()
         val uiDelay = dispatcher as? Delay
-        for (entry in flushedDelayed) {
-            if (entry.cancelled || !entry.continuation.isActive) continue
-            val remMs = ((entry.deadlineNanos - now) / 1_000_000L).coerceAtLeast(0L)
-            if (uiDelay != null) {
-                uiDelay.scheduleResumeAfterDelay(remMs, entry.continuation)
-            } else {
-                dispatcher.dispatch(entry.continuation.context, Runnable {
-                    if (entry.continuation.isActive) {
-                        with(entry.continuation) { dispatcher.resumeUndispatched(Unit) }
-                    }
-                })
-            }
+            ?: throw IllegalArgumentException(
+                "Attached UI dispatcher ${dispatcher::class.java.name} must implement kotlinx.coroutines.Delay"
+            )
+        synchronized(lock) {
+            check(!attaching) { "Concurrent attachUiDispatcher call detected" }
+            attaching = true
         }
-
-        for (entry in flushedTimeouts) {
-            if (entry.cancelled) continue
-            val remMs = ((entry.deadlineNanos - now) / 1_000_000L).coerceAtLeast(0L)
-            if (uiDelay != null) {
-                val handle = uiDelay.invokeOnTimeout(remMs, entry.block, entry.context)
-                entry.delegate = handle
-                if (entry.cancelled) {
-                    handle.dispose()
+        var published = false
+        try {
+            while (true) {
+                val flushedImmediate: List<Pair<CoroutineContext, Runnable>>
+                val flushedDelayed: List<PendingDelay>
+                val flushedTimeouts: List<PendingTimeout>
+                synchronized(lock) {
+                    if (immediate.isEmpty() && delayed.isEmpty() && timeouts.isEmpty()) {
+                        // Publish only after every buffered task has been enqueued onto `dispatcher`
+                        // in strict FIFO order so concurrent callers cannot overtake earlier work.
+                        Win32RuntimeHooks.uiDispatcher = dispatcher
+                        attaching = false
+                        published = true
+                        return
+                    }
+                    flushedImmediate = immediate.toList()
+                    immediate.clear()
+                    flushedDelayed = delayed.toList()
+                    delayed.clear()
+                    flushedTimeouts = timeouts.toList()
+                    timeouts.clear()
                 }
-            } else {
-                dispatcher.dispatch(entry.context, entry.block)
+
+                for ((ctx, block) in flushedImmediate) {
+                    dispatcher.dispatch(ctx, block)
+                }
+
+                val now = System.nanoTime()
+                for (entry in flushedDelayed) {
+                    if (entry.completed.get() || !entry.continuation.isActive) continue
+                    val remMs = if (entry.infinite) {
+                        Long.MAX_VALUE
+                    } else {
+                        ((entry.deadlineNanos - now) / 1_000_000L).coerceAtLeast(0L)
+                    }
+                    // Use invokeOnTimeout rather than scheduleResumeAfterDelay so the continuation's
+                    // single invokeOnCancellation handler is never registered twice.
+                    val handle = uiDelay.invokeOnTimeout(
+                        remMs,
+                        Runnable {
+                            if (entry.completed.compareAndSet(false, true) && entry.continuation.isActive) {
+                                entry.delegate = null
+                                with(entry.continuation) { dispatcher.resumeUndispatched(Unit) }
+                            }
+                        },
+                        entry.continuation.context,
+                    )
+                    val disposeNow = synchronized(lock) {
+                        if (entry.completed.get()) {
+                            true
+                        } else {
+                            entry.delegate = handle
+                            false
+                        }
+                    }
+                    if (disposeNow) {
+                        handle.dispose()
+                    }
+                }
+
+                for (entry in flushedTimeouts) {
+                    if (entry.disposed.get()) continue
+                    val remMs = if (entry.infinite) {
+                        Long.MAX_VALUE
+                    } else {
+                        ((entry.deadlineNanos - now) / 1_000_000L).coerceAtLeast(0L)
+                    }
+                    val handle = uiDelay.invokeOnTimeout(
+                        remMs,
+                        Runnable {
+                            if (!entry.disposed.get()) {
+                                entry.delegate = null
+                                entry.block.run()
+                            }
+                        },
+                        entry.context,
+                    )
+                    val disposeNow = synchronized(lock) {
+                        if (entry.disposed.get()) {
+                            true
+                        } else {
+                            entry.delegate = handle
+                            false
+                        }
+                    }
+                    if (disposeNow) {
+                        handle.dispose()
+                    }
+                }
+            }
+        } finally {
+            if (!published) {
+                synchronized(lock) {
+                    attaching = false
+                }
             }
         }
     }
@@ -194,7 +297,7 @@ internal class Win32MainCoroutineDispatcher(
 
     override fun isDispatchNeeded(context: CoroutineContext): Boolean {
         if (!invokeImmediately) return true
-        return !(Win32RuntimeHooks.isOnUiThread?.invoke() ?: false)
+        return !PreWindowMainQueue.canExecuteImmediately()
     }
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {

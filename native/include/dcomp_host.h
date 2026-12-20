@@ -115,6 +115,12 @@ typedef enum DcompDecorationMode {
     DCOMP_DECORATION_CLIENT_SIDE = 2,
 } DcompDecorationMode;
 
+typedef enum DcompSystemTheme {
+    DCOMP_SYSTEM_THEME_UNKNOWN = 0,
+    DCOMP_SYSTEM_THEME_LIGHT   = 1,
+    DCOMP_SYSTEM_THEME_DARK    = 2,
+} DcompSystemTheme;
+
 typedef enum DcompEventType {
     DCOMP_EVENT_NONE               = 0,
     DCOMP_EVENT_CLOSE_REQUESTED    = 1,
@@ -159,6 +165,15 @@ typedef struct DcompEvent {
     uint64_t reserved;      // offset 56 (key-down: low 32 bits = typed Unicode codepoint, 0 if none)
 } DcompEvent;
 
+typedef struct DcompWindowPlacement {
+    uint32_t struct_size;
+    int32_t  x;
+    int32_t  y;
+    int32_t  width;
+    int32_t  height;
+    int32_t  mode; // DCOMP_PLACEMENT_*
+} DcompWindowPlacement;
+
 typedef struct DcompWindowConfig {
     uint32_t struct_size;
     uint32_t width_dp;       // logical width at window DPI
@@ -172,7 +187,8 @@ typedef struct DcompWindowConfig {
     int32_t  always_on_top;  // 1 = WS_EX_TOPMOST
     int32_t  prefer_warp;    // 1 = force WARP software D3D12 adapter
     int32_t  debug_layer;    // 1 = enable D3D12 debug layer & info queue
-    const uint16_t* title_utf16;
+    const uint16_t* title_utf16;                  // offset 48
+    const DcompWindowPlacement* initial_placement; // offset 56 (optional; applied before graphics init)
 } DcompWindowConfig;
 
 typedef struct DcompD3D12Handles {
@@ -207,15 +223,6 @@ typedef struct DcompGLHandles {
     uint64_t get_proc_ctx_ptr;  // offset 72 (void* ctx for GrGLMakeAssembledInterface)
     uint64_t get_proc_fn_ptr;   // offset 80 (void* (*)(void*, const char*))
 } DcompGLHandles;
-
-typedef struct DcompWindowPlacement {
-    uint32_t struct_size;
-    int32_t  x;
-    int32_t  y;
-    int32_t  width;
-    int32_t  height;
-    int32_t  mode; // DCOMP_PLACEMENT_*
-} DcompWindowPlacement;
 
 typedef void (*DcompEventCallback)(void* user_data, const DcompEvent* event);
 typedef void (*DcompSyncResizeCallback)(void* user_data, uint32_t width_px, uint32_t height_px, float dpi_scale);
@@ -307,13 +314,15 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(DcompWindow* win, const uint16_t*
 DCOMP_API DcompResult dcomp_open_uri(const uint16_t* utf16_uri);
 DCOMP_API uint64_t    dcomp_window_get_hwnd(DcompWindow* win);
 DCOMP_API uint32_t    dcomp_get_wheel_scroll_lines(void);
-DCOMP_API void        dcomp_window_bring_to_front(DcompWindow* win);
+DCOMP_API int32_t     dcomp_window_bring_to_front(DcompWindow* win, const uint16_t* activation_token_utf16);
 DCOMP_API int32_t     dcomp_window_get_decoration_mode(DcompWindow* win);
+DCOMP_API int32_t     dcomp_window_is_configured(DcompWindow* win);
 DCOMP_API void        dcomp_window_begin_move(DcompWindow* win);
 DCOMP_API void        dcomp_window_begin_resize(DcompWindow* win, int32_t edge);
 DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px);
-DCOMP_API int32_t     dcomp_get_system_dark_theme(void);
+DCOMP_API int32_t     dcomp_get_system_theme(void);
 DCOMP_API uint32_t    dcomp_get_double_click_time_ms(void);
+DCOMP_API void        dcomp_window_get_double_click_size_px(DcompWindow* win, uint32_t* out_w_px, uint32_t* out_h_px);
 
 // Synthetic D3D12/DXGI underlay producer (for sample & verification harness)
 DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t width, uint32_t height, DcompSyntheticUnderlay** out_synth);

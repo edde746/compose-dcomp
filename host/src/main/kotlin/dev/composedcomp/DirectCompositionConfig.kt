@@ -37,5 +37,10 @@ public data class DirectCompositionConfig(
     init {
         require(widthDp > 0) { "widthDp must be > 0, got $widthDp" }
         require(heightDp > 0) { "heightDp must be > 0, got $heightDp" }
+        initialPlacement?.let { p ->
+            require(p.width > 0 && p.height > 0) {
+                "initialPlacement dimensions must be > 0, got ${p.width}x${p.height}"
+            }
+        }
     }
 }

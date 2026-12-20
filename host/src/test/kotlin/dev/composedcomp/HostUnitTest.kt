@@ -15,13 +15,16 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.lang.foreign.MemoryLayout
+import java.lang.foreign.MemorySegment
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class HostUnitTest {
@@ -32,8 +35,9 @@ class HostUnitTest {
         assertEquals(8L, DcompAbi.EVENT_LAYOUT.byteAlignment())
         assertEquals(48L, DcompAbi.EVENT_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("timestamp_ms")))
 
-        assertEquals(56L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteSize())
+        assertEquals(64L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteSize())
         assertEquals(48L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("title_utf16")))
+        assertEquals(56L, DcompAbi.WINDOW_CONFIG_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("initial_placement")))
 
         assertEquals(56L, DcompAbi.D3D12_HANDLES_LAYOUT.byteSize())
         assertEquals(32L, DcompAbi.D3D12_HANDLES_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("adapter_ptr")))
@@ -151,8 +155,21 @@ class HostUnitTest {
     fun `DirectCompositionConfig and setIconBgra reject invalid and overflowing dimensions`() {
         assertFailsWith<IllegalArgumentException> { DirectCompositionConfig(widthDp = 0, heightDp = 100) }
         assertFailsWith<IllegalArgumentException> { DirectCompositionConfig(widthDp = 100, heightDp = -5) }
+        assertFailsWith<IllegalArgumentException> {
+            DirectCompositionConfig(
+                initialPlacement = WindowPlacementSnapshot(0, 0, 0, 400, WindowPlacementMode.Normal)
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DirectCompositionConfig(
+                initialPlacement = WindowPlacementSnapshot(0, 0, 400, -1, WindowPlacementMode.Normal)
+            )
+        }
 
         val state = DirectCompositionWindowState()
+        assertEquals(WindowSystemTheme.Unknown, state.systemTheme)
+        assertTrue(state.isVisible)
+        assertTrue(state.doubleClickSizePx.width > 0 && state.doubleClickSizePx.height > 0)
         // 65536 * 65536 * 4 overflows 32-bit Int to 0 -> MUST be rejected!
         assertFailsWith<IllegalArgumentException> {
             state.setIconBgra(ByteArray(16), width = 65536, height = 65536)
@@ -218,17 +235,47 @@ class HostUnitTest {
     }
 
     @Test
-    fun `Win32PointerIcons None and ProGuard rules are packaged cleanly`() {
+    fun `Win32PointerIcons None and ProGuard rules match real reflection and FFM signatures`() {
         assertTrue(Win32PointerIcons.None != Win32PointerIcons.Default)
         assertEquals(2, DcompAbi.ABI_VERSION)
 
         val cl = DirectCompositionConfig::class.java.classLoader
         val hostRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-host.pro")
             ?.bufferedReader()?.use { it.readText() }
-        assertTrue(!hostRules.isNullOrBlank() && hostRules.contains("EventUpcallBridge"))
+        assertTrue(!hostRules.isNullOrBlank())
+        assertTrue(hostRules.contains("EventUpcallBridge"))
+        assertTrue(hostRules.contains("SyncResizeUpcallBridge"))
+        assertTrue(hostRules.contains("public static kotlin.coroutines.CoroutineContext getPostDelayedDispatcher();"))
+        assertFalse(hostRules.contains("CoroutineDispatcher getPostDelayedDispatcher"))
 
         val shimsRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-shims.pro")
             ?.bufferedReader()?.use { it.readText() }
-        assertTrue(!shimsRules.isNullOrBlank() && shimsRules.contains("Win32MainDispatcherFactory"))
+        assertTrue(!shimsRules.isNullOrBlank())
+        assertTrue(shimsRules.contains("Win32MainDispatcherFactory"))
+        assertTrue(shimsRules.contains("public static kotlin.coroutines.CoroutineContext getPostDelayedDispatcher();"))
+        assertFalse(shimsRules.contains("CoroutineDispatcher getPostDelayedDispatcher"))
+
+        // Verify every reflectively bound class/method signature named in ProGuard rules actually exists
+        val actualsMethod = Class.forName("androidx.compose.ui.Actuals_desktopKt")
+            .getDeclaredMethod("getPostDelayedDispatcher")
+        assertEquals(CoroutineContext::class.java, actualsMethod.returnType)
+
+        val eventUpcall = Class.forName("dev.composedcomp.internal.DcompNative\$EventUpcallBridge")
+            .getDeclaredMethod("invoke", MemorySegment::class.java, MemorySegment::class.java)
+        assertEquals(Void.TYPE, eventUpcall.returnType)
+
+        val resizeUpcall = Class.forName("dev.composedcomp.internal.DcompNative\$SyncResizeUpcallBridge")
+            .getDeclaredMethod(
+                "invoke",
+                MemorySegment::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+            )
+        assertEquals(Void.TYPE, resizeUpcall.returnType)
+
+        val skikoLibClass = Class.forName("org.jetbrains.skiko.Library")
+        assertNotNull(skikoLibClass.getDeclaredField("INSTANCE"))
+        assertEquals(Void.TYPE, skikoLibClass.getDeclaredMethod("load").returnType)
     }
 }

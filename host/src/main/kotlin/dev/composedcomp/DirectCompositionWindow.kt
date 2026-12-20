@@ -1,10 +1,13 @@
 package dev.composedcomp
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.LocalSystemTheme
+import androidx.compose.ui.SystemTheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.input.InputMode
@@ -168,24 +171,13 @@ public interface DirectCompositionWindowScope {
     public fun showWindowMenu(xPx: Int, yPx: Int)
 
     /**
-     * Dispatches a synthetic [KeyEvent] into the Compose scene's focused element.
-     * Safe to call from any thread (marshals to the UI thread if off-thread).
+     * Dispatches a synthetic [KeyEvent] synchronously into the Compose scene's focused element.
+     *
+     * Must be called on the native UI thread (use [runOnUiThread] or `Dispatchers.Main` from
+     * background threads so callers can guard injected events against native key events).
+     * Returns whether Compose consumed the event.
      */
     public fun sendKeyEvent(event: KeyEvent): Boolean
-
-    /**
-     * Convenience helper to inject a synthetic key press or release (e.g. from a gamepad or remote)
-     * into the focused Compose element. Safe to call from any thread.
-     */
-    public fun injectKeyEvent(
-        key: Key,
-        type: KeyEventType,
-        codePoint: Int = 0,
-        isCtrlPressed: Boolean = false,
-        isMetaPressed: Boolean = false,
-        isAltPressed: Boolean = false,
-        isShiftPressed: Boolean = false,
-    ): Boolean
 
     /**
      * Requests the window to commit its compositor surface / visual tree (`IDCompositionDevice::Commit`
@@ -195,8 +187,9 @@ public interface DirectCompositionWindowScope {
     public fun requestCommit()
 
     /**
-     * Registers a listener invoked on the UI thread immediately after each Compose frame is presented
-     * and committed. Returns an [AutoCloseable] to unregister.
+     * Registers a listener invoked on the UI thread after every successful parent compositor commit
+     * (both Compose frame presents and bare [requestCommit] commits when Compose UI is static).
+     * Returns an [AutoCloseable] to unregister.
      */
     public fun addOnFramePresentedListener(listener: (FrameTelemetry) -> Unit): AutoCloseable
 
@@ -412,6 +405,8 @@ public fun runDirectCompositionWindow(
     var frameSlotAcquired = false
     var frameWaitStartNanos = 0L
     var inRenderFrame = false
+    var inPrepareLayout = false
+    var inPrepareDraw = false
     var inSyncResize = false
     var inModalSizeMove = false
     var pendingResize: Triple<Int, Int, Float>? = null
@@ -434,8 +429,6 @@ public fun runDirectCompositionWindow(
     val graphicsBeforeReleaseListeners = CopyOnWriteArrayList<() -> Unit>()
     val graphicsRecreatedListeners = CopyOnWriteArrayList<() -> Unit>()
     val framePresentedListeners = CopyOnWriteArrayList<(FrameTelemetry) -> Unit>()
-    val cursorVisible = AtomicBoolean(state.isCursorVisible)
-    var lastComposeCursorId = Win32RuntimeHooks.CURSOR_ARROW
     var currentDoubleClickTimeoutMs = 400L
 
     var skikoHost: SkikoD3D12SurfaceHost? = null
@@ -513,13 +506,14 @@ public fun runDirectCompositionWindow(
             }
         }
 
+        // Set hooksInstalled BEFORE mutating any hook so even a failed attach restores prior hooks in finally.
+        hooksInstalled = true
         Win32RuntimeHooks.isOnUiThread = { uiDispatcher.isOnUiThread() }
         Win32RuntimeHooks.clipboardGetText = safeClipboardGet
         Win32RuntimeHooks.clipboardSetText = safeClipboardSet
         Win32RuntimeHooks.wheelScrollLinesProvider = { loadedNative.getWheelScrollLines() }
         // Attach the live UI dispatcher and flush any pre-window Dispatchers.Main work onto it in FIFO order
         Win32RuntimeHooks.attachUiDispatcher(uiDispatcher)
-        hooksInstalled = true
 
         // Fail fast if upstream Compose/Skiko JARs shadowed our zero-AWT shims
         verifyZeroAwtShimsActive(uiDispatcher)
@@ -542,11 +536,9 @@ public fun runDirectCompositionWindow(
             densityProvider = { currentDpiScale },
             doubleClickTimeoutProvider = { currentDoubleClickTimeoutMs },
             onSetCursorId = { cursorId ->
-                lastComposeCursorId = cursorId
                 val cur = winHandle
                 if (handleAlive.get() && cur != null) {
-                    val effective = if (cursorVisible.get()) cursorId else Win32RuntimeHooks.CURSOR_NONE
-                    loadedNative.setCursor(cur, effective)
+                    loadedNative.setCursor(cur, cursorId)
                 }
             },
         )
@@ -571,20 +563,54 @@ public fun runDirectCompositionWindow(
             layoutDirection = LayoutDirection.Ltr,
             size = IntSize(config.widthDp, config.heightDp),
             platformContext = platformContext,
-            invalidateLayout = markComposeDirty,
-            invalidateDraw = markComposeDirty,
+            invalidateLayout = {
+                // Layout invalidations raised synchronously by recomposer.performFrame() are
+                // satisfied immediately by composeScene.measureAndLayout() in this same frame.
+                if (!inPrepareLayout) {
+                    markComposeDirty()
+                }
+            },
+            invalidateDraw = {
+                // Draw invalidations raised synchronously by performFrame() / measureAndLayout()
+                // are satisfied immediately by composeScene.draw() in this same frame.
+                if (!inPrepareLayout && !inPrepareDraw) {
+                    markComposeDirty()
+                }
+            },
         )
         scene = composeScene
+
+        fun placementModeToNative(mode: WindowPlacementMode): Int = when (mode) {
+            WindowPlacementMode.Normal -> DcompAbi.PLACEMENT_NORMAL
+            WindowPlacementMode.Minimized -> DcompAbi.PLACEMENT_MINIMIZED
+            WindowPlacementMode.Maximized -> DcompAbi.PLACEMENT_MAXIMIZED
+            WindowPlacementMode.Fullscreen -> DcompAbi.PLACEMENT_FULLSCREEN
+        }
+
+        fun toSystemTheme(nativeTheme: Int): WindowSystemTheme = when (nativeTheme) {
+            DcompAbi.SYSTEM_THEME_DARK -> WindowSystemTheme.Dark
+            DcompAbi.SYSTEM_THEME_LIGHT -> WindowSystemTheme.Light
+            else -> WindowSystemTheme.Unknown
+        }
+
+        @Suppress("DEPRECATION")
+        fun toComposeSystemTheme(theme: WindowSystemTheme): SystemTheme = when (theme) {
+            WindowSystemTheme.Dark -> SystemTheme.Dark
+            WindowSystemTheme.Light -> SystemTheme.Light
+            WindowSystemTheme.Unknown -> SystemTheme.Unknown
+        }
 
         val effectiveTitle = if (state.title.isNotEmpty()) state.title else config.title
         val effectiveDarkTitleBar = state.darkTitleBar && config.darkTitleBar
         val effectiveAlwaysOnTop = state.alwaysOnTop || config.alwaysOnTop
         state.syncInitialFlags(darkTitleBar = effectiveDarkTitleBar, alwaysOnTop = effectiveAlwaysOnTop)
-        config.initialPlacement?.let { initPlacement ->
-            state.updatePlacementModeFromNative(initPlacement.mode)
+        val initialNativePlacement = config.initialPlacement?.let { p ->
+            state.updatePlacementModeFromNative(p.mode)
+            NativePlacement(p.x, p.y, p.width, p.height, placementModeToNative(p.mode))
         }
 
-        // Claim the prewarmed D3D12 device, create hidden HWND, composition swapchain, and DirectComposition tree.
+        // Claim the prewarmed D3D12 device, create hidden HWND/Wayland surface, apply initialPlacement
+        // BEFORE graphics creation so Frame 0 swapchain & Skia surface match final geometry (zero flash!).
         val wh = loadedNative.createWindow(
             widthDp = config.widthDp,
             heightDp = config.heightDp,
@@ -598,6 +624,7 @@ public fun runDirectCompositionWindow(
             preferWarp = config.preferWarp,
             debugLayer = config.enableDebugLayer,
             title = effectiveTitle,
+            initialPlacement = initialNativePlacement,
         )
         winHandle = wh
         handleAlive.set(true)
@@ -605,30 +632,19 @@ public fun runDirectCompositionWindow(
             loadedNative.setAppId(wh, config.appId)
         }
 
-        // Apply saved initial placement BEFORE creating Skiko surfaces or showing the window (zero flash!)
-        config.initialPlacement?.let { p ->
-            val modeCode = when (p.mode) {
-                WindowPlacementMode.Normal -> DcompAbi.PLACEMENT_NORMAL
-                WindowPlacementMode.Minimized -> DcompAbi.PLACEMENT_MINIMIZED
-                WindowPlacementMode.Maximized -> DcompAbi.PLACEMENT_MAXIMIZED
-                WindowPlacementMode.Fullscreen -> DcompAbi.PLACEMENT_FULLSCREEN
-            }
-            if (p.width > 0 && p.height > 0) {
-                loadedNative.setPlacement(wh, NativePlacement(p.x, p.y, p.width, p.height, modeCode))
-            }
+        fun refreshOsInputSettings() {
+            currentDoubleClickTimeoutMs = loadedNative.getDoubleClickTimeMs()
+            state.updateDoubleClickTimeoutMillis(currentDoubleClickTimeoutMs)
+            val (dblW, dblH) = loadedNative.getDoubleClickSizePx(wh)
+            state.updateDoubleClickSizePx(IntSize(dblW, dblH))
         }
 
-        // Query initial OS appearance, double-click time, and decoration mode (SSD vs GNOME CSD)
-        val initialDark = loadedNative.getSystemDarkTheme()
-        currentDoubleClickTimeoutMs = loadedNative.getDoubleClickTimeMs()
+        // Query initial OS appearance, double-click metrics, and decoration mode (SSD vs GNOME CSD)
+        state.updateSystemTheme(toSystemTheme(loadedNative.getSystemTheme()))
+        refreshOsInputSettings()
         val initialDecoMode = loadedNative.getDecorationMode(wh)
-        state.updateSystemDarkTheme(initialDark)
-        state.updateDoubleClickTimeoutMillis(currentDoubleClickTimeoutMs)
         state.updateUsesClientSideDecorations(initialDecoMode == DcompAbi.DECORATION_CLIENT_SIDE)
-        state.updateVisibleFromHost(config.visibleOnStart)
-        if (!cursorVisible.get()) {
-            loadedNative.setCursor(wh, Win32RuntimeHooks.CURSOR_NONE)
-        }
+        state.updateVisibleFromHost(false)
         debugLayerActive = if (config.enableDebugLayer) loadedNative.isDebugLayerActive(wh) else false
 
         val cbArena = Arena.ofConfined()
@@ -728,6 +744,27 @@ public fun runDirectCompositionWindow(
             return true
         }
 
+        val isWaylandBackend = host.backendType == DcompAbi.BACKEND_WL_EGL
+
+        fun notifyParentCommit(finishNs: Long) {
+            val telemetry = FrameTelemetry(
+                composePresentCount = composePresentCount,
+                syncResizeCount = syncResizeCount,
+                lastFrameNanos = finishNs,
+                isWarpAdapter = isWarp,
+                adapterName = adapterName,
+            )
+            state.updateTelemetry(telemetry)
+            onFramePresented?.invoke(telemetry)
+            for (listener in framePresentedListeners) {
+                try {
+                    listener(telemetry)
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                }
+            }
+        }
+
         fun renderComposeFrame(syncInterval: Int) {
             if (inRenderFrame || !running.get()) return
             inRenderFrame = true
@@ -743,9 +780,19 @@ public fun runDirectCompositionWindow(
                 try {
                     uiDispatcher.drainDueTasks(safeHandleException)
                     oofe.drain()
-                    recomposer.performFrame(now)
+                    inPrepareLayout = true
+                    try {
+                        recomposer.performFrame(now)
+                    } finally {
+                        inPrepareLayout = false
+                    }
                     uiDispatcher.drainDueTasks(safeHandleException)
-                    composeScene.measureAndLayout()
+                    inPrepareDraw = true
+                    try {
+                        composeScene.measureAndLayout()
+                    } finally {
+                        inPrepareDraw = false
+                    }
                 } catch (t: Throwable) {
                     safeHandleException(t)
                 }
@@ -771,6 +818,9 @@ public fun runDirectCompositionWindow(
                     skiaCanvas.restoreToCount(saveCount)
                 }
 
+                // Consume dirtyVisuals BEFORE presentAndCommit so a requestCommit() arriving during
+                // or immediately after the native commit is preserved for the next pass.
+                dirtyVisuals.set(false)
                 surface.flushAndSubmit(syncCpu = false)
                 val presentRes = loadedNative.presentAndCommit(wh, syncInterval, 0)
                 if (presentRes == DcompAbi.ERR_DEVICE_LOST) {
@@ -781,28 +831,12 @@ public fun runDirectCompositionWindow(
 
                 consecutiveDeviceLost = 0
                 composePresentCount++
-                dirtyVisuals.set(false)
-                if (recomposer.hasPendingWork() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw) {
+                if (composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw) {
                     dirtyCompose.set(true)
                 }
                 val finishNs = System.nanoTime()
                 frameTimestamps?.add(finishNs)
-                val telemetry = FrameTelemetry(
-                    composePresentCount = composePresentCount,
-                    syncResizeCount = syncResizeCount,
-                    lastFrameNanos = finishNs,
-                    isWarpAdapter = isWarp,
-                    adapterName = adapterName,
-                )
-                state.updateTelemetry(telemetry)
-                onFramePresented?.invoke(telemetry)
-                for (listener in framePresentedListeners) {
-                    try {
-                        listener(telemetry)
-                    } catch (t: Throwable) {
-                        safeHandleException(t)
-                    }
-                }
+                notifyParentCommit(finishNs)
             } finally {
                 inRenderFrame = false
             }
@@ -843,8 +877,13 @@ public fun runDirectCompositionWindow(
                         state.updateSyncResizeCount(syncResizeCount)
                         frameSlotAcquired = false
                         frameWaitStartNanos = 0L
-                        // Present synchronously inside WM_SIZE with syncInterval=0 + atomic DComp::Commit for zero-flash live resize
-                        renderComposeFrame(syncInterval = 0)
+                        // Never present while hidden or before Wayland xdg_surface.configure completes,
+                        // otherwise a hidden resize callback would attach a buffer and remap the window.
+                        if (isVisible.get() && (!isWaylandBackend || loadedNative.isConfigured(wh))) {
+                            renderComposeFrame(syncInterval = 0)
+                        } else {
+                            dirtyCompose.set(true)
+                        }
                     }
                     target = pendingResize
                 }
@@ -887,9 +926,8 @@ public fun runDirectCompositionWindow(
                         }
                     }
                     DcompAbi.EVENT_THEME_CHANGED -> {
-                        state.updateSystemDarkTheme(ev.i0 != 0)
-                        currentDoubleClickTimeoutMs = loadedNative.getDoubleClickTimeMs()
-                        state.updateDoubleClickTimeoutMillis(currentDoubleClickTimeoutMs)
+                        state.updateSystemTheme(toSystemTheme(ev.i0))
+                        refreshOsInputSettings()
                         dirtyCompose.set(true)
                     }
                     DcompAbi.EVENT_DECORATION_CHANGED -> {
@@ -902,6 +940,7 @@ public fun runDirectCompositionWindow(
                         composeScene.density = Density(scale)
                         windowInfo.containerDpSize = DpSize((host.widthPx / scale).dp, (host.heightPx / scale).dp)
                         state.updateNativeMetrics(host.widthPx, host.heightPx, scale)
+                        refreshOsInputSettings()
                         dirtyCompose.set(true)
                     }
                     DcompAbi.EVENT_RESIZED -> {
@@ -1076,11 +1115,12 @@ public fun runDirectCompositionWindow(
                     }
                     DcompAbi.EVENT_WAKE -> {
                         uiDispatcher.clearWakeFlag()
-                        if (inModalSizeMove && !inRenderFrame && !inSyncResize && !isMinimized.get() && isVisible.get()) {
+                        val canModalPresent = inModalSizeMove && !inRenderFrame && !inSyncResize &&
+                            !isMinimized.get() && isVisible.get() && (!isWaylandBackend || loadedNative.isConfigured(wh))
+                        if (canModalPresent) {
                             uiDispatcher.drainDueTasks(safeHandleException)
                             oofe.drain()
                             val needsModalFrame = dirtyCompose.get() ||
-                                recomposer.hasPendingWork() ||
                                 composeScene.hasPendingMeasureOrLayout ||
                                 composeScene.hasPendingDraw
                             if (needsModalFrame) {
@@ -1089,6 +1129,8 @@ public fun runDirectCompositionWindow(
                                 val cRes = loadedNative.commitVisuals(wh)
                                 if (cRes == DcompAbi.ERR_DEVICE_LOST) {
                                     handleDeviceLost()
+                                } else if (cRes == DcompAbi.OK) {
+                                    notifyParentCommit(System.nanoTime())
                                 }
                             }
                         }
@@ -1164,30 +1206,17 @@ public fun runDirectCompositionWindow(
                 check(res == DcompAbi.OK) { "dcomp_window_set_bounds_px failed: ${DcompAbi.resultName(res)}" }
             }
         }
-        val isWaylandBackend = host.backendType == DcompAbi.BACKEND_WL_EGL
-
-        fun dispatchSyntheticKeyEvent(event: KeyEvent): Boolean {
-            if (!handleAlive.get()) return false
-            if (uiDispatcher.isOnUiThread() && !inRenderFrame && !inSyncResize) {
-                platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
-                val consumed = composeScene.sendKeyEvent(event)
-                dirtyCompose.set(true)
-                return consumed
+        fun applyVisibleState(wantVisible: Boolean) {
+            if (!wantVisible) {
+                isVisible.set(false)
+                state.updateVisibleFromHost(false)
+                loadedNative.showWindow(wh, false)
+                return
             }
-            uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
-                if (handleAlive.get()) {
-                    platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
-                    composeScene.sendKeyEvent(event)
-                    dirtyCompose.set(true)
-                }
-            })
-            return false
-        }
-
-        fun showWindowWithCurrentPlacement() {
-            isVisible.set(true)
-            state.updateVisibleFromHost(true)
+            if (isVisible.get()) return
             if (isWaylandBackend) {
+                isVisible.set(true)
+                state.updateVisibleFromHost(true)
                 loadedNative.showWindow(wh, true)
                 when (state.placementMode) {
                     WindowPlacementMode.Maximized -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
@@ -1201,21 +1230,48 @@ public fun runDirectCompositionWindow(
                 frameSlotAcquired = false
                 frameWaitStartNanos = 0L
                 dirtyCompose.set(true)
-                renderComposeFrame(syncInterval = 0)
-            } else {
-                if (composePresentCount == 0L) {
+                // Present immediately if already configured (initial start); on remap after hide,
+                // wait asynchronously in the main loop until xdg_surface.configure arrives.
+                if (!isMinimized.get() && loadedNative.isConfigured(wh)) {
                     renderComposeFrame(syncInterval = 0)
                 }
+            } else {
                 when (state.placementMode) {
-                    WindowPlacementMode.Normal -> loadedNative.showWindow(wh, true)
-                    WindowPlacementMode.Maximized -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
-                    WindowPlacementMode.Minimized -> {
-                        isMinimized.set(true)
-                        loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
-                    }
                     WindowPlacementMode.Fullscreen -> {
-                        loadedNative.showWindow(wh, true)
+                        // Establish fullscreen borderless geometry while still hidden so Frame 0
+                        // renders at fullscreen dimensions with zero normal-window flash.
                         loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_FULLSCREEN)
+                        if (composePresentCount == 0L || dirtyCompose.get()) {
+                            renderComposeFrame(syncInterval = 0)
+                        }
+                        isVisible.set(true)
+                        state.updateVisibleFromHost(true)
+                        loadedNative.showWindow(wh, true)
+                    }
+                    WindowPlacementMode.Normal -> {
+                        if (composePresentCount == 0L) {
+                            renderComposeFrame(syncInterval = 0)
+                        }
+                        isVisible.set(true)
+                        state.updateVisibleFromHost(true)
+                        loadedNative.showWindow(wh, true)
+                    }
+                    WindowPlacementMode.Maximized -> {
+                        if (composePresentCount == 0L) {
+                            renderComposeFrame(syncInterval = 0)
+                        }
+                        isVisible.set(true)
+                        state.updateVisibleFromHost(true)
+                        loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
+                    }
+                    WindowPlacementMode.Minimized -> {
+                        if (composePresentCount == 0L) {
+                            renderComposeFrame(syncInterval = 0)
+                        }
+                        isMinimized.set(true)
+                        isVisible.set(true)
+                        state.updateVisibleFromHost(true)
+                        loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
                     }
                 }
                 dirtyCompose.set(true)
@@ -1224,32 +1280,29 @@ public fun runDirectCompositionWindow(
 
         state.onVisibleChanged = { wantVisible ->
             runWindowMutationSafe(deferIfInFrame = true) {
-                if (wantVisible) {
-                    if (!isVisible.get()) {
-                        showWindowWithCurrentPlacement()
-                    }
-                } else {
-                    isVisible.set(false)
-                    loadedNative.showWindow(wh, false)
-                }
+                applyVisibleState(wantVisible)
             }
         }
-        state.onBringToFront = {
-            runWindowMutationSafe {
+        state.onBringToFront = { token ->
+            if (!handleAlive.get()) {
+                false
+            } else if (uiDispatcher.isOnUiThread() && !inRenderFrame && !inSyncResize) {
                 if (!isVisible.get()) {
-                    showWindowWithCurrentPlacement()
+                    applyVisibleState(true)
                 }
-                loadedNative.bringToFront(wh)
+                loadedNative.bringToFront(wh, token)
+            } else {
+                uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
+                    if (handleAlive.get()) {
+                        if (!isVisible.get()) {
+                            applyVisibleState(true)
+                        }
+                        loadedNative.bringToFront(wh, token)
+                    }
+                })
+                false
             }
         }
-        state.onCursorVisibleChanged = { wantVisible ->
-            cursorVisible.set(wantVisible)
-            runWindowMutationSafe {
-                val effective = if (wantVisible) lastComposeCursorId else Win32RuntimeHooks.CURSOR_NONE
-                loadedNative.setCursor(wh, effective)
-            }
-        }
-        state.onSendKeyEvent = ::dispatchSyntheticKeyEvent
 
         state.onRequestClose = {
             shouldClose.set(true)
@@ -1355,28 +1408,15 @@ public fun runDirectCompositionWindow(
                 }
             }
 
-            override fun sendKeyEvent(event: KeyEvent): Boolean =
-                dispatchSyntheticKeyEvent(event)
-
-            override fun injectKeyEvent(
-                key: Key,
-                type: KeyEventType,
-                codePoint: Int,
-                isCtrlPressed: Boolean,
-                isMetaPressed: Boolean,
-                isAltPressed: Boolean,
-                isShiftPressed: Boolean,
-            ): Boolean = dispatchSyntheticKeyEvent(
-                KeyEvent(
-                    key = key,
-                    type = type,
-                    codePoint = codePoint,
-                    isCtrlPressed = isCtrlPressed,
-                    isMetaPressed = isMetaPressed,
-                    isAltPressed = isAltPressed,
-                    isShiftPressed = isShiftPressed,
-                )
-            )
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                assertOnUiThread("sendKeyEvent")
+                if (!handleAlive.get()) return false
+                platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
+                val consumed = composeScene.sendKeyEvent(event)
+                dirtyCompose.set(true)
+                safeWakeWindow()
+                return consumed
+            }
 
             override fun requestCommit() {
                 dirtyVisuals.set(true)
@@ -1418,40 +1458,21 @@ public fun runDirectCompositionWindow(
         loadedNative.setCallbacks(cbArena, wh, ::handleNativeEvent, ::applySyncResize)
 
         composeScene.setContent {
-            if (config.decorated && config.autoClientSideDecorations && state.usesClientSideDecorations) {
+            @Suppress("DEPRECATION")
+            CompositionLocalProvider(LocalSystemTheme provides toComposeSystemTheme(state.systemTheme)) {
                 ClientSideWindowFrame(
                     scope = scope,
                     resizable = config.resizable,
+                    showChrome = config.decorated && config.autoClientSideDecorations && state.usesClientSideDecorations,
                     onCloseRequest = onCloseRequest,
                 ) {
                     content(scope)
                 }
-            } else {
-                content(scope)
             }
         }
 
-        // On Wayland, presenting Frame 0 attaches the first EGL buffer and maps the surface, so skip it
-        // when visibleOnStart == false to keep the window genuinely unmapped until shown.
-        if (config.visibleOnStart || !isWaylandBackend) {
-            // Frame 0: render & commit while still hidden on Windows (or right before show on Wayland) -> zero flash!
-            renderComposeFrame(syncInterval = 0)
-        }
         if (config.visibleOnStart) {
-            isVisible.set(true)
-            state.updateVisibleFromHost(true)
-            when (state.placementMode) {
-                WindowPlacementMode.Normal -> loadedNative.showWindow(wh, true)
-                WindowPlacementMode.Maximized -> loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MAXIMIZED)
-                WindowPlacementMode.Minimized -> {
-                    isMinimized.set(true)
-                    loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_MINIMIZED)
-                }
-                WindowPlacementMode.Fullscreen -> {
-                    loadedNative.showWindow(wh, true)
-                    loadedNative.setPlacementMode(wh, DcompAbi.PLACEMENT_FULLSCREEN)
-                }
-            }
+            applyVisibleState(true)
         }
         onReady?.invoke(scope)
 
@@ -1471,11 +1492,10 @@ public fun runDirectCompositionWindow(
             oofe.drain()
 
             val needsComposeFrame = dirtyCompose.get() ||
-                recomposer.hasPendingWork() ||
                 composeScene.hasPendingMeasureOrLayout ||
                 composeScene.hasPendingDraw
 
-            val canPresentNow = !isMinimized.get() && (isVisible.get() || (!isWaylandBackend && composePresentCount == 0L))
+            val canPresentNow = !isMinimized.get() && isVisible.get() && (!isWaylandBackend || loadedNative.isConfigured(wh))
 
             if (needsComposeFrame && canPresentNow) {
                 if (config.vsync && !frameSlotAcquired) {
@@ -1506,20 +1526,22 @@ public fun runDirectCompositionWindow(
                 frameSlotAcquired = false
                 frameWaitStartNanos = 0L
                 drainedBeforeFrame = false
-            } else if (dirtyVisuals.getAndSet(false)) {
+            } else if (canPresentNow && dirtyVisuals.getAndSet(false)) {
                 drainedBeforeFrame = false
                 frameWaitStartNanos = 0L
                 val cRes = loadedNative.commitVisuals(wh)
                 if (cRes == DcompAbi.ERR_DEVICE_LOST) {
                     handleDeviceLost()
+                } else if (cRes == DcompAbi.OK) {
+                    notifyParentCommit(System.nanoTime())
                 }
             } else {
                 drainedBeforeFrame = false
                 frameWaitStartNanos = 0L
                 // Double-check readiness after clearing wake flag so no background wakeup can be lost before sleeping
                 uiDispatcher.clearWakeFlag()
-                if (shouldClose.get() || uiDispatcher.hasReadyWork() || dirtyVisuals.get() ||
-                    (canPresentNow && (dirtyCompose.get() || recomposer.hasPendingWork() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw))
+                if (shouldClose.get() || uiDispatcher.hasReadyWork() ||
+                    (canPresentNow && (dirtyVisuals.get() || dirtyCompose.get() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw))
                 ) {
                     continue
                 }

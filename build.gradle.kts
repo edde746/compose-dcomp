@@ -11,8 +11,8 @@ plugins {
 
 // Libraries publish as dev.edde746:compose-dcomp-<module>:<composeDcomp.version>.
 // `./gradlew publishToMavenLocal` installs them in the local Maven repository;
-// `./gradlew publishAllPublicationsToPagesRepository -PpagesRepo=<folder> -PprebuiltNativesDir=<folder>`
-// publishes them into a checkout of edde746/maven (served at https://edde746.github.io/maven/),
+// `./gradlew publishAllPublicationsToMavenRepository -PmavenRepo=<folder> -PprebuiltNativesDir=<folder>`
+// stages them for upload to Cloudflare R2 (served at https://maven.edde746.dev/),
 // signed when ORG_GRADLE_PROJECT_signingInMemoryKey / ..._signingInMemoryKeyPassword are set.
 val licenceFiles = files("LICENSE")
 
@@ -54,12 +54,12 @@ subprojects {
                 }
             }
         }
-        providers.gradleProperty("pagesRepo").orNull?.let { pagesRepo ->
+        providers.gradleProperty("mavenRepo").orNull?.let { mavenRepo ->
             extensions.configure<PublishingExtension> {
                 repositories {
                     maven {
-                        name = "pages"
-                        url = uri(pagesRepo)
+                        name = "maven"
+                        url = uri(mavenRepo)
                     }
                 }
             }

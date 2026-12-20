@@ -1447,6 +1447,58 @@ private fun runM3PlezyFeaturesVerification() {
         oversized.width > workW && oversized.height > workH &&
         oversized.mode == WindowPlacementMode.Normal
 
+    // 11. Nested show/hide/close regression: start hidden, show in onReady, hide (and in the second
+    //     run also close) in the first onFramePresented -> HWND must NEVER become visible.
+    fun runNestedVisibilityCase(closeInCallback: Boolean): Triple<Boolean, Int, Int> {
+        val hwndRef = AtomicLong(0L)
+        val frameSeen = AtomicBoolean(false)
+        val visInCb = AtomicBoolean(true)
+        val visAfterShow = AtomicBoolean(true)
+        val stateAfterShow = AtomicBoolean(true)
+        val st = DirectCompositionWindowState(initialTitle = "compose-dcomp M3-6 Nested Show/Hide")
+        val res = runDirectCompositionWindow(
+            state = st,
+            config = DirectCompositionConfig(
+                title = st.title,
+                widthDp = 420,
+                heightDp = 280,
+                visibleOnStart = false,
+                enableDebugLayer = true,
+                vsync = true,
+            ),
+            onFramePresented = {
+                if (frameSeen.compareAndSet(false, true)) {
+                    val h = hwndRef.get()
+                    visInCb.set(if (h != 0L) Win32TestBridge.isWindowVisible(h) else false)
+                    st.isVisible = false
+                    if (closeInCallback) {
+                        st.close()
+                    }
+                }
+            },
+            onReady = { scope ->
+                hwndRef.set(scope.hwnd)
+                st.isVisible = true
+                visAfterShow.set(Win32TestBridge.isWindowVisible(scope.hwnd))
+                stateAfterShow.set(st.isVisible)
+                if (!closeInCallback) {
+                    st.close()
+                }
+            },
+        ) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF1A2233)))
+        }
+        val ok = frameSeen.get() && !visInCb.get() && !visAfterShow.get() && !stateAfterShow.get() &&
+            res.debugErrorCount == 0 && res.liveObjectCount == 0
+        return Triple(ok, res.debugErrorCount, res.liveObjectCount)
+    }
+
+    val (nestedHideOnlyOk, nestedHideOnlyErrs, nestedHideOnlyLeaks) = runNestedVisibilityCase(closeInCallback = false)
+    val (nestedHideAndCloseOk, nestedHideCloseErrs, nestedHideCloseLeaks) = runNestedVisibilityCase(closeInCallback = true)
+    val nestedHideCloseOk = nestedHideOnlyOk && nestedHideAndCloseOk
+    val nestedDebugErrors = nestedHideOnlyErrs + nestedHideCloseErrs
+    val nestedLiveObjects = nestedHideOnlyLeaks + nestedHideCloseLeaks
+
     val appearance = checkNotNull(observedAppearance.get()) { "M3-6 failed: composition never recorded appearance" }
     println(
         "  preWindowMainOnUi=${preWindowThreadId.get() == uiThreadId} order=$preWindowOrder, " +
@@ -1461,8 +1513,9 @@ private fun runM3PlezyFeaturesVerification() {
             "win32Visible=(hidden=${hiddenWin32Visible.get()}, shown=${shownWin32Visible.get()}, postShowDelta=${postShowPresentDelta.get()}), " +
             "ime=(${imeWin32Summary.get()}, ok=${imeWin32Ok.get()}), " +
             "maxStart=(first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()}, syncResizes=${maxRes.syncResizeCount}), " +
-            "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount + oversizedRes.debugErrorCount}, " +
-            "liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount + oversizedRes.liveObjectCount}"
+            "nestedHideClose=(hideOnly=$nestedHideOnlyOk, hideAndClose=$nestedHideAndCloseOk, ok=$nestedHideCloseOk), " +
+            "debugErrors=${runRes.debugErrorCount + maxRes.debugErrorCount + oversizedRes.debugErrorCount + nestedDebugErrors}, " +
+            "liveObjects=${runRes.liveObjectCount + maxRes.liveObjectCount + oversizedRes.liveObjectCount + nestedLiveObjects}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("win-early-1", "win-early-2")) {
         "M3-6 failed: pre-window Dispatchers.Main did not flush FIFO onto Win32 UI thread"
@@ -1507,11 +1560,15 @@ private fun runM3PlezyFeaturesVerification() {
     check(maxIsZoomed.get() && maxFirstFrameSize.get() == maxFinalSize.get() && maxRes.syncResizeCount == 0L && maxNormalSavedOk.get()) {
         "M3-6 failed: pre-show Maximized startup rendered at wrong size or resized after show (first=${maxFirstFrameSize.get()}, final=${maxFinalSize.get()}, syncResizes=${maxRes.syncResizeCount}, zoomed=${maxIsZoomed.get()}, savedNormal=${maxNormalSavedOk.get()})"
     }
-    check(runRes.debugErrorCount == 0 && maxRes.debugErrorCount == 0 && oversizedRes.debugErrorCount == 0) {
-        "M3-6 failed: debugErrorCount=${runRes.debugErrorCount}/${maxRes.debugErrorCount}/${oversizedRes.debugErrorCount}"
+    check(nestedHideCloseOk) {
+        "M3-6 failed: nested start-hidden -> show-in-onReady -> hide/close-in-first-onFramePresented showed the window " +
+            "(hideOnly=$nestedHideOnlyOk, hideAndClose=$nestedHideAndCloseOk)"
     }
-    check(runRes.liveObjectCount == 0 && maxRes.liveObjectCount == 0 && oversizedRes.liveObjectCount == 0) {
-        "M3-6 failed: liveObjectCount=${runRes.liveObjectCount}/${maxRes.liveObjectCount}/${oversizedRes.liveObjectCount}"
+    check(runRes.debugErrorCount == 0 && maxRes.debugErrorCount == 0 && oversizedRes.debugErrorCount == 0 && nestedDebugErrors == 0) {
+        "M3-6 failed: debugErrorCount=${runRes.debugErrorCount}/${maxRes.debugErrorCount}/${oversizedRes.debugErrorCount}/$nestedDebugErrors"
+    }
+    check(runRes.liveObjectCount == 0 && maxRes.liveObjectCount == 0 && oversizedRes.liveObjectCount == 0 && nestedLiveObjects == 0) {
+        "M3-6 failed: liveObjectCount=${runRes.liveObjectCount}/${maxRes.liveObjectCount}/${oversizedRes.liveObjectCount}/$nestedLiveObjects"
     }
     println("  PASS: All Windows Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

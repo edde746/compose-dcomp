@@ -56,7 +56,36 @@ int main() {
                      "standalone surrogate pair must commit cleanly");
     }
 
-    // 4. Reset (e.g. WM_IME_ENDCOMPOSITION / WM_KEYDOWN) clears unconsumed echo buffer
+    // 4. U+1F600 (0xD83D 0xDE00) committed -> standalone U+1F601 (0xD83D 0xDE01) sharing the
+    //    same high surrogate must NOT lose its high surrogate or be dropped!
+    {
+        WinImeCharEchoMatcher matcher;
+        const std::vector<uint16_t> grinning = {0xD83D, 0xDE00}; // U+1F600
+        matcher.record_committed_result(grinning.data(), static_cast<uint32_t>(grinning.size()));
+
+        uint16_t out[2]{};
+        require_cond(matcher.consume_wm_ime_char(0xD83D, out) == 0, "high surrogate of U+1F601 must buffer");
+        require_cond(matcher.consume_wm_ime_char(0xDE01, out) == 2 && out[0] == 0xD83D && out[1] == 0xDE01,
+                     "standalone U+1F601 after committed U+1F600 must commit intact");
+
+        // Also test matching U+1F600 echo followed immediately by standalone U+1F601
+        matcher.record_committed_result(grinning.data(), static_cast<uint32_t>(grinning.size()));
+        require_cond(matcher.consume_wm_ime_char(0xD83D, out) == 0, "echo high surrogate buffered");
+        require_cond(matcher.consume_wm_ime_char(0xDE00, out) == 0, "echo U+1F600 suppressed");
+        require_cond(matcher.consume_wm_ime_char(0xD83D, out) == 0, "standalone U+1F601 high surrogate buffered");
+        require_cond(matcher.consume_wm_ime_char(0xDE01, out) == 2 && out[0] == 0xD83D && out[1] == 0xDE01,
+                     "standalone U+1F601 after matched U+1F600 echo must commit intact");
+
+        // Multi-scalar result ("漢" + U+1F600) -> partial echo "漢" -> standalone U+1F601
+        const std::vector<uint16_t> mixed = {0x6F22, 0xD83D, 0xDE00};
+        matcher.record_committed_result(mixed.data(), static_cast<uint32_t>(mixed.size()));
+        require_cond(matcher.consume_wm_ime_char(0x6F22, out) == 0, "first scalar echo '漢' suppressed");
+        require_cond(matcher.consume_wm_ime_char(0xD83D, out) == 0, "standalone U+1F601 high surrogate buffered");
+        require_cond(matcher.consume_wm_ime_char(0xDE01, out) == 2 && out[0] == 0xD83D && out[1] == 0xDE01,
+                     "standalone U+1F601 after partial multi-scalar echo must commit intact");
+    }
+
+    // 5. Reset (e.g. WM_IME_ENDCOMPOSITION / WM_KEYDOWN) clears unconsumed echo buffer
     {
         WinImeCharEchoMatcher matcher;
         const uint16_t res = 0x6F22;
@@ -70,6 +99,6 @@ int main() {
         require_cond(matcher.consume_wm_ime_char(0x0000, out) == 0, "NUL unit must be ignored");
     }
 
-    std::printf("win_ime_test: PASS (GCS_RESULTSTR -> WM_IME_CHAR echo ordering & surrogate pairs)\n");
+    std::printf("win_ime_test: PASS (whole-scalar GCS_RESULTSTR -> WM_IME_CHAR echo matching & U+1F600/U+1F601)\n");
     return 0;
 }

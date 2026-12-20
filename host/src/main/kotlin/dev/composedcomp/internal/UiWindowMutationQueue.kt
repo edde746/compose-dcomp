@@ -1,14 +1,15 @@
 package dev.composedcomp.internal
 
 /**
- * Single strictly ordered UI-thread FIFO queue for native window mutations.
+ * Single strictly ordered, non-reentrant FIFO queue for native window mutations.
  *
  * Guarantees:
- * - Off-UI-thread submissions marshal onto the UI thread and enter this same queue.
- * - On the UI thread, a mutation runs inline only when the queue is empty, not currently draining,
- *   and either [deferIfUnsafe] is false or [isUnsafeNow] is false. Whenever earlier mutations are
- *   still queued, later submissions always append in FIFO order so inline setters can never
- *   overtake deferred ones.
+ * - Every mutation (off-UI-thread, deferred, and inline UI-thread) appends under one lock in
+ *   exact submission order, so cross-thread and UI-thread work never reorder.
+ * - All executions run through a single non-reentrant drain (`draining = true`). A mutation
+ *   submitted while another mutation is actively executing (e.g. `isVisible = false` inside an
+ *   `onFramePresented` callback fired during `applyVisibleState(true)`) is queued behind the
+ *   active mutation and never runs re-entrantly inside it.
  * - [flushIfSafe] runs queued mutations in FIFO order at the outermost safe dispatch/frame exit,
  *   before the next input event in the same native dispatch batch can be delivered (preserving
  *   press-initiated move/resize/menu gesture serials).
@@ -21,14 +22,21 @@ internal class UiWindowMutationQueue(
     private val isClosed: () -> Boolean,
     private val onException: (Throwable) -> Unit,
 ) {
-    private val pending = ArrayDeque<() -> Unit>()
+    private data class QueuedMutation(
+        val deferIfUnsafe: Boolean,
+        val action: () -> Unit,
+    )
+
+    private val pending = ArrayDeque<QueuedMutation>()
     private var draining = false
+    private var drainPosted = false
 
     fun hasPending(): Boolean = synchronized(pending) { pending.isNotEmpty() }
 
     fun clear() {
         synchronized(pending) {
             pending.clear()
+            drainPosted = false
         }
     }
 
@@ -37,67 +45,81 @@ internal class UiWindowMutationQueue(
             clear()
             return
         }
-        if (!isOnUiThread()) {
-            dispatchToUiThread {
-                if (isClosed()) {
-                    clear()
-                } else {
-                    submit(deferIfUnsafe = deferIfUnsafe, action = action)
-                    flushIfSafe()
-                }
-            }
-            return
-        }
-
-        val runInline: Boolean
+        val onUi = isOnUiThread()
+        var needPostDrain = false
+        var canStartDrain = false
         synchronized(pending) {
             if (isClosed()) {
                 pending.clear()
+                drainPosted = false
                 return
             }
-            val canRunInline = !draining && pending.isEmpty() && !(deferIfUnsafe && isUnsafeNow())
-            if (canRunInline) {
-                runInline = true
-            } else {
-                pending.addLast(action)
-                runInline = false
+            pending.addLast(QueuedMutation(deferIfUnsafe = deferIfUnsafe, action = action))
+            if (onUi) {
+                val head = pending.first()
+                canStartDrain = !draining && !(head.deferIfUnsafe && isUnsafeNow())
+            } else if (!drainPosted) {
+                drainPosted = true
+                needPostDrain = true
             }
         }
-        if (runInline) {
-            action()
+        if (needPostDrain) {
+            dispatchToUiThread {
+                synchronized(pending) {
+                    drainPosted = false
+                }
+                flushIfSafe()
+            }
+        } else if (canStartDrain) {
+            flushIfSafe()
         }
     }
 
-    fun flushIfSafe() {
-        if (!isOnUiThread() || draining || isUnsafeNow()) return
+    fun flushIfSafe(): Boolean {
+        if (!isOnUiThread() || draining) return false
         if (isClosed()) {
             clear()
-            return
+            return false
         }
-        draining = true
-        try {
-            while (!isUnsafeNow()) {
-                val next = synchronized(pending) {
-                    if (isClosed()) {
-                        pending.clear()
-                        null
-                    } else if (pending.isEmpty()) {
-                        null
-                    } else {
-                        pending.removeFirst()
+        var ranAny = false
+        while (true) {
+            draining = true
+            try {
+                while (true) {
+                    val next = synchronized(pending) {
+                        if (isClosed()) {
+                            pending.clear()
+                            drainPosted = false
+                            null
+                        } else if (pending.isEmpty()) {
+                            null
+                        } else {
+                            val head = pending.first()
+                            if (head.deferIfUnsafe && isUnsafeNow()) {
+                                null
+                            } else {
+                                pending.removeFirst()
+                            }
+                        }
+                    } ?: break
+                    ranAny = true
+                    try {
+                        next.action()
+                    } catch (t: Throwable) {
+                        onException(t)
                     }
-                } ?: break
-                try {
-                    next()
-                } catch (t: Throwable) {
-                    onException(t)
                 }
+                if (isClosed()) {
+                    clear()
+                }
+            } finally {
+                draining = false
             }
-            if (isClosed()) {
-                clear()
+            val moreReady = synchronized(pending) {
+                !isClosed() && pending.isNotEmpty() && !(pending.first().deferIfUnsafe && isUnsafeNow())
             }
-        } finally {
-            draining = false
+            if (!moreReady) break
         }
+        return ranAny
     }
 }

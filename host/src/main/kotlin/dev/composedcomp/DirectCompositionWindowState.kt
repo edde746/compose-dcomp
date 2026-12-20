@@ -187,8 +187,9 @@ public class DirectCompositionWindowState(
     public var isVisible: Boolean
         get() = visibleState
         set(value) {
-            if (visibleState != value) {
-                visibleState = value
+            val changed = visibleState != value
+            visibleState = value
+            if (changed || !value) {
                 onVisibleChanged?.invoke(value)
             }
         }

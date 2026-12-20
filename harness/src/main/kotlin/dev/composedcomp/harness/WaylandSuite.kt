@@ -1625,6 +1625,39 @@ private fun runL3PlezyFeaturesVerification() {
         }
     }
 
+    // 7. Nested show/hide/close regression on Wayland: start hidden, show in onReady, hide and close
+    //    in the first onFramePresented callback -> state stays hidden and teardown is clean with 0 leaks.
+    val wlNestedFrameSeen = AtomicBoolean(false)
+    val wlNestedVisibleAfterShow = AtomicBoolean(true)
+    val wlNestedState = DirectCompositionWindowState(initialTitle = "compose-dcomp L3-3 Nested Show/Hide/Close")
+    val wlNestedRes = runDirectCompositionWindow(
+        state = wlNestedState,
+        config = DirectCompositionConfig(
+            title = wlNestedState.title,
+            widthDp = 420,
+            heightDp = 280,
+            visibleOnStart = false,
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onFramePresented = {
+            if (wlNestedFrameSeen.compareAndSet(false, true)) {
+                wlNestedState.isVisible = false
+                wlNestedState.close()
+            }
+        },
+        onReady = {
+            wlNestedState.isVisible = true
+            wlNestedVisibleAfterShow.set(wlNestedState.isVisible)
+        },
+    ) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF1A2233)))
+    }
+    val wlNestedOk = wlNestedFrameSeen.get() &&
+        !wlNestedVisibleAfterShow.get() &&
+        wlNestedRes.debugErrorCount == 0 &&
+        wlNestedRes.liveObjectCount == 0
+
     val appearance = checkNotNull(observedAppearance.get()) { "L3-3 failed: composition never recorded appearance" }
     val autoCsdLayoutOk = if (autoUsesCsd.get()) {
         contentHeightAt840x520.get() in 1 until 520
@@ -1641,7 +1674,8 @@ private fun runL3PlezyFeaturesVerification() {
             "syncSendKey=(consumed=${injectedBackConsumed.get()}, seen=${injectedBackSeen.get()}, offThreadRejected=${offThreadSendRejected.get()}), " +
             "postRemapDelta=${postRemapPresentDelta.get()}, wlImeOk=${wlImeFieldOk.get()}, " +
             "minCycle=(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()}, minPresents=${minRes.composePresentCount}), " +
-            "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount}"
+            "nestedHideClose=(seen=${wlNestedFrameSeen.get()}, stateAfter=${wlNestedVisibleAfterShow.get()}, ok=$wlNestedOk), " +
+            "debugErrors=${runRes.debugErrorCount + minRes.debugErrorCount + wlNestedRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount + minRes.liveObjectCount + wlNestedRes.liveObjectCount}"
     )
     check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("early-1", "early-2")) {
         "L3-3 failed: pre-window Dispatchers.Main did not flush FIFO onto UI thread ($preWindowOrder, tid=${preWindowThreadId.get()} vs $uiThreadId)"
@@ -1680,11 +1714,15 @@ private fun runL3PlezyFeaturesVerification() {
         "L3-3 failed: Wayland advisory minimize -> Normal -> activate -> present cycle failed " +
             "(mapped=${minFirstFrameMapped.get()}, advisoryNotGated=${minAdvisoryNotGatedOk.get()}, startupRestoreDraw=${minRestoreDrawOk.get()}, runtimeCycle=${minRuntimeCycleOk.get()})"
     }
-    check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0) {
-        "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}"
+    check(wlNestedOk) {
+        "L3-3 failed: nested start-hidden -> show-in-onReady -> hide+close-in-first-onFramePresented failed " +
+            "(seen=${wlNestedFrameSeen.get()}, stateAfter=${wlNestedVisibleAfterShow.get()})"
     }
-    check(runRes.liveObjectCount == 0 && minRes.liveObjectCount == 0) {
-        "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}"
+    check(runRes.debugErrorCount == 0 && minRes.debugErrorCount == 0 && wlNestedRes.debugErrorCount == 0) {
+        "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}/${minRes.debugErrorCount}/${wlNestedRes.debugErrorCount}"
+    }
+    check(runRes.liveObjectCount == 0 && minRes.liveObjectCount == 0 && wlNestedRes.liveObjectCount == 0) {
+        "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}/${wlNestedRes.liveObjectCount}"
     }
     println("  PASS: All Wayland Plezy behavioral checks passed with 0 errors & 0 leaks!")
 }

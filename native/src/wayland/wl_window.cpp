@@ -195,11 +195,26 @@ static int32_t xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
         case XKB_KEY_braceright: return 0xDD;
         case XKB_KEY_apostrophe:
         case XKB_KEY_quotedbl: return 0xDE;
+        // Browser, remote & media/volume keys (matching Win32 VK codes + extended media codes)
+        case XKB_KEY_XF86Back: return 0xA6;
+        case XKB_KEY_XF86Forward: return 0xA7;
+        case XKB_KEY_XF86Refresh:
+        case XKB_KEY_XF86Reload: return 0xA8;
+        case XKB_KEY_XF86AudioMute: return 0xAD;
+        case XKB_KEY_XF86AudioLowerVolume: return 0xAE;
+        case XKB_KEY_XF86AudioRaiseVolume: return 0xAF;
+        case XKB_KEY_XF86AudioNext: return 0xB0;
+        case XKB_KEY_XF86AudioPrev: return 0xB1;
+        case XKB_KEY_XF86AudioStop: return 0xB2;
+        case XKB_KEY_XF86AudioPlay:
+        case XKB_KEY_XF86AudioPause: return 0xB3;
+        case XKB_KEY_XF86AudioRewind: return 0x1001;
+        case XKB_KEY_XF86AudioForward: return 0x1002;
         default: return 0;
     }
 }
 
-// Physical US-layout evdev fallback so Ctrl+C/V/A and Ctrl+digit shortcuts keep working on Cyrillic/Greek/AZERTY layouts
+// Physical US-layout evdev fallback so Ctrl+C/V/A, Ctrl+digits, and remote/media keys keep working
 static int32_t evdev_key_to_us_vk(uint32_t key) {
     switch (key) {
         case KEY_A: return 'A'; case KEY_B: return 'B'; case KEY_C: return 'C'; case KEY_D: return 'D';
@@ -217,6 +232,21 @@ static int32_t evdev_key_to_us_vk(uint32_t key) {
         case KEY_SEMICOLON: return 0xBA; case KEY_APOSTROPHE: return 0xDE;
         case KEY_GRAVE: return 0xC0; case KEY_BACKSLASH: return 0xDC;
         case KEY_COMMA: return 0xBC; case KEY_DOT: return 0xBE; case KEY_SLASH: return 0xBF;
+        case KEY_BACK: return 0xA6;
+        case KEY_FORWARD: return 0xA7;
+        case KEY_REFRESH: return 0xA8;
+        case KEY_MUTE: return 0xAD;
+        case KEY_VOLUMEDOWN: return 0xAE;
+        case KEY_VOLUMEUP: return 0xAF;
+        case KEY_NEXTSONG: return 0xB0;
+        case KEY_PREVIOUSSONG: return 0xB1;
+        case KEY_STOPCD:
+        case KEY_STOP: return 0xB2;
+        case KEY_PLAYPAUSE:
+        case KEY_PLAY:
+        case KEY_PAUSECD: return 0xB3;
+        case KEY_REWIND: return 0x1001;
+        case KEY_FASTFORWARD: return 0x1002;
         default: return 0;
     }
 }
@@ -270,6 +300,12 @@ static const char* cursor_id_to_theme_name(int32_t cursor_id) {
 
 void wl_window_update_cursor(DcompWindow* win) {
     if (!win || !win->pointer || !win->pointer_inside) return;
+
+    if (win->cursor_id == DCOMP_CURSOR_NONE) {
+        // Wayland spec: attaching a NULL surface hides the pointer across all compositors
+        wl_pointer_set_cursor(win->pointer, win->pointer_enter_serial, nullptr, 0, 0);
+        return;
+    }
 
     if (win->cursor_shape_dev) {
         wp_cursor_shape_device_v1_set_shape(
@@ -569,7 +605,22 @@ static const xdg_surface_listener kXdgSurfaceListener = {
     .configure = xdg_surface_configure,
 };
 
-static void decoration_configure(void*, zxdg_toplevel_decoration_v1*, uint32_t) {}
+static void decoration_configure(void* data, zxdg_toplevel_decoration_v1*, uint32_t mode) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (!win || !win->decorated) return;
+    const int32_t new_mode = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE)
+        ? DCOMP_DECORATION_CLIENT_SIDE
+        : DCOMP_DECORATION_SERVER_SIDE;
+    if (win->decoration_mode != new_mode) {
+        win->decoration_mode = new_mode;
+        if (win->configured) {
+            DcompEvent ev{};
+            ev.type = DCOMP_EVENT_DECORATION_CHANGED;
+            ev.i0 = new_mode;
+            wl_emit_event(win, ev);
+        }
+    }
+}
 static const zxdg_toplevel_decoration_v1_listener kDecorationListener = {
     .configure = decoration_configure,
 };
@@ -629,6 +680,9 @@ static void pointer_button(void* data, wl_pointer*, uint32_t serial, uint32_t ti
     auto* win = static_cast<DcompWindow*>(data);
     if (!win) return;
     win->last_input_serial = serial;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        win->last_button_serial = serial;
+    }
 
     int32_t btn_id = -1;
     uint32_t mask = 0;
@@ -805,26 +859,18 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
     const bool is_ctrl_or_meta = (win->modifiers & (DCOMP_MOD_CTRL | DCOMP_MOD_META)) != 0;
     const bool is_plain_alt = ((win->modifiers & DCOMP_MOD_ALT) != 0) && ((win->modifiers & DCOMP_MOD_ALT_GRAPH) == 0);
 
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_KEY;
-    ev.modifiers = win->modifiers;
-    ev.i0 = vk;
-    ev.i1 = static_cast<int32_t>(evdev_key);
-    ev.i2 = loc;
-    ev.i3 = down ? 1 : 0;
-    ev.flags = is_repeat ? 1u : 0u;
-    ev.timestamp_ms = time_ms;
-    wl_emit_event(win, ev);
-
+    // Resolve typed Unicode character(s) BEFORE emitting DCOMP_EVENT_KEY so key-down events carry the
+    // typed codepoint in `reserved` (matching AWT, fixing AltGr layouts like '[' / ']' on AltGr+8/9).
+    std::vector<uint32_t> typed_cps;
     if (down && !is_ctrl_or_meta && !is_plain_alt) {
-        // Support dead keys via libxkbcommon compose state when available
+        bool handled_by_compose = false;
         if (win->xkb_compose_st) {
             if (xkb_compose_state_feed(win->xkb_compose_st, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
                 const xkb_compose_status st = xkb_compose_state_get_status(win->xkb_compose_st);
                 if (st == XKB_COMPOSE_COMPOSING) {
-                    return; // Waiting for next dead-key sequence character
-                }
-                if (st == XKB_COMPOSE_COMPOSED) {
+                    handled_by_compose = true; // Dead key: waiting for follow-up character
+                } else if (st == XKB_COMPOSE_COMPOSED) {
+                    handled_by_compose = true;
                     char utf8_buf[64]{};
                     const int len = xkb_compose_state_get_utf8(win->xkb_compose_st, utf8_buf, sizeof(utf8_buf));
                     xkb_compose_state_reset(win->xkb_compose_st);
@@ -837,32 +883,43 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
                                 cp = 0x10000u + (((cp - 0xD800u) << 10) | (u16[++i] - 0xDC00u));
                             }
                             if (cp >= 0x20u && cp != 0x7Fu) {
-                                DcompEvent cev{};
-                                cev.type = DCOMP_EVENT_CHAR;
-                                cev.modifiers = win->modifiers;
-                                cev.i2 = static_cast<int32_t>(cp);
-                                cev.timestamp_ms = time_ms;
-                                wl_emit_event(win, cev);
+                                typed_cps.push_back(cp);
                             }
                         }
                     }
-                    return;
-                }
-                if (st == XKB_COMPOSE_CANCELLED) {
+                } else if (st == XKB_COMPOSE_CANCELLED) {
+                    handled_by_compose = true;
                     xkb_compose_state_reset(win->xkb_compose_st);
-                    return;
                 }
             }
         }
-        const uint32_t cp = xkb_state_key_get_utf32(win->xkb_st, kc);
-        if (cp >= 0x20u && cp != 0x7Fu) {
-            DcompEvent cev{};
-            cev.type = DCOMP_EVENT_CHAR;
-            cev.modifiers = win->modifiers;
-            cev.i2 = static_cast<int32_t>(cp);
-            cev.timestamp_ms = time_ms;
-            wl_emit_event(win, cev);
+        if (!handled_by_compose) {
+            const uint32_t cp = xkb_state_key_get_utf32(win->xkb_st, kc);
+            if (cp >= 0x20u && cp != 0x7Fu) {
+                typed_cps.push_back(cp);
+            }
         }
+    }
+
+    DcompEvent ev{};
+    ev.type = DCOMP_EVENT_KEY;
+    ev.modifiers = win->modifiers;
+    ev.i0 = vk;
+    ev.i1 = static_cast<int32_t>(evdev_key);
+    ev.i2 = loc;
+    ev.i3 = down ? 1 : 0;
+    ev.flags = is_repeat ? 1u : 0u;
+    ev.timestamp_ms = time_ms;
+    ev.reserved = (!typed_cps.empty()) ? static_cast<uint64_t>(typed_cps[0]) : 0ull;
+    wl_emit_event(win, ev);
+
+    for (uint32_t cp : typed_cps) {
+        DcompEvent cev{};
+        cev.type = DCOMP_EVENT_CHAR;
+        cev.modifiers = win->modifiers;
+        cev.i2 = static_cast<int32_t>(cp);
+        cev.timestamp_ms = time_ms;
+        wl_emit_event(win, cev);
     }
 }
 
@@ -912,6 +969,7 @@ static void touch_down(void* data, wl_touch*, uint32_t serial, uint32_t time_ms,
     auto* win = static_cast<DcompWindow*>(data);
     if (!win || surface != win->surface) return;
     win->last_input_serial = serial;
+    win->last_button_serial = serial;
     const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
     const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
     win->active_touches[id] = {px, py};
@@ -1229,6 +1287,10 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
         win->decoration_mgr = static_cast<zxdg_decoration_manager_v1*>(
             wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1u)
         );
+    } else if (std::strcmp(iface, xdg_activation_v1_interface.name) == 0) {
+        win->activation_mgr = static_cast<xdg_activation_v1*>(
+            wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1u)
+        );
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     } else if (std::strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name) == 0) {
         win->icon_mgr = static_cast<xdg_toplevel_icon_manager_v1*>(
@@ -1367,6 +1429,15 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         xdg_toplevel_set_max_size(win->toplevel, static_cast<int32_t>(win->logical_width), static_cast<int32_t>(win->logical_height));
     }
 
+    if (!win->decorated) {
+        win->decoration_mode = DCOMP_DECORATION_NONE;
+    } else if (win->decoration_mgr) {
+        win->decoration_mode = DCOMP_DECORATION_SERVER_SIDE;
+    } else {
+        // Compositor does not expose zxdg_decoration_manager_v1 (e.g. GNOME/Mutter): use client-side frame
+        win->decoration_mode = DCOMP_DECORATION_CLIENT_SIDE;
+    }
+
     if (win->decoration_mgr) {
         win->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(win->decoration_mgr, win->toplevel);
         if (win->decoration) {
@@ -1395,6 +1466,8 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         return egl_res;
     }
 
+    wl_portal_init(win);
+
     win->visible = (cfg->visible != 0);
     g_wl_state.live_windows.fetch_add(1, std::memory_order_relaxed);
     {
@@ -1421,6 +1494,12 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
             was_registered = true;
         }
     }
+
+    wl_portal_destroy(win);
+    for (xdg_activation_token_v1* tok : win->pending_activation_tokens) {
+        if (tok) xdg_activation_token_v1_destroy(tok);
+    }
+    win->pending_activation_tokens.clear();
 
     wl_planes_orphan_all(win);
     wl_egl_destroy(win);
@@ -1473,6 +1552,7 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     win->outputs.clear();
     win->entered_outputs.clear();
 
+    if (win->activation_mgr) { xdg_activation_v1_destroy(win->activation_mgr); win->activation_mgr = nullptr; }
     if (win->decoration_mgr) { zxdg_decoration_manager_v1_destroy(win->decoration_mgr); win->decoration_mgr = nullptr; }
     if (win->cursor_shape_mgr) { wp_cursor_shape_manager_v1_destroy(win->cursor_shape_mgr); win->cursor_shape_mgr = nullptr; }
     if (win->fractional_scale_mgr) { wp_fractional_scale_manager_v1_destroy(win->fractional_scale_mgr); win->fractional_scale_mgr = nullptr; }
@@ -1502,11 +1582,20 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
 
 DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
     if (!win || !win->surface || !win->display) return;
-    win->visible = (visible != 0);
-    if (!win->visible && win->mapped) {
+    const bool want_visible = (visible != 0);
+    win->visible = want_visible;
+    if (!want_visible && win->mapped) {
         wl_surface_attach(win->surface, nullptr, 0, 0);
         wl_surface_commit(win->surface);
         win->mapped = false;
+        win->was_ever_mapped = true;
+    } else if (want_visible && !win->mapped && win->was_ever_mapped) {
+        // Re-mapping an xdg_toplevel after unmapping requires a fresh null-buffer role commit + configure ack
+        win->configured = false;
+        wl_surface_commit(win->surface);
+        for (int i = 0; i < 8 && !win->configured; ++i) {
+            if (wl_display_roundtrip(win->display) < 0) break;
+        }
     }
     wl_display_flush(win->display);
 }
@@ -1564,6 +1653,7 @@ DCOMP_API DcompResult dcomp_window_poll_events(DcompWindow* win, int32_t* out_qu
         return DCOMP_ERR_WIN32;
     }
 
+    wl_portal_dispatch(win);
     pump_key_repeat(win);
     return DCOMP_OK;
 }
@@ -1602,12 +1692,25 @@ DCOMP_API DcompResult dcomp_window_wait_events(
 
     wl_display_flush(win->display);
 
-    struct pollfd pfds[2]{};
+    struct pollfd pfds[3]{};
     pfds[0].fd = wl_display_get_fd(win->display);
     pfds[0].events = POLLIN;
-    pfds[1].fd = win->wake_fd;
-    pfds[1].events = POLLIN;
-    const nfds_t nfds = (win->wake_fd >= 0) ? 2 : 1;
+    nfds_t nfds = 1;
+    int wake_idx = -1;
+    if (win->wake_fd >= 0) {
+        wake_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = win->wake_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+    }
+    int portal_idx = -1;
+    const int portal_fd = wl_portal_get_fd(win);
+    if (portal_fd >= 0) {
+        portal_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = portal_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+    }
 
     const int pr = poll(pfds, nfds, effective_timeout);
     if (pr > 0 && (pfds[0].revents & POLLIN)) {
@@ -1616,8 +1719,11 @@ DCOMP_API DcompResult dcomp_window_wait_events(
         wl_display_cancel_read(win->display);
     }
 
-    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+    if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
         drain_wake_fd(win);
+    }
+    if (portal_idx >= 0 && (pfds[portal_idx].revents & POLLIN)) {
+        wl_portal_dispatch(win);
     }
 
     if (wl_display_dispatch_pending(win->display) < 0) {
@@ -1802,15 +1908,25 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
     if (!win || !placement || placement->struct_size < sizeof(DcompWindowPlacement)) {
         return DCOMP_ERR_INVALID_ARG;
     }
-    dcomp_window_set_placement_mode(win, placement->mode);
+    DcompResult res = DCOMP_OK;
     if (placement->mode == DCOMP_PLACEMENT_NORMAL && placement->width > 0 && placement->height > 0) {
-        return dcomp_window_set_bounds_px(
+        dcomp_window_set_placement_mode(win, DCOMP_PLACEMENT_NORMAL);
+        res = dcomp_window_set_bounds_px(
             win, placement->x, placement->y,
             static_cast<uint32_t>(placement->width),
             static_cast<uint32_t>(placement->height)
         );
+    } else {
+        if (!win->mapped && placement->width > 0 && placement->height > 0) {
+            res = dcomp_window_set_bounds_px(
+                win, placement->x, placement->y,
+                static_cast<uint32_t>(placement->width),
+                static_cast<uint32_t>(placement->height)
+            );
+        }
+        dcomp_window_set_placement_mode(win, placement->mode);
     }
-    return DCOMP_OK;
+    return res;
 }
 
 DCOMP_API DcompResult dcomp_window_set_bounds_px(
@@ -2021,4 +2137,85 @@ DCOMP_API uint64_t dcomp_window_get_hwnd(DcompWindow* win) {
 
 DCOMP_API uint32_t dcomp_get_wheel_scroll_lines(void) {
     return 3u;
+}
+
+static void activation_token_done(void* data, xdg_activation_token_v1* token, const char* token_str) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (win) {
+        auto& vec = win->pending_activation_tokens;
+        vec.erase(std::remove(vec.begin(), vec.end(), token), vec.end());
+        if (!win->closing && win->activation_mgr && win->surface && token_str && *token_str) {
+            xdg_activation_v1_activate(win->activation_mgr, token_str, win->surface);
+            if (win->display) wl_display_flush(win->display);
+        }
+    }
+    if (token) {
+        xdg_activation_token_v1_destroy(token);
+    }
+}
+
+static const xdg_activation_token_v1_listener kActivationTokenListener = {
+    .done = activation_token_done,
+};
+
+DCOMP_API void dcomp_window_bring_to_front(DcompWindow* win) {
+    if (!win || !win->surface || !win->display || !win->activation_mgr) return;
+    xdg_activation_token_v1* token = xdg_activation_v1_get_activation_token(win->activation_mgr);
+    if (!token) return;
+    xdg_activation_token_v1_add_listener(token, &kActivationTokenListener, win);
+    if (win->seat && win->last_input_serial != 0) {
+        xdg_activation_token_v1_set_serial(token, win->last_input_serial, win->seat);
+    }
+    xdg_activation_token_v1_set_surface(token, win->surface);
+    if (!win->app_id_utf8.empty()) {
+        xdg_activation_token_v1_set_app_id(token, win->app_id_utf8.c_str());
+    }
+    win->pending_activation_tokens.push_back(token);
+    xdg_activation_token_v1_commit(token);
+    wl_display_flush(win->display);
+}
+
+DCOMP_API int32_t dcomp_window_get_decoration_mode(DcompWindow* win) {
+    if (!win) return DCOMP_DECORATION_NONE;
+    return win->decoration_mode;
+}
+
+DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {
+    if (!win || !win->toplevel || !win->seat || !win->display || win->fullscreen) return;
+    const uint32_t serial = win->last_button_serial ? win->last_button_serial : win->last_input_serial;
+    win->active_mouse_buttons = 0;
+    xdg_toplevel_move(win->toplevel, win->seat, serial);
+    wl_display_flush(win->display);
+}
+
+DCOMP_API void dcomp_window_begin_resize(DcompWindow* win, int32_t edge) {
+    if (!win || !win->toplevel || !win->seat || !win->display || win->fullscreen || !win->resizable) return;
+    switch (edge) {
+        case DCOMP_RESIZE_EDGE_TOP:
+        case DCOMP_RESIZE_EDGE_BOTTOM:
+        case DCOMP_RESIZE_EDGE_LEFT:
+        case DCOMP_RESIZE_EDGE_RIGHT:
+        case DCOMP_RESIZE_EDGE_TOP_LEFT:
+        case DCOMP_RESIZE_EDGE_TOP_RIGHT:
+        case DCOMP_RESIZE_EDGE_BOTTOM_LEFT:
+        case DCOMP_RESIZE_EDGE_BOTTOM_RIGHT:
+            break;
+        default:
+            return;
+    }
+    const uint32_t serial = win->last_button_serial ? win->last_button_serial : win->last_input_serial;
+    win->active_mouse_buttons = 0;
+    xdg_toplevel_resize(win->toplevel, win->seat, serial, static_cast<uint32_t>(edge));
+    wl_display_flush(win->display);
+}
+
+DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px) {
+    if (!win || !win->toplevel || !win->seat || !win->display) return;
+    const uint32_t serial = win->last_button_serial ? win->last_button_serial : win->last_input_serial;
+    const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
+    const int32_t lx = static_cast<int32_t>(std::lround(x_px / s));
+    const int32_t ly = static_cast<int32_t>(std::lround(y_px / s));
+    win->active_mouse_buttons = 0;
+    xdg_toplevel_show_window_menu(win->toplevel, win->seat, serial, lx, ly);
+    wl_display_flush(win->display);
 }

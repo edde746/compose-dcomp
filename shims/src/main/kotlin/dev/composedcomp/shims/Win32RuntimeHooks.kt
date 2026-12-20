@@ -41,6 +41,23 @@ public object Win32RuntimeHooks {
     public const val CURSOR_SIZE_NESW: Int = 8
     public const val CURSOR_SIZE_ALL: Int = 9
     public const val CURSOR_NO: Int = 10
+    public const val CURSOR_NONE: Int = 11
+
+    /**
+     * Attaches the live UI thread [CoroutineDispatcher] and flushes any work dispatched onto
+     * `Dispatchers.Main` before the window was created onto it in FIFO order.
+     */
+    public fun attachUiDispatcher(dispatcher: CoroutineDispatcher) {
+        PreWindowMainQueue.attach(dispatcher)
+    }
+
+    /**
+     * Detaches the active UI thread dispatcher (restoring [previous], or `null` so any subsequent
+     * pre-window work queues cleanly for a future window).
+     */
+    public fun detachUiDispatcher(previous: CoroutineDispatcher? = null) {
+        PreWindowMainQueue.detach(previous)
+    }
 }
 
 /**

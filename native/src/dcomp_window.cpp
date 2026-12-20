@@ -47,6 +47,9 @@ static uint32_t buttons_mask_from_wparam(WPARAM wParam) {
 }
 
 static HCURSOR load_system_cursor(int32_t cursor_id) {
+    if (cursor_id == DCOMP_CURSOR_NONE) {
+        return nullptr;
+    }
     LPCWSTR idc = IDC_ARROW;
     switch (cursor_id) {
         case DCOMP_CURSOR_ARROW:     idc = IDC_ARROW; break;
@@ -63,6 +66,32 @@ static HCURSOR load_system_cursor(int32_t cursor_id) {
         default:                     idc = IDC_ARROW; break;
     }
     return LoadCursorW(nullptr, idc);
+}
+
+static uint32_t resolve_keydown_codepoint(WPARAM vk, UINT scancode, uint32_t modifiers) {
+    // Allow AltGr combinations (e.g. AltGr+8 -> '[' on European layouts), while excluding Ctrl/Meta/plain-Alt shortcuts
+    const bool alt_gr = (modifiers & DCOMP_MOD_ALT_GRAPH) != 0;
+    const bool ctrl_or_meta = (modifiers & (DCOMP_MOD_CTRL | DCOMP_MOD_META)) != 0;
+    const bool plain_alt = ((modifiers & DCOMP_MOD_ALT) != 0) && !alt_gr;
+    if (ctrl_or_meta || plain_alt) {
+        return 0;
+    }
+    BYTE kb_state[256]{};
+    if (!GetKeyboardState(kb_state)) {
+        return 0;
+    }
+    wchar_t buf[8]{};
+    HKL hkl = GetKeyboardLayout(0);
+    // Flag 0x4 (Win10 1607+): inspect translated character without mutating kernel dead-key state
+    const int res = ToUnicodeEx(static_cast<UINT>(vk), scancode, kb_state, buf, 8, 0x4u, hkl);
+    if (res <= 0) {
+        return 0;
+    }
+    if (res >= 2 && buf[0] >= 0xD800 && buf[0] <= 0xDBFF && buf[1] >= 0xDC00 && buf[1] <= 0xDFFF) {
+        return 0x10000u + (((static_cast<uint32_t>(buf[0]) - 0xD800u) << 10) | (static_cast<uint32_t>(buf[1]) - 0xDC00u));
+    }
+    const uint32_t cp = static_cast<uint32_t>(buf[0]);
+    return (cp >= 0x20u && cp != 0x7Fu) ? cp : 0u;
 }
 
 static void emit_event(DcompWindow* win, DcompEvent& ev) {
@@ -166,6 +195,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (std::wcscmp(param, L"ImmersiveColorSet") == 0) {
                     DcompEvent ev{};
                     ev.type = DCOMP_EVENT_THEME_CHANGED;
+                    ev.i0 = dcomp_get_system_dark_theme();
                     emit_event(win, ev);
                 }
             }
@@ -435,15 +465,17 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             const bool extended = ((lParam & (1LL << 24)) != 0);
             const bool repeat = down && ((lParam & (1LL << 30)) != 0);
             const int32_t loc = resolve_key_location(wParam, scancode, extended);
+            const uint32_t mods = query_modifiers();
 
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_KEY;
-            ev.modifiers = query_modifiers();
+            ev.modifiers = mods;
             ev.i0 = static_cast<int32_t>(wParam);
             ev.i1 = static_cast<int32_t>(scancode);
             ev.i2 = loc;
             ev.i3 = down ? 1 : 0;
             ev.flags = (repeat ? 1u : 0u) | (extended ? 2u : 0u);
+            ev.reserved = down ? static_cast<uint64_t>(resolve_keydown_codepoint(wParam, scancode, mods)) : 0ull;
             emit_event(win, ev);
 
             // Forward only true OS window-menu system combos (Alt+F4, Alt+Space); avoid DefWindowProc
@@ -1059,7 +1091,8 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
     wp.rcNormalPosition.top = placement->y;
     wp.rcNormalPosition.right = placement->x + placement->width;
     wp.rcNormalPosition.bottom = placement->y + placement->height;
-    if (!visible_now && placement->mode == DCOMP_PLACEMENT_NORMAL) {
+    if (!visible_now) {
+        // Keep hidden so initial placement before first show never flashes before Frame 0 renders
         wp.showCmd = SW_HIDE;
     } else if (placement->mode == DCOMP_PLACEMENT_MINIMIZED) {
         wp.showCmd = SW_SHOWMINIMIZED;
@@ -1071,7 +1104,24 @@ DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWi
     if (!SetWindowPlacement(win->hwnd, &wp)) {
         return DCOMP_ERR_WIN32;
     }
-    if (placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
+    if (!visible_now) {
+        const UINT actual_dpi = GetDpiForWindow(win->hwnd);
+        if (actual_dpi > 0) {
+            win->dpi_scale = static_cast<float>(actual_dpi) / 96.0f;
+        }
+        RECT client_rc{};
+        if (GetClientRect(win->hwnd, &client_rc)) {
+            const uint32_t cw = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.right - client_rc.left));
+            const uint32_t ch = std::max<uint32_t>(1u, static_cast<uint32_t>(client_rc.bottom - client_rc.top));
+            if (cw != win->width_px || ch != win->height_px) {
+                win->width_px = cw;
+                win->height_px = ch;
+                if (!win->on_sync_resize && win->swap_chain) {
+                    dcomp_window_resize_swapchain(win, cw, ch);
+                }
+            }
+        }
+    } else if (placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
         dcomp_window_set_placement_mode(win, DCOMP_PLACEMENT_FULLSCREEN);
     }
     return DCOMP_OK;
@@ -1258,6 +1308,101 @@ DCOMP_API uint32_t dcomp_get_wheel_scroll_lines(void) {
     UINT lines = 3;
     SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
     return static_cast<uint32_t>(lines);
+}
+
+DCOMP_API void dcomp_window_bring_to_front(DcompWindow* win) {
+    if (!win || !win->hwnd) return;
+    if (!IsWindowVisible(win->hwnd)) {
+        ShowWindow(win->hwnd, SW_SHOW);
+    }
+    if (IsIconic(win->hwnd)) {
+        ShowWindow(win->hwnd, SW_RESTORE);
+    }
+    BringWindowToTop(win->hwnd);
+    SetForegroundWindow(win->hwnd);
+}
+
+DCOMP_API int32_t dcomp_window_get_decoration_mode(DcompWindow* win) {
+    if (!win) return DCOMP_DECORATION_NONE;
+    return win->decorated ? DCOMP_DECORATION_SERVER_SIDE : DCOMP_DECORATION_NONE;
+}
+
+DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {
+    if (!win || !win->hwnd || win->fullscreen) return;
+    win->active_mouse_buttons = 0;
+    ReleaseCapture();
+    SendMessageW(win->hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+}
+
+DCOMP_API void dcomp_window_begin_resize(DcompWindow* win, int32_t edge) {
+    if (!win || !win->hwnd || win->fullscreen || !win->resizable) return;
+    WPARAM ht = 0;
+    switch (edge) {
+        case DCOMP_RESIZE_EDGE_TOP:          ht = HTTOP; break;
+        case DCOMP_RESIZE_EDGE_BOTTOM:       ht = HTBOTTOM; break;
+        case DCOMP_RESIZE_EDGE_LEFT:         ht = HTLEFT; break;
+        case DCOMP_RESIZE_EDGE_RIGHT:        ht = HTRIGHT; break;
+        case DCOMP_RESIZE_EDGE_TOP_LEFT:     ht = HTTOPLEFT; break;
+        case DCOMP_RESIZE_EDGE_TOP_RIGHT:    ht = HTTOPRIGHT; break;
+        case DCOMP_RESIZE_EDGE_BOTTOM_LEFT:  ht = HTBOTTOMLEFT; break;
+        case DCOMP_RESIZE_EDGE_BOTTOM_RIGHT: ht = HTBOTTOMRIGHT; break;
+        default: return;
+    }
+    win->active_mouse_buttons = 0;
+    ReleaseCapture();
+    SendMessageW(win->hwnd, WM_NCLBUTTONDOWN, ht, 0);
+}
+
+DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px) {
+    if (!win || !win->hwnd) return;
+    HMENU sys_menu = GetSystemMenu(win->hwnd, FALSE);
+    if (!sys_menu) return;
+    const bool maximized = IsZoomed(win->hwnd) != FALSE;
+    EnableMenuItem(sys_menu, SC_RESTORE, MF_BYCOMMAND | (maximized ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(sys_menu, SC_MAXIMIZE, MF_BYCOMMAND | ((win->resizable && !maximized) ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(sys_menu, SC_SIZE, MF_BYCOMMAND | ((win->resizable && !maximized) ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(sys_menu, SC_MOVE, MF_BYCOMMAND | (!maximized ? MF_ENABLED : MF_GRAYED));
+
+    POINT pt{x_px, y_px};
+    ClientToScreen(win->hwnd, &pt);
+    win->active_mouse_buttons = 0;
+    ReleaseCapture();
+    const BOOL cmd = TrackPopupMenu(
+        sys_menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        win->hwnd,
+        nullptr
+    );
+    if (cmd > 0) {
+        PostMessageW(win->hwnd, WM_SYSCOMMAND, static_cast<WPARAM>(cmd), 0);
+    }
+}
+
+DCOMP_API int32_t dcomp_get_system_dark_theme(void) {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size
+    );
+    if (status == ERROR_SUCCESS) {
+        return (value == 0) ? 1 : 0;
+    }
+    return 0;
+}
+
+DCOMP_API uint32_t dcomp_get_double_click_time_ms(void) {
+    const UINT ms = GetDoubleClickTime();
+    if (ms < 100u || ms > 2000u) return 500u;
+    return static_cast<uint32_t>(ms);
 }
 
 } // extern "C"

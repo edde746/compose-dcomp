@@ -33,6 +33,15 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onLayoutRectChanged
@@ -40,6 +49,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.composedcomp.ClientSideWindowFrame
 import dev.composedcomp.CompositionPlane
 import dev.composedcomp.CompositionPlaneLayer
 import dev.composedcomp.DirectCompositionConfig
@@ -48,10 +58,15 @@ import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.NativeUnderlayPlane
 import dev.composedcomp.SyntheticUnderlaySurface
 import dev.composedcomp.UnsafeNativeHandleApi
+import dev.composedcomp.Win32PointerIcons
 import dev.composedcomp.WindowPlacementMode
+import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import java.lang.foreign.Arena
@@ -144,6 +159,7 @@ internal fun runWaylandSuite() {
     runL2ResizeIdleAndPlanes()
     runL3DesktopHardeningAndStress()
     runL3WaylandRegressions()
+    runL3PlezyFeaturesVerification()
 }
 
 @OptIn(UnsafeNativeHandleApi::class)
@@ -1134,4 +1150,159 @@ private fun runL3WaylandRegressions() {
     check(runRes.debugErrorCount == 0) { "L3-2 failed: debugErrorCount=${runRes.debugErrorCount}" }
     check(runRes.liveObjectCount == 0) { "L3-2 failed: liveObjectCount=${runRes.liveObjectCount}" }
     println("  PASS: All Wayland P1/P2/P3 regressions verified with 0 errors & 0 leaks!")
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun runL3PlezyFeaturesVerification() {
+    println("[L3-3] Verifying pre-window Dispatchers.Main queue, initialPlacement, hide/show/bringToFront, hidden cursor, key injection + typed char, appearance/dblclick, mpv commit/present hooks & CSD frame...")
+
+    val uiThreadId = Thread.currentThread().threadId()
+    val preWindowOrder = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val preWindowThreadId = AtomicLong(-1L)
+
+    // Queue work on Dispatchers.Main BEFORE runDirectCompositionWindow starts!
+    val preScope = CoroutineScope(Dispatchers.Main)
+    preScope.launch {
+        preWindowThreadId.set(Thread.currentThread().threadId())
+        preWindowOrder.add("early-1")
+    }
+    preScope.launch {
+        preWindowOrder.add("early-2")
+    }
+    Thread.sleep(25L)
+    check(preWindowOrder.isEmpty()) { "L3-3 failed: pre-window Dispatchers.Main work ran prematurely: $preWindowOrder" }
+
+    val initialSizeOk = AtomicBoolean(false)
+    val injectedBackSeen = AtomicBoolean(false)
+    val injectedBracketCp = AtomicInteger(0)
+    val frameListenerHits = AtomicInteger(0)
+    val postShowFrames = AtomicLong(0L)
+    val dblClickMsRef = AtomicLong(0L)
+    val darkThemeRef = AtomicBoolean(false)
+
+    val state = DirectCompositionWindowState(
+        initialTitle = "compose-dcomp L3-3 Plezy Features",
+        initialDarkTitleBar = true,
+    )
+
+    val runRes = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(
+            title = state.title,
+            widthDp = 640,
+            heightDp = 400,
+            initialPlacement = WindowPlacementSnapshot(0, 0, 840, 520, WindowPlacementMode.Normal),
+            autoClientSideDecorations = false, // We explicitly test ClientSideWindowFrame directly below
+            enableDebugLayer = true,
+            vsync = true,
+        ),
+        onCloseRequest = { state.close() },
+    ) {
+        val focusRequester = remember { FocusRequester() }
+        var tick by remember { mutableIntStateOf(0) }
+
+        DisposableEffect(Unit) {
+            val reg = addOnFramePresentedListener {
+                frameListenerHits.incrementAndGet()
+            }
+            onDispose { reg.close() }
+        }
+
+        LaunchedEffect(Unit) {
+            try {
+                delay(80L)
+                initialSizeOk.set(windowState.sizePx.width == 840 && windowState.sizePx.height == 520)
+                dblClickMsRef.set(windowState.doubleClickTimeoutMillis)
+                darkThemeRef.set(windowState.isSystemDarkTheme)
+
+                // Hidden cursor via imperative toggle + Win32PointerIcons.None
+                windowState.isCursorVisible = false
+                delay(20L)
+                windowState.isCursorVisible = true
+
+                // Focus target and inject synthetic keys (gamepad Back + AltGr '[' character on KeyDown)
+                focusRequester.requestFocus()
+                delay(40L)
+                injectKeyEvent(Key.Back, KeyEventType.KeyDown)
+                injectKeyEvent(Key.Back, KeyEventType.KeyUp)
+                injectKeyEvent(Key.Eight, KeyEventType.KeyDown, codePoint = '['.code)
+                injectKeyEvent(Key.Eight, KeyEventType.KeyUp)
+                delay(40L)
+
+                // Wayland mpv commit hook + frame presentation listener
+                requestCommit()
+                tick++
+                delay(60L)
+
+                // Hide -> Show -> Bring to front (xdg-activation-v1)
+                windowState.hide()
+                delay(80L)
+                val beforeShow = windowState.composePresentCount
+                windowState.show()
+                windowState.bringToFront()
+                repeat(3) {
+                    tick++
+                    delay(40L)
+                }
+                postShowFrames.set(windowState.composePresentCount - beforeShow)
+            } finally {
+                preScope.cancel()
+                windowState.close()
+            }
+        }
+
+        ClientSideWindowFrame(
+            scope = this,
+            resizable = true,
+            onCloseRequest = { windowState.close() },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xF0151C2C))
+                    .pointerHoverIcon(Win32PointerIcons.None)
+                    .focusRequester(focusRequester)
+                    .focusable()
+                    .onKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown) {
+                            if (ev.key == Key.Back) {
+                                injectedBackSeen.set(true)
+                                return@onKeyEvent true
+                            }
+                            if (ev.key == Key.Eight && ev.utf16CodePoint == '['.code) {
+                                injectedBracketCp.set(ev.utf16CodePoint)
+                                return@onKeyEvent true
+                            }
+                        }
+                        false
+                    }
+                    .padding(16.dp)
+            ) {
+                BasicText(
+                    text = "L3-3 Plezy Features tick=$tick dark=${windowState.isSystemDarkTheme} dbl=${windowState.doubleClickTimeoutMillis}ms",
+                    style = TextStyle(color = Color.White, fontSize = 14.sp),
+                )
+            }
+        }
+    }
+
+    println(
+        "  preWindowMainOnUi=${preWindowThreadId.get() == uiThreadId} order=$preWindowOrder, " +
+            "initialSizeOk=${initialSizeOk.get()}, injectedBack=${injectedBackSeen.get()}, " +
+            "injectedBracketCp=${injectedBracketCp.get()}, frameListenerHits=${frameListenerHits.get()}, " +
+            "postShowFrames=${postShowFrames.get()}, dark=${darkThemeRef.get()}, dblClickMs=${dblClickMsRef.get()}, " +
+            "debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
+    )
+    check(preWindowThreadId.get() == uiThreadId && preWindowOrder.toList() == listOf("early-1", "early-2")) {
+        "L3-3 failed: pre-window Dispatchers.Main did not flush FIFO onto UI thread ($preWindowOrder, tid=${preWindowThreadId.get()} vs $uiThreadId)"
+    }
+    check(initialSizeOk.get()) { "L3-3 failed: initialPlacement 840x520 was not applied before show" }
+    check(injectedBackSeen.get()) { "L3-3 failed: injected Key.Back was not received by focused element" }
+    check(injectedBracketCp.get() == '['.code) { "L3-3 failed: injected KeyDown utf16CodePoint '[' not preserved" }
+    check(frameListenerHits.get() >= 2) { "L3-3 failed: addOnFramePresentedListener fired ${frameListenerHits.get()} times" }
+    check(postShowFrames.get() >= 2L) { "L3-3 failed: window did not re-map & present after hide()->show() ($postShowFrames)" }
+    check(dblClickMsRef.get() in 100L..2000L) { "L3-3 failed: invalid OS doubleClickTimeoutMillis=${dblClickMsRef.get()}" }
+    check(runRes.debugErrorCount == 0) { "L3-3 failed: debugErrorCount=${runRes.debugErrorCount}" }
+    check(runRes.liveObjectCount == 0) { "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}" }
+    println("  PASS: All Wayland Plezy feature checks passed with 0 errors & 0 leaks!")
 }

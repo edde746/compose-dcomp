@@ -10,7 +10,12 @@ $buildDir = Join-Path $repo "native\build"
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsInstall = $null
 if (Test-Path $vswhere) {
-    $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($Arch -eq "arm64") {
+        $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+    }
+    if (-not $vsInstall) {
+        $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
 }
 if (-not $vsInstall) {
     $candidates = @(
@@ -26,7 +31,12 @@ if (-not $vsInstall) {
 }
 
 $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvarsall.bat"
-$vcvarsArg = if ($Arch -eq "arm64") { "amd64_arm64" } else { "amd64" }
+$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64")
+$vcvarsArg = if ($Arch -eq "arm64") {
+    if ($hostIsArm64) { "arm64" } else { "amd64_arm64" }
+} else {
+    if ($hostIsArm64) { "arm64_amd64" } else { "amd64" }
+}
 $envDump = cmd.exe /c "`"$vcvars`" $vcvarsArg >nul && set"
 foreach ($line in $envDump) {
     if ($line -match "^([^=]+)=(.*)$") {
@@ -36,7 +46,11 @@ foreach ($line in $envDump) {
 
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 $gen = if (Get-Command ninja -ErrorAction SilentlyContinue) { "Ninja" } else { "NMake Makefiles" }
-& cmake -S (Join-Path $repo "native") -B $buildDir -G $gen "-DCMAKE_BUILD_TYPE=$Config"
+$cmakeArgs = @("-S", (Join-Path $repo "native"), "-B", $buildDir, "-G", $gen, "-DCMAKE_BUILD_TYPE=$Config")
+if (($Arch -eq "arm64") -and (-not $hostIsArm64)) {
+    $cmakeArgs += @("-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=ARM64")
+}
+& cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & cmake --build $buildDir

@@ -18,6 +18,7 @@
 #include "fractional-scale-v1-client-protocol.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #endif
@@ -144,6 +145,8 @@ struct WlOfferFormats {
     std::string preferred_mime;
 };
 
+struct WlPortalMonitor;
+
 struct DcompWindow {
     // Wayland core objects
     wl_display* display{nullptr};
@@ -159,6 +162,9 @@ struct DcompWindow {
     wp_fractional_scale_manager_v1* fractional_scale_mgr{nullptr};
     wp_cursor_shape_manager_v1* cursor_shape_mgr{nullptr};
     zxdg_decoration_manager_v1* decoration_mgr{nullptr};
+    xdg_activation_v1* activation_mgr{nullptr};
+    std::vector<xdg_activation_token_v1*> pending_activation_tokens;
+    WlPortalMonitor* portal{nullptr};
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     xdg_toplevel_icon_manager_v1* icon_mgr{nullptr};
     xdg_toplevel_icon_v1* current_icon{nullptr};
@@ -188,6 +194,7 @@ struct DcompWindow {
     wl_surface* cursor_surface{nullptr};
     uint32_t pointer_enter_serial{0};
     uint32_t last_input_serial{0};
+    uint32_t last_button_serial{0};
 
     // XKB keyboard & dead-key compose state
     xkb_context* xkb_ctx{nullptr};
@@ -226,8 +233,10 @@ struct DcompWindow {
     bool configured{false};
     bool visible{false};
     bool mapped{false};
+    bool was_ever_mapped{false};
     bool resizable{true};
     bool decorated{true};
+    int32_t decoration_mode{DCOMP_DECORATION_NONE};
     bool debug_layer{false};
     bool debug_layer_active{false};
     bool prefer_software{false};
@@ -306,6 +315,10 @@ void wl_egl_destroy(DcompWindow* win);
 bool wl_egl_make_current(DcompWindow* win);
 void wl_egl_arm_frame_callback(DcompWindow* win);
 void wl_window_update_cursor(DcompWindow* win);
+void wl_portal_init(DcompWindow* win);
+void wl_portal_destroy(DcompWindow* win);
+int wl_portal_get_fd(DcompWindow* win);
+void wl_portal_dispatch(DcompWindow* win);
 
 void wl_planes_rebuild_order(DcompWindow* win);
 void wl_planes_reposition_all(DcompWindow* win);

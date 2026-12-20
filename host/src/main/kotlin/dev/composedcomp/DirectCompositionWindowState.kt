@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -67,6 +68,11 @@ public class DirectCompositionWindowState(
     private var adapterNameState by mutableStateOf("")
     private var isWarpAdapterState by mutableStateOf(false)
     private var syncResizeCountState by mutableLongStateOf(0L)
+    private var visibleState by mutableStateOf(true)
+    private var cursorVisibleState by mutableStateOf(true)
+    private var systemDarkThemeState by mutableStateOf(false)
+    private var doubleClickTimeoutMillisState by mutableLongStateOf(400L)
+    private var usesClientSideDecorationsState by mutableStateOf(false)
 
     @Volatile
     private var latestTelemetry: FrameTelemetry = FrameTelemetry()
@@ -81,6 +87,10 @@ public class DirectCompositionWindowState(
     internal var onRestorePlacement: ((WindowPlacementSnapshot) -> Unit)? = null
     internal var onRequestClose: (() -> Unit)? = null
     internal var onSetBoundsPx: ((Int, Int, Int, Int) -> Unit)? = null
+    internal var onVisibleChanged: ((Boolean) -> Unit)? = null
+    internal var onBringToFront: (() -> Unit)? = null
+    internal var onCursorVisibleChanged: ((Boolean) -> Unit)? = null
+    internal var onSendKeyEvent: ((KeyEvent) -> Boolean)? = null
 
     public var title: String
         get() = titleState
@@ -145,6 +155,65 @@ public class DirectCompositionWindowState(
     public val telemetry: FrameTelemetry
         get() = latestTelemetry
 
+    /** Whether the window is currently visible (set to `false` to hide, `true` to show). */
+    public var isVisible: Boolean
+        get() = visibleState
+        set(value) {
+            if (visibleState != value) {
+                visibleState = value
+                onVisibleChanged?.invoke(value)
+            }
+        }
+
+    /**
+     * Global window cursor visibility override (defaults to `true`).
+     * Set to `false` to hide the pointer (e.g. during video playback or keyboard/gamepad navigation),
+     * and back to `true` to restore the active hover cursor.
+     */
+    public var isCursorVisible: Boolean
+        get() = cursorVisibleState
+        set(value) {
+            if (cursorVisibleState != value) {
+                cursorVisibleState = value
+                onCursorVisibleChanged?.invoke(value)
+            }
+        }
+
+    /** Current OS dark/light theme preference (`true` = dark; tracks Windows registry & Linux XDG Portal live). */
+    public val isSystemDarkTheme: Boolean
+        get() = systemDarkThemeState
+
+    /** OS double-click interval in milliseconds (Windows `GetDoubleClickTime`, Linux XDG Portal / desktop config). */
+    public val doubleClickTimeoutMillis: Long
+        get() = doubleClickTimeoutMillisState
+
+    /**
+     * `true` when the window is decorated and the compositor does not provide server-side title bars
+     * (e.g. GNOME/Mutter on Wayland), so client-side window chrome should be rendered.
+     */
+    public val usesClientSideDecorations: Boolean
+        get() = usesClientSideDecorationsState
+
+    public fun show() {
+        isVisible = true
+    }
+
+    public fun hide() {
+        isVisible = false
+    }
+
+    /** Requests the OS/compositor to raise and activate this window (Win32 `SetForegroundWindow` / Wayland `xdg-activation-v1`). */
+    public fun bringToFront() {
+        onBringToFront?.invoke()
+    }
+
+    /**
+     * Injects a synthetic [KeyEvent] into the Compose scene's focused element (safe from any thread).
+     * Returns whether Compose consumed the event when called on the UI thread (`false` when marshaled off-thread).
+     */
+    public fun sendKeyEvent(event: KeyEvent): Boolean =
+        onSendKeyEvent?.invoke(event) ?: false
+
     public fun setMinMaxSizePx(minWidthPx: Int = 0, minHeightPx: Int = 0, maxWidthPx: Int = 0, maxHeightPx: Int = 0) {
         require(minWidthPx >= 0 && minHeightPx >= 0 && maxWidthPx >= 0 && maxHeightPx >= 0) {
             "Min/max dimensions must be non-negative"
@@ -191,6 +260,10 @@ public class DirectCompositionWindowState(
         onRestorePlacement = null
         onRequestClose = null
         onSetBoundsPx = null
+        onVisibleChanged = null
+        onBringToFront = null
+        onCursorVisibleChanged = null
+        onSendKeyEvent = null
     }
 
     internal fun syncInitialFlags(darkTitleBar: Boolean, alwaysOnTop: Boolean) {
@@ -222,6 +295,22 @@ public class DirectCompositionWindowState(
 
     internal fun updateTelemetry(telemetry: FrameTelemetry) {
         latestTelemetry = telemetry
+    }
+
+    internal fun updateVisibleFromHost(visible: Boolean) {
+        visibleState = visible
+    }
+
+    internal fun updateSystemDarkTheme(isDark: Boolean) {
+        systemDarkThemeState = isDark
+    }
+
+    internal fun updateDoubleClickTimeoutMillis(timeoutMs: Long) {
+        doubleClickTimeoutMillisState = timeoutMs.coerceIn(100L, 2000L)
+    }
+
+    internal fun updateUsesClientSideDecorations(usesCsd: Boolean) {
+        usesClientSideDecorationsState = usesCsd
     }
 
     private companion object {

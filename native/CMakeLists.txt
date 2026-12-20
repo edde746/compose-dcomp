@@ -52,6 +52,7 @@ if(WIN32)
             gdi32
             shell32
             ole32
+            advapi32
     )
 
     set_target_properties(dcomp_host PROPERTIES
@@ -104,6 +105,7 @@ elseif(UNIX AND NOT APPLE)
     add_wayland_protocol("unstable/tablet/tablet-unstable-v2.xml" "tablet-unstable-v2")
     add_wayland_protocol("staging/cursor-shape/cursor-shape-v1.xml" "cursor-shape-v1")
     add_wayland_protocol("unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1")
+    add_wayland_protocol("staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
 
     # Optional xdg-toplevel-icon-v1 (present in wayland-protocols >= 1.37)
     set(HAS_XDG_TOPLEVEL_ICON 0)
@@ -121,6 +123,7 @@ elseif(UNIX AND NOT APPLE)
         src/wayland/wl_window.cpp
         src/wayland/wl_egl.cpp
         src/wayland/wl_planes.cpp
+        src/wayland/wl_portal.cpp
     )
 
     target_include_directories(dcomp_host

@@ -127,6 +127,9 @@ internal object Win32InputTranslator {
         0xB1 -> Key.MediaPrevious
         0xB2 -> Key.MediaStop
         0xB3 -> Key.MediaPlayPause
+        // Extended Linux remote/media keys (non-overlapping synthetic codes)
+        0x1001 -> Key.MediaRewind
+        0x1002 -> Key.MediaFastForward
         // OEM punctuation
         0xBA -> Key.Semicolon
         0xBB -> Key.Equals

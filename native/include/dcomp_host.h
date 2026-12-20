@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DCOMP_HOST_ABI_VERSION 1u
+#define DCOMP_HOST_ABI_VERSION 2u
 
 // Global init flags
 #define DCOMP_INIT_FLAG_DEBUG_LAYER 0x00000001u
@@ -94,27 +94,47 @@ typedef enum DcompCursorId {
     DCOMP_CURSOR_SIZE_NESW = 8,
     DCOMP_CURSOR_SIZE_ALL  = 9,
     DCOMP_CURSOR_NO        = 10,
+    DCOMP_CURSOR_NONE      = 11,
 } DcompCursorId;
 
+typedef enum DcompResizeEdge {
+    DCOMP_RESIZE_EDGE_NONE         = 0,
+    DCOMP_RESIZE_EDGE_TOP          = 1,
+    DCOMP_RESIZE_EDGE_BOTTOM       = 2,
+    DCOMP_RESIZE_EDGE_LEFT         = 4,
+    DCOMP_RESIZE_EDGE_TOP_LEFT     = 5,
+    DCOMP_RESIZE_EDGE_BOTTOM_LEFT  = 6,
+    DCOMP_RESIZE_EDGE_RIGHT        = 8,
+    DCOMP_RESIZE_EDGE_TOP_RIGHT    = 9,
+    DCOMP_RESIZE_EDGE_BOTTOM_RIGHT = 10,
+} DcompResizeEdge;
+
+typedef enum DcompDecorationMode {
+    DCOMP_DECORATION_NONE        = 0,
+    DCOMP_DECORATION_SERVER_SIDE = 1,
+    DCOMP_DECORATION_CLIENT_SIDE = 2,
+} DcompDecorationMode;
+
 typedef enum DcompEventType {
-    DCOMP_EVENT_NONE            = 0,
-    DCOMP_EVENT_CLOSE_REQUESTED = 1,
-    DCOMP_EVENT_RESIZED         = 2,
-    DCOMP_EVENT_DPI_CHANGED     = 3,
-    DCOMP_EVENT_FOCUS_CHANGED   = 4,
-    DCOMP_EVENT_STATE_CHANGED   = 5,
-    DCOMP_EVENT_THEME_CHANGED   = 6,
-    DCOMP_EVENT_MOUSE_MOVE      = 10,
-    DCOMP_EVENT_MOUSE_LEAVE     = 11,
-    DCOMP_EVENT_MOUSE_BUTTON    = 12,
-    DCOMP_EVENT_MOUSE_WHEEL     = 13,
-    DCOMP_EVENT_KEY             = 14,
-    DCOMP_EVENT_CHAR            = 15,
-    DCOMP_EVENT_POINTER_TOUCH   = 16,
-    DCOMP_EVENT_POINTER_CANCEL  = 17,
-    DCOMP_EVENT_WAKE            = 20,
-    DCOMP_EVENT_ENTER_SIZE_MOVE = 21,
-    DCOMP_EVENT_EXIT_SIZE_MOVE  = 22,
+    DCOMP_EVENT_NONE               = 0,
+    DCOMP_EVENT_CLOSE_REQUESTED    = 1,
+    DCOMP_EVENT_RESIZED            = 2,
+    DCOMP_EVENT_DPI_CHANGED        = 3,
+    DCOMP_EVENT_FOCUS_CHANGED      = 4,
+    DCOMP_EVENT_STATE_CHANGED      = 5,
+    DCOMP_EVENT_THEME_CHANGED      = 6,
+    DCOMP_EVENT_DECORATION_CHANGED = 7,
+    DCOMP_EVENT_MOUSE_MOVE         = 10,
+    DCOMP_EVENT_MOUSE_LEAVE        = 11,
+    DCOMP_EVENT_MOUSE_BUTTON       = 12,
+    DCOMP_EVENT_MOUSE_WHEEL        = 13,
+    DCOMP_EVENT_KEY                = 14,
+    DCOMP_EVENT_CHAR               = 15,
+    DCOMP_EVENT_POINTER_TOUCH      = 16,
+    DCOMP_EVENT_POINTER_CANCEL     = 17,
+    DCOMP_EVENT_WAKE               = 20,
+    DCOMP_EVENT_ENTER_SIZE_MOVE    = 21,
+    DCOMP_EVENT_EXIT_SIZE_MOVE     = 22,
 } DcompEventType;
 
 typedef struct DcompWindow DcompWindow;
@@ -136,7 +156,7 @@ typedef struct DcompEvent {
     float    f2;            // offset 40 (scroll_dx / pressure)
     float    f3;            // offset 44 (scroll_dy)
     uint64_t timestamp_ms;  // offset 48
-    uint64_t reserved;      // offset 56
+    uint64_t reserved;      // offset 56 (key-down: low 32 bits = typed Unicode codepoint, 0 if none)
 } DcompEvent;
 
 typedef struct DcompWindowConfig {
@@ -287,6 +307,13 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(DcompWindow* win, const uint16_t*
 DCOMP_API DcompResult dcomp_open_uri(const uint16_t* utf16_uri);
 DCOMP_API uint64_t    dcomp_window_get_hwnd(DcompWindow* win);
 DCOMP_API uint32_t    dcomp_get_wheel_scroll_lines(void);
+DCOMP_API void        dcomp_window_bring_to_front(DcompWindow* win);
+DCOMP_API int32_t     dcomp_window_get_decoration_mode(DcompWindow* win);
+DCOMP_API void        dcomp_window_begin_move(DcompWindow* win);
+DCOMP_API void        dcomp_window_begin_resize(DcompWindow* win, int32_t edge);
+DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px);
+DCOMP_API int32_t     dcomp_get_system_dark_theme(void);
+DCOMP_API uint32_t    dcomp_get_double_click_time_ms(void);
 
 // Synthetic D3D12/DXGI underlay producer (for sample & verification harness)
 DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t width, uint32_t height, DcompSyntheticUnderlay** out_synth);

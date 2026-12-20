@@ -10,13 +10,18 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.text.intl.Locale
 import androidx.compose.ui.text.intl.isRtl
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -114,24 +119,51 @@ class ShimsUnitTest {
     }
 
     @Test
-    fun `Dispatchers Main works cleanly via fallback executor when no window is active`() = runBlocking {
+    fun `Dispatchers Main queues pre-window work and flushes FIFO to UI thread upon attach`() = runBlocking {
         val prevDispatcher = Win32RuntimeHooks.uiDispatcher
         val prevIsOnUi = Win32RuntimeHooks.isOnUiThread
-        Win32RuntimeHooks.uiDispatcher = null
+        Win32RuntimeHooks.detachUiDispatcher(null)
         Win32RuntimeHooks.isOnUiThread = null
         try {
-            val res = withTimeout(5_000L) {
-                withContext(Dispatchers.Main) {
-                    delay(15L)
-                    Thread.currentThread().name
+            val order = CopyOnWriteArrayList<String>()
+            val ranThreadId = AtomicLong(-1L)
+            val preScope = CoroutineScope(Dispatchers.Main)
+
+            preScope.launch {
+                ranThreadId.set(Thread.currentThread().threadId())
+                order.add("first")
+            }
+            preScope.launch {
+                order.add("second")
+            }
+            val delayedJob = preScope.launch {
+                delay(5L)
+                order.add("delayed")
+            }
+
+            // Before a window attaches, nothing should have executed on a rogue fallback thread
+            Thread.sleep(30L)
+            assertTrue(order.isEmpty(), "Expected pre-window work to wait for UI dispatcher, got $order")
+
+            val expectedUiThread = Thread.currentThread().threadId()
+            val queuedOnUi = ArrayDeque<Runnable>()
+            val fakeUi = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    queuedOnUi.addLast(block)
                 }
             }
-            assertTrue(
-                res.contains("compose-dcomp-main-fallback"),
-                "Expected fallback daemon thread, got '$res'"
-            )
+
+            Win32RuntimeHooks.attachUiDispatcher(fakeUi)
+            while (queuedOnUi.isNotEmpty()) {
+                queuedOnUi.removeFirst().run()
+            }
+
+            assertEquals(expectedUiThread, ranThreadId.get())
+            assertEquals(listOf("first", "second", "delayed"), order.toList())
+            assertTrue(delayedJob.isCompleted)
+            preScope.cancel()
         } finally {
-            Win32RuntimeHooks.uiDispatcher = prevDispatcher
+            Win32RuntimeHooks.detachUiDispatcher(prevDispatcher)
             Win32RuntimeHooks.isOnUiThread = prevIsOnUi
         }
     }

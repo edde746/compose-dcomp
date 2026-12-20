@@ -21,6 +21,18 @@ public data class DirectCompositionConfig(
     public val vsync: Boolean = true,
     public val nativeLibraryPath: Path? = null,
     public val appId: String = "dev.composedcomp",
+    /**
+     * Optional placement snapshot restored before the window first becomes visible
+     * (position, size, and placement mode — flash-free on Windows and Wayland).
+     */
+    public val initialPlacement: WindowPlacementSnapshot? = null,
+    /**
+     * When `true` and [decorated] is `true`, automatically draws a client-side window frame
+     * (title bar, move/resize hit zones, and window menu) on compositors that do not provide
+     * server-side decorations (such as GNOME/Mutter on Wayland). Set to `false` if your app
+     * draws its own custom title bar using `startWindowMove`, `startWindowResize`, and `showWindowMenu`.
+     */
+    public val autoClientSideDecorations: Boolean = true,
 ) {
     init {
         require(widthDp > 0) { "widthDp must be > 0, got $widthDp" }

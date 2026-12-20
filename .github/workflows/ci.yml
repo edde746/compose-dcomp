@@ -1,10 +1,10 @@
 name: ci
 
-# Every push and pull request: builds and tests the native hosts (dcomp_host.dll on Windows, libdcomp_host.so on Linux
-# Wayland with zero X11/GLX linkage), runs unit tests on both OSes, stages dev.edde746:compose-dcomp-{shims,host} with
-# both native libraries bundled, checks archive licenses and native entries, and builds/runs consumer-check under
-# --limit-modules without java.desktop. A release (publish.yml) needs a push run of this workflow on main to have
-# passed for the tagged commit.
+# Every push and pull request: builds and tests all 4 native hosts (Windows x64/arm64 dcomp_host.dll, Linux Wayland
+# x64/arm64 libdcomp_host.so with zero X11/GLX linkage), runs unit tests on every platform/arch, stages
+# dev.edde746:compose-dcomp-{shims,host} with all 4 native binaries and ProGuard rules bundled, checks archives, and
+# runs consumer-check under --limit-modules without java.desktop. A release (publish.yml) requires a push run of this
+# workflow on main to have passed for the tagged commit.
 on:
   push:
     branches: ["**"]
@@ -19,47 +19,77 @@ concurrency:
 
 jobs:
   native-windows:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            jdk_dist: temurin
+            expected_pe_machine: "8664"
+          - arch: arm64
+            runner: windows-11-arm
+            jdk_dist: microsoft
+            expected_pe_machine: "aa64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
-    env:
-      JDKS: JAVA_HOME_25_X64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         with:
-          distribution: temurin
+          distribution: ${{ matrix.jdk_dist }}
           java-version: 25
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Use the installed JDK as the toolchain
         run: |
           mkdir -p ~/.gradle
-          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
-      - name: Build dcomp_host.dll (MSVC /W4 /WX)
-        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
-      - name: Run Windows unit tests
+          printf '%s\n' "org.gradle.java.installations.fromEnv=JAVA_HOME" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Build dcomp_host.dll (${{ matrix.arch }}, MSVC /W4 /WX)
+        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch ${{ matrix.arch }}
+      - name: Verify PE architecture (${{ matrix.arch }})
+        run: |
+          pwsh -NoProfile -Command '
+            $bytes = [System.IO.File]::ReadAllBytes("native/build/dcomp_host.dll")
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            $hex = $machine.ToString("x4")
+            Write-Host "dcomp_host.dll PE machine = 0x$hex"
+            if ($hex -ne "${{ matrix.expected_pe_machine }}") {
+              throw "Expected PE machine 0x${{ matrix.expected_pe_machine }}, got 0x$hex"
+            }
+          '
+      - name: Run Windows unit tests (${{ matrix.arch }})
         run: ./gradlew :shims:test :host:test
-      - name: Upload dcomp_host.dll
+      - name: Upload dcomp_host.dll (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-windows-x64
+          name: native-windows-${{ matrix.arch }}
           path: native/build/dcomp_host.dll
           retention-days: 1
 
   native-linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            expected_elf_arch: "x86-64"
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            expected_elf_arch: "aarch64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    env:
-      JDKS: JAVA_HOME_25_X64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Wayland & EGL build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build pkg-config clang \
+            cmake ninja-build pkg-config clang file \
             libwayland-dev libwayland-egl1 wayland-protocols \
             libxkbcommon-dev libegl-dev libgles-dev
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
@@ -70,22 +100,24 @@ jobs:
       - name: Use the installed JDK as the toolchain
         run: |
           mkdir -p ~/.gradle
-          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
-      - name: Build libdcomp_host.so (-Wall -Wextra -Werror -Wl,--no-undefined)
+          printf '%s\n' "org.gradle.java.installations.fromEnv=JAVA_HOME" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Build libdcomp_host.so (${{ matrix.arch }}, -Wall -Wextra -Werror -Wl,--no-undefined)
         run: ./scripts/build_native_linux.sh
-      - name: Verify zero X11/GLX/XCB dynamic linkage
+      - name: Verify ELF architecture & zero X11/GLX/XCB dynamic linkage
         run: |
+          file native/build/libdcomp_host.so
+          file native/build/libdcomp_host.so | grep -qi "${{ matrix.expected_elf_arch }}"
           ldd native/build/libdcomp_host.so
           if ldd native/build/libdcomp_host.so | grep -iE 'libX11|libGLX|libxcb'; then
             echo "::error::libdcomp_host.so must not link X11/GLX/XCB!"
             exit 1
           fi
-      - name: Run Linux unit tests
+      - name: Run Linux unit tests (${{ matrix.arch }})
         run: ./gradlew :shims:test :host:test
-      - name: Upload libdcomp_host.so
+      - name: Upload libdcomp_host.so (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-linux-x64
+          name: native-linux-${{ matrix.arch }}
           path: native/build/libdcomp_host.so
           retention-days: 1
 
@@ -93,8 +125,6 @@ jobs:
     needs: [native-windows, native-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      JDKS: JAVA_HOME_25_X64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
@@ -105,30 +135,47 @@ jobs:
       - name: Use the installed JDK as the toolchain
         run: |
           mkdir -p ~/.gradle
-          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
-      - name: Download prebuilt Windows native library
+          printf '%s\n' "org.gradle.java.installations.fromEnv=JAVA_HOME" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Download prebuilt Windows x64 native library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native-windows-x64
           path: ${{ runner.temp }}/prebuilt-natives/windows-x64
-      - name: Download prebuilt Linux native library
+      - name: Download prebuilt Windows arm64 native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-windows-arm64
+          path: ${{ runner.temp }}/prebuilt-natives/windows-arm64
+      - name: Download prebuilt Linux x64 native library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native-linux-x64
           path: ${{ runner.temp }}/prebuilt-natives/linux-x64
+      - name: Download prebuilt Linux arm64 native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-linux-arm64
+          path: ${{ runner.temp }}/prebuilt-natives/linux-arm64
       - name: Build and test all modules
         run: ./gradlew build "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
       - name: Stage the publications
         run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
-      - name: Check license and bundled native libraries in staged archives
+      - name: Check licenses, ProGuard rules, and all 4 native binaries in staged archives
         run: |
           missing=0
           while IFS= read -r archive; do
             library=$(basename "$(dirname "$(dirname "$archive")")")
             unzip -Z1 "$archive" | grep -qx "META-INF/licenses/$library/LICENSE" || { echo "$archive lacks META-INF/licenses/$library/LICENSE"; missing=1; }
           done < <(find "$RUNNER_TEMP/m2/dev/edde746" -type f -name '*.jar')
+          shims_jar=$(find "$RUNNER_TEMP/m2/dev/edde746/compose-dcomp-shims" -type f -name '*.jar' ! -name '*-sources.jar' | head -n 1)
+          unzip -Z1 "$shims_jar" | grep -qx "META-INF/proguard/compose-dcomp-shims.pro" || { echo "$shims_jar lacks ProGuard rules"; missing=1; }
           host_jar=$(find "$RUNNER_TEMP/m2/dev/edde746/compose-dcomp-host" -type f -name '*.jar' ! -name '*-sources.jar' | head -n 1)
-          for native_entry in natives/windows-x64/dcomp_host.dll natives/linux-x64/libdcomp_host.so; do
+          unzip -Z1 "$host_jar" | grep -qx "META-INF/proguard/compose-dcomp-host.pro" || { echo "$host_jar lacks ProGuard rules"; missing=1; }
+          for native_entry in \
+            natives/windows-x64/dcomp_host.dll \
+            natives/windows-arm64/dcomp_host.dll \
+            natives/linux-x64/libdcomp_host.so \
+            natives/linux-arm64/libdcomp_host.so; do
             unzip -Z1 "$host_jar" | grep -qx "$native_entry" || { echo "$host_jar lacks $native_entry"; missing=1; }
           done
           exit $missing

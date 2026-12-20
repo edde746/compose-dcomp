@@ -21,4 +21,6 @@ public object Win32PointerIcons {
     public val ResizeNeSw: PointerIcon = Win32PointerIcon(Win32RuntimeHooks.CURSOR_SIZE_NESW)
     public val Move: PointerIcon = Win32PointerIcon(Win32RuntimeHooks.CURSOR_SIZE_ALL)
     public val NotAllowed: PointerIcon = Win32PointerIcon(Win32RuntimeHooks.CURSOR_NO)
+    /** Hidden cursor (pointer invisible while hovering over the target). */
+    public val None: PointerIcon = Win32PointerIcon(Win32RuntimeHooks.CURSOR_NONE)
 }

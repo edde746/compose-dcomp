@@ -639,6 +639,7 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
     }
 
     win->mapped = true;
+    win->was_ever_mapped = true;
     win->planes_need_commit = false;
     win->present_count.fetch_add(1, std::memory_order_relaxed);
     wl_display_flush(win->display);

@@ -72,12 +72,23 @@ class HostUnitTest {
         assertEquals(Key.AltLeft, Win32InputTranslator.toComposeKey(0xA4, 2))
         assertEquals(Key.AltRight, Win32InputTranslator.toComposeKey(0xA5, 3))
 
-        // F13..F24 & media keys
+        // F13..F24 & media/remote keys
         val f24 = Win32InputTranslator.toComposeKey(0x87, 1)
         assertEquals(Key(0xF00B, 1), f24)
         assertEquals(0xF00B, f24.nativeKeyCode)
         assertEquals(1, f24.nativeKeyLocation)
+        assertEquals(Key.Back, Win32InputTranslator.toComposeKey(0xA6, 1))
+        assertEquals(Key.Forward, Win32InputTranslator.toComposeKey(0xA7, 1))
+        assertEquals(Key.Refresh, Win32InputTranslator.toComposeKey(0xA8, 1))
+        assertEquals(Key.VolumeMute, Win32InputTranslator.toComposeKey(0xAD, 1))
+        assertEquals(Key.VolumeDown, Win32InputTranslator.toComposeKey(0xAE, 1))
+        assertEquals(Key.VolumeUp, Win32InputTranslator.toComposeKey(0xAF, 1))
+        assertEquals(Key.MediaNext, Win32InputTranslator.toComposeKey(0xB0, 1))
+        assertEquals(Key.MediaPrevious, Win32InputTranslator.toComposeKey(0xB1, 1))
+        assertEquals(Key.MediaStop, Win32InputTranslator.toComposeKey(0xB2, 1))
         assertEquals(Key.MediaPlayPause, Win32InputTranslator.toComposeKey(0xB3, 1))
+        assertEquals(Key.MediaRewind, Win32InputTranslator.toComposeKey(0x1001, 1))
+        assertEquals(Key.MediaFastForward, Win32InputTranslator.toComposeKey(0x1002, 1))
 
         // Unmapped VK returns Key.Unknown
         assertEquals(Key.Unknown, Win32InputTranslator.toComposeKey(0xFF, 1))
@@ -204,5 +215,20 @@ class HostUnitTest {
                 validateAndNormalizeUri(bad)
             }
         }
+    }
+
+    @Test
+    fun `Win32PointerIcons None and ProGuard rules are packaged cleanly`() {
+        assertTrue(Win32PointerIcons.None != Win32PointerIcons.Default)
+        assertEquals(2, DcompAbi.ABI_VERSION)
+
+        val cl = DirectCompositionConfig::class.java.classLoader
+        val hostRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-host.pro")
+            ?.bufferedReader()?.use { it.readText() }
+        assertTrue(!hostRules.isNullOrBlank() && hostRules.contains("EventUpcallBridge"))
+
+        val shimsRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-shims.pro")
+            ?.bufferedReader()?.use { it.readText() }
+        assertTrue(!shimsRules.isNullOrBlank() && shimsRules.contains("Win32MainDispatcherFactory"))
     }
 }

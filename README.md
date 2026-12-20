@@ -52,7 +52,8 @@ fun main() {
 
 - **Java 25+** with `--enable-native-access=ALL-UNNAMED`
 - **Classpath order:** Place `compose-dcomp-shims` **before** Compose Desktop (`ui-desktop`, `foundation-desktop`, `skiko-awt`) on the runtime classpath (see [`sample/build.gradle.kts`](sample/build.gradle.kts)). Startup fails fast if shadowed.
-- **Platform support:** Prebuilt binaries ship for `windows-x64` and `linux-x64`; `arm64` is source-portable for local builds.
+- **Platform support:** Prebuilt binaries ship for `windows-x64`, `windows-arm64`, `linux-x64`, and `linux-arm64`, plus bundled ProGuard/R8 rules.
+- **Window chrome:** Native title bars on Windows and SSD Wayland compositors (KDE, Sway, Hyprland); automatic Compose client-side frame (move, resize, window menu) on CSD-only compositors like GNOME/Mutter, or opt-out via `autoClientSideDecorations = false`.
 
 ## Benchmarks
 
@@ -115,7 +116,7 @@ For internals, Skiko seams, and protocol details, see [DESIGN.md](DESIGN.md).
 
 - **Platforms:** Windows 10/11 and Linux Wayland only (no X11 or macOS).
 - **Single window:** One active window per JVM process (sequential windows are supported).
-- **Not yet implemented:** CJK IME composition, OS accessibility trees (UIA / AT-SPI), drag-and-drop, and custom non-client titlebar hit-testing.
+- **Not yet implemented:** CJK IME composition, OS accessibility trees (UIA / AT-SPI), and drag-and-drop.
 - **Avoid AWT helpers:** In zero-AWT mode, avoid `SwingPanel`, `toAwtImage()`, `EmbeddedFontFamily`, and `Key.toString()` / `KeyEvent.toString()`.
 
 ## License

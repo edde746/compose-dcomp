@@ -1,12 +1,10 @@
 name: publish
 
-# Publishes compose-dcomp (dev.edde746:compose-dcomp-shims and dev.edde746:compose-dcomp-host, with both Windows x64
-# dcomp_host.dll and Linux x64 libdcomp_host.so bundled) for a tag v<version> into edde746/maven, the Maven repository
-# GitHub Pages serves at https://edde746.github.io/maven/, as one commit `dev.edde746 compose-dcomp <version>`. Gradle
-# publishes into a checkout of it, so each library's maven-metadata.xml there gains the version beside the earlier ones.
-# Only a tag whose version matches gradle.properties' composeDcomp.version, on a commit of main whose ci run passed,
-# gets that far, and only through the `release` environment, which holds edde746/maven's deploy key and the signing key
-# and waits for a reviewer.
+# Publishes compose-dcomp (dev.edde746:compose-dcomp-shims and dev.edde746:compose-dcomp-host, bundling all 4 native
+# libraries: windows-x64, windows-arm64, linux-x64, linux-arm64, plus ProGuard rules) for a tag v<version> into
+# edde746/maven, the Maven repository GitHub Pages serves at https://edde746.github.io/maven/, as one commit
+# `dev.edde746 compose-dcomp <version>`. Only a tag matching gradle.properties' composeDcomp.version on a commit of
+# main whose ci run passed proceeds, through the `release` environment.
 on:
   push:
     tags:
@@ -48,25 +46,56 @@ jobs:
 
   native-windows:
     needs: verify
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            expected_pe_machine: "8664"
+          - arch: arm64
+            runner: windows-11-arm
+            expected_pe_machine: "aa64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build Release dcomp_host.dll (MSVC /W4 /WX)
-        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
-      - name: Upload dcomp_host.dll
+      - name: Build Release dcomp_host.dll (${{ matrix.arch }}, MSVC /W4 /WX)
+        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch ${{ matrix.arch }}
+      - name: Verify PE architecture (${{ matrix.arch }})
+        run: |
+          pwsh -NoProfile -Command '
+            $bytes = [System.IO.File]::ReadAllBytes("native/build/dcomp_host.dll")
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            $hex = $machine.ToString("x4")
+            if ($hex -ne "${{ matrix.expected_pe_machine }}") {
+              throw "Expected PE machine 0x${{ matrix.expected_pe_machine }}, got 0x$hex"
+            }
+          '
+      - name: Upload dcomp_host.dll (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-native-windows-x64
+          name: release-native-windows-${{ matrix.arch }}
           path: native/build/dcomp_host.dll
           retention-days: 1
 
   native-linux:
     needs: verify
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            expected_elf_arch: "x86-64"
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            expected_elf_arch: "aarch64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,22 +103,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build pkg-config clang \
+            cmake ninja-build pkg-config clang file \
             libwayland-dev libwayland-egl1 wayland-protocols \
             libxkbcommon-dev libegl-dev libgles-dev
-      - name: Build Release libdcomp_host.so (-Wall -Wextra -Werror -Wl,--no-undefined)
+      - name: Build Release libdcomp_host.so (${{ matrix.arch }}, -Wall -Wextra -Werror -Wl,--no-undefined)
         run: ./scripts/build_native_linux.sh
-      - name: Verify zero X11/GLX/XCB dynamic linkage
+      - name: Verify ELF architecture & zero X11/GLX/XCB dynamic linkage
         run: |
+          file native/build/libdcomp_host.so
+          file native/build/libdcomp_host.so | grep -qi "${{ matrix.expected_elf_arch }}"
           ldd native/build/libdcomp_host.so
           if ldd native/build/libdcomp_host.so | grep -iE 'libX11|libGLX|libxcb'; then
             echo "::error::libdcomp_host.so must not link X11/GLX/XCB!"
             exit 1
           fi
-      - name: Upload libdcomp_host.so
+      - name: Upload libdcomp_host.so (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-native-linux-x64
+          name: release-native-linux-${{ matrix.arch }}
           path: native/build/libdcomp_host.so
           retention-days: 1
 
@@ -98,8 +129,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
-    env:
-      JDKS: JAVA_HOME_25_X64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # After the checkout above, which would clean it away. The deploy key is the one credential that can push there.
@@ -109,16 +138,26 @@ jobs:
           repository: edde746/maven
           ssh-key: ${{ secrets.MAVEN_REPO_DEPLOY_KEY }}
           path: maven-repo
-      - name: Download prebuilt Windows native library
+      - name: Download prebuilt Windows x64 native library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-native-windows-x64
           path: ${{ runner.temp }}/prebuilt-natives/windows-x64
-      - name: Download prebuilt Linux native library
+      - name: Download prebuilt Windows arm64 native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-native-windows-arm64
+          path: ${{ runner.temp }}/prebuilt-natives/windows-arm64
+      - name: Download prebuilt Linux x64 native library
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-native-linux-x64
           path: ${{ runner.temp }}/prebuilt-natives/linux-x64
+      - name: Download prebuilt Linux arm64 native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-native-linux-arm64
+          path: ${{ runner.temp }}/prebuilt-natives/linux-arm64
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         with:
           distribution: temurin
@@ -129,7 +168,7 @@ jobs:
       - name: Use the installed JDK as the toolchain
         run: |
           mkdir -p ~/.gradle
-          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+          printf '%s\n' "org.gradle.java.installations.fromEnv=JAVA_HOME" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
       # What gets published, staged and consumed once more from this job's own build.
       - name: Stage the publications
         run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"

@@ -4,7 +4,7 @@ import java.util.Locale
 plugins {
     kotlin("jvm")
     id("org.jetbrains.kotlin.plugin.compose")
-    `maven-publish`
+    id("com.vanniktech.maven.publish")
 }
 
 kotlin {
@@ -45,9 +45,11 @@ dependencies {
     api("org.jetbrains.compose.ui:ui-desktop:1.13.0")
     api("org.jetbrains.compose.foundation:foundation-desktop:1.13.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    implementation(skikoRuntimeArtifact)
+    // Keep the published POM OS-independent; consumers supply their platform's skiko-awt-runtime-<os>-<arch>.
+    api("org.jetbrains.skiko:skiko-awt:0.156.1")
 
     testImplementation(kotlin("test"))
+    testImplementation(skikoRuntimeArtifact)
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
@@ -59,12 +61,24 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     }
 }
 
-// Bundle compiled native host library (dcomp_host.dll on Windows, libdcomp_host.so on Linux) into JAR resources
+// Bundle prebuilt native libraries for all target OS/arch pairs (CI/release via -PprebuiltNativesDir=<dir>,
+// or local native/prebuilt/), falling back to the local single-OS native/build/ output during development.
+val prebuiltNativesDir = providers.gradleProperty("prebuiltNativesDir").orNull?.let(::file)
+    ?: rootProject.file("native/prebuilt")
 val nativeLibFileName = if (hostOsTag == "windows") "dcomp_host.dll" else "libdcomp_host.so"
-val nativeLibFile = rootProject.layout.projectDirectory.file("native/build/$nativeLibFileName")
+val localNativeLibFile = rootProject.layout.projectDirectory.file("native/build/$nativeLibFileName")
+
 tasks.named<Jar>("jar") {
-    if (nativeLibFile.asFile.isFile) {
-        from(nativeLibFile) {
+    if (prebuiltNativesDir.isDirectory) {
+        from(prebuiltNativesDir) {
+            include("windows-x64/dcomp_host.dll")
+            include("windows-arm64/dcomp_host.dll")
+            include("linux-x64/libdcomp_host.so")
+            include("linux-arm64/libdcomp_host.so")
+            into("natives")
+        }
+    } else if (localNativeLibFile.asFile.isFile) {
+        from(localNativeLibFile) {
             into("natives/$hostArchTag")
         }
     }
@@ -81,11 +95,9 @@ tasks.test {
     }
 }
 
-publishing {
-    publications {
-        create<MavenPublication>("maven") {
-            from(components["java"])
-            artifactId = "compose-dcomp-host"
-        }
+mavenPublishing {
+    pom {
+        name = "compose-dcomp-host"
+        description = "Zero-AWT native window host for Compose Multiplatform (Skiko) on Windows (Win32 + DirectComposition + D3D12) and Linux Wayland (Wayland + EGL/GLES3 + wl_subsurface)."
     }
 }

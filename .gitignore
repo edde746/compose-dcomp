@@ -2,6 +2,8 @@
 build/
 **/build/
 native/build/
+native/prebuilt/
+consumer-check/.gradle/
 .idea/
 *.iml
 *.log

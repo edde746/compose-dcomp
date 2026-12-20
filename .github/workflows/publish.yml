@@ -1,0 +1,158 @@
+name: publish
+
+# Publishes compose-dcomp (dev.edde746:compose-dcomp-shims and dev.edde746:compose-dcomp-host, with both Windows x64
+# dcomp_host.dll and Linux x64 libdcomp_host.so bundled) for a tag v<version> into edde746/maven, the Maven repository
+# GitHub Pages serves at https://edde746.github.io/maven/, as one commit `dev.edde746 compose-dcomp <version>`. Gradle
+# publishes into a checkout of it, so each library's maven-metadata.xml there gains the version beside the earlier ones.
+# Only a tag whose version matches gradle.properties' composeDcomp.version, on a commit of main whose ci run passed,
+# gets that far, and only through the `release` environment, which holds edde746/maven's deploy key and the signing key
+# and waits for a reviewer.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check the tag against gradle.properties
+        run: |
+          version=$(sed -n 's/^composeDcomp\.version=//p' gradle.properties)
+          [[ "v$version" == "$GITHUB_REF_NAME" ]] || { echo "tag $GITHUB_REF_NAME, composeDcomp.version $version"; exit 1; }
+      - name: Check that the commit is on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$GITHUB_SHA is not on main"; exit 1; }
+      - name: Check that ci passed for the commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The API's status=success filter answers 0 even for runs that passed, so the conclusion is read instead.
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=100" --jq '[.workflow_runs[] | select(.head_branch == "main" and .conclusion == "success")] | length')
+          [[ "$passed" -gt 0 ]] || { echo "no successful ci run on main for $GITHUB_SHA"; exit 1; }
+
+  native-windows:
+    needs: verify
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build Release dcomp_host.dll (MSVC /W4 /WX)
+        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
+      - name: Upload dcomp_host.dll
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-native-windows-x64
+          path: native/build/dcomp_host.dll
+          retention-days: 1
+
+  native-linux:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Wayland & EGL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config clang \
+            libwayland-dev libwayland-egl1 wayland-protocols \
+            libxkbcommon-dev libegl-dev libgles-dev
+      - name: Build Release libdcomp_host.so (-Wall -Wextra -Werror -Wl,--no-undefined)
+        run: ./scripts/build_native_linux.sh
+      - name: Verify zero X11/GLX/XCB dynamic linkage
+        run: |
+          ldd native/build/libdcomp_host.so
+          if ldd native/build/libdcomp_host.so | grep -iE 'libX11|libGLX|libxcb'; then
+            echo "::error::libdcomp_host.so must not link X11/GLX/XCB!"
+            exit 1
+          fi
+      - name: Upload libdcomp_host.so
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-native-linux-x64
+          path: native/build/libdcomp_host.so
+          retention-days: 1
+
+  publish:
+    needs: [verify, native-windows, native-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    env:
+      JDKS: JAVA_HOME_25_X64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # After the checkout above, which would clean it away. The deploy key is the one credential that can push there.
+      - name: Check out edde746/maven
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: edde746/maven
+          ssh-key: ${{ secrets.MAVEN_REPO_DEPLOY_KEY }}
+          path: maven-repo
+      - name: Download prebuilt Windows native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-native-windows-x64
+          path: ${{ runner.temp }}/prebuilt-natives/windows-x64
+      - name: Download prebuilt Linux native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-native-linux-x64
+          path: ${{ runner.temp }}/prebuilt-natives/linux-x64
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - name: Use the installed JDK as the toolchain
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      # What gets published, staged and consumed once more from this job's own build.
+      - name: Stage the publications
+        run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
+      - name: Build and run consumer-check against staged publications
+        run: ./gradlew -p consumer-check build "-PdcompRepo=$RUNNER_TEMP/m2" -PexpectAllNatives=true
+      - name: Publish into edde746/maven
+        run: ./gradlew publishAllPublicationsToPagesRepository "-PpagesRepo=$GITHUB_WORKSPACE/maven-repo" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
+        env:
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      # A consumer that resolved a version must keep getting the same bytes, so a release only adds files: the one
+      # kind of file it may change is maven-metadata.xml (and its checksums). The added files go to the run's summary.
+      - name: Commit and push the release
+        working-directory: maven-repo
+        run: |
+          replaced=$(git diff --name-only | grep -v '/maven-metadata\.xml' || true)
+          [[ -z "$replaced" ]] || { echo "::error::$GITHUB_REF_NAME would replace published files:"; echo "$replaced"; exit 1; }
+          git add -A
+          { echo "$GITHUB_REF_NAME"; echo '```'; git diff --cached --name-only --diff-filter=A; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "dev.edde746 compose-dcomp ${GITHUB_REF_NAME#v}"
+          # Other libraries publish to the same repository; their commits touch other artifacts' files.
+          for _ in 1 2 3 4 5; do
+            git pull --rebase --quiet && git push && exit 0
+          done
+          exit 1

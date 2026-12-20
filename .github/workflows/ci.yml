@@ -1,0 +1,136 @@
+name: ci
+
+# Every push and pull request: builds and tests the native hosts (dcomp_host.dll on Windows, libdcomp_host.so on Linux
+# Wayland with zero X11/GLX linkage), runs unit tests on both OSes, stages dev.edde746:compose-dcomp-{shims,host} with
+# both native libraries bundled, checks archive licenses and native entries, and builds/runs consumer-check under
+# --limit-modules without java.desktop. A release (publish.yml) needs a push run of this workflow on main to have
+# passed for the tagged commit.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      JDKS: JAVA_HOME_25_X64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Use the installed JDK as the toolchain
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Build dcomp_host.dll (MSVC /W4 /WX)
+        run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
+      - name: Run Windows unit tests
+        run: ./gradlew :shims:test :host:test
+      - name: Upload dcomp_host.dll
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-windows-x64
+          path: native/build/dcomp_host.dll
+          retention-days: 1
+
+  native-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      JDKS: JAVA_HOME_25_X64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Wayland & EGL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config clang \
+            libwayland-dev libwayland-egl1 wayland-protocols \
+            libxkbcommon-dev libegl-dev libgles-dev
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Use the installed JDK as the toolchain
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Build libdcomp_host.so (-Wall -Wextra -Werror -Wl,--no-undefined)
+        run: ./scripts/build_native_linux.sh
+      - name: Verify zero X11/GLX/XCB dynamic linkage
+        run: |
+          ldd native/build/libdcomp_host.so
+          if ldd native/build/libdcomp_host.so | grep -iE 'libX11|libGLX|libxcb'; then
+            echo "::error::libdcomp_host.so must not link X11/GLX/XCB!"
+            exit 1
+          fi
+      - name: Run Linux unit tests
+        run: ./gradlew :shims:test :host:test
+      - name: Upload libdcomp_host.so
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-linux-x64
+          path: native/build/libdcomp_host.so
+          retention-days: 1
+
+  verify-publications:
+    needs: [native-windows, native-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      JDKS: JAVA_HOME_25_X64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Use the installed JDK as the toolchain
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' "org.gradle.java.installations.fromEnv=$JDKS" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
+      - name: Download prebuilt Windows native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-windows-x64
+          path: ${{ runner.temp }}/prebuilt-natives/windows-x64
+      - name: Download prebuilt Linux native library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-linux-x64
+          path: ${{ runner.temp }}/prebuilt-natives/linux-x64
+      - name: Build and test all modules
+        run: ./gradlew build "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
+      - name: Stage the publications
+        run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/prebuilt-natives"
+      - name: Check license and bundled native libraries in staged archives
+        run: |
+          missing=0
+          while IFS= read -r archive; do
+            library=$(basename "$(dirname "$(dirname "$archive")")")
+            unzip -Z1 "$archive" | grep -qx "META-INF/licenses/$library/LICENSE" || { echo "$archive lacks META-INF/licenses/$library/LICENSE"; missing=1; }
+          done < <(find "$RUNNER_TEMP/m2/dev/edde746" -type f -name '*.jar')
+          host_jar=$(find "$RUNNER_TEMP/m2/dev/edde746/compose-dcomp-host" -type f -name '*.jar' ! -name '*-sources.jar' | head -n 1)
+          for native_entry in natives/windows-x64/dcomp_host.dll natives/linux-x64/libdcomp_host.so; do
+            unzip -Z1 "$host_jar" | grep -qx "$native_entry" || { echo "$host_jar lacks $native_entry"; missing=1; }
+          done
+          exit $missing
+      - name: Build and run consumer-check against staged publications
+        run: ./gradlew -p consumer-check build "-PdcompRepo=$RUNNER_TEMP/m2" -PexpectAllNatives=true

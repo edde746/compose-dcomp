@@ -1,6 +1,7 @@
 plugins {
     kotlin("jvm")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.vanniktech.maven.publish")
 }
 
 kotlin {
@@ -45,4 +46,11 @@ tasks.test {
     // Ensure compiled shim classes precede upstream JARs during shim unit tests
     val mainClasses = sourceSets["main"].output
     classpath = mainClasses + classpath.minus(mainClasses)
+}
+
+mavenPublishing {
+    pom {
+        name = "compose-dcomp-shims"
+        description = "Zero-AWT classpath shims for Compose Multiplatform desktop hosting on Windows and Linux Wayland."
+    }
 }

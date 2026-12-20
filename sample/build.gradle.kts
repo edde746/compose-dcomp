@@ -1,3 +1,5 @@
+import java.util.Locale
+
 plugins {
     kotlin("jvm")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -6,6 +8,14 @@ plugins {
 
 kotlin {
     jvmToolchain(25)
+}
+
+val skikoRuntimeArtifact: String = run {
+    val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
+    val osTag = if (os.contains("linux")) "linux" else "windows"
+    val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
+    val cpuTag = if (arch.contains("aarch64") || arch.contains("arm64")) "arm64" else "x64"
+    "org.jetbrains.skiko:skiko-awt-runtime-$osTag-$cpuTag:0.156.1"
 }
 
 val shimsOnly = configurations.create("shimsOnly") {
@@ -17,6 +27,7 @@ val shimsOnly = configurations.create("shimsOnly") {
 dependencies {
     implementation(project(":host"))
     shimsOnly(project(":shims"))
+    runtimeOnly(skikoRuntimeArtifact)
 }
 
 application {
@@ -46,6 +57,18 @@ tasks.named<CreateStartScripts>("startScripts") {
         val rest = current.filter { it.absolutePath !in shimsPaths }
         classpath = files(shimsFiles) + files(rest)
     }
+}
+
+tasks.withType<Tar>().configureEach {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.withType<Zip>().configureEach {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.named<Sync>("installDist") {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
 tasks.register("runSample") {

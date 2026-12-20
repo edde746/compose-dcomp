@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Locale
 
 plugins {
     kotlin("jvm")
@@ -7,6 +8,14 @@ plugins {
 
 kotlin {
     jvmToolchain(25)
+}
+
+val skikoRuntimeArtifact: String = run {
+    val os = System.getProperty("os.name", "").lowercase(Locale.ROOT)
+    val osTag = if (os.contains("linux")) "linux" else "windows"
+    val arch = System.getProperty("os.arch", "amd64").lowercase(Locale.ROOT)
+    val cpuTag = if (arch.contains("aarch64") || arch.contains("arm64")) "arm64" else "x64"
+    "org.jetbrains.skiko:skiko-awt-runtime-$osTag-$cpuTag:0.156.1"
 }
 
 val shimsOnly = configurations.create("shimsOnly") {
@@ -19,6 +28,7 @@ dependencies {
     implementation(project(":host"))
     implementation(project(":sample"))
     shimsOnly(project(":shims"))
+    runtimeOnly(skikoRuntimeArtifact)
 }
 
 fun JavaExec.configureShimsFirstClasspath() {

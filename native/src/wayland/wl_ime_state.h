@@ -2,6 +2,7 @@
 
 #include "dcomp_host.h"
 #include "wl_ime_utf.h"
+#include "text-input-unstable-v3-client-protocol.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,20 +13,17 @@
 static_assert(sizeof(DcompImeUpdate) == 64, "DcompImeUpdate ABI size mismatch");
 static_assert(sizeof(DcompImeState) == 56, "DcompImeState ABI size mismatch");
 
-// Protocol constants matching text-input-unstable-v3.xml (duplicated only as numeric constants
-// so wl_ime_state.h is directly unit-testable without linking Wayland client stubs).
-constexpr uint32_t kWlTiHintNone          = 0x0u;
-constexpr uint32_t kWlTiHintSensitiveData = 0x40u;
-
-constexpr uint32_t kWlTiPurposeNormal     = 0u;
-constexpr uint32_t kWlTiPurposeNumber     = 4u;
-constexpr uint32_t kWlTiPurposePhone      = 5u;
-constexpr uint32_t kWlTiPurposeUrl        = 6u;
-constexpr uint32_t kWlTiPurposeEmail      = 7u;
-constexpr uint32_t kWlTiPurposePassword   = 9u;
-
-constexpr uint32_t kWlTiCauseInputMethod  = 0u;
-constexpr uint32_t kWlTiCauseOther        = 1u;
+// Compile-time verification against wayland-scanner-generated text-input-unstable-v3 enums.
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE == 0x0u, "zwp_text_input_v3 hint NONE mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA == 0x80u, "zwp_text_input_v3 hint SENSITIVE_DATA mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL == 0u, "zwp_text_input_v3 purpose NORMAL mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER == 3u, "zwp_text_input_v3 purpose NUMBER mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE == 4u, "zwp_text_input_v3 purpose PHONE mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL == 5u, "zwp_text_input_v3 purpose URL mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL == 6u, "zwp_text_input_v3 purpose EMAIL mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD == 8u, "zwp_text_input_v3 purpose PASSWORD mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD == 0u, "zwp_text_input_v3 cause INPUT_METHOD mismatch");
+static_assert(ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER == 1u, "zwp_text_input_v3 cause OTHER mismatch");
 
 struct WlImeProtocolOps {
     void* ctx{nullptr};
@@ -117,27 +115,27 @@ struct WlImeStateMachine {
     }
 
     static void map_content_type(int32_t p, uint32_t& out_hint, uint32_t& out_purpose) {
-        out_hint = kWlTiHintNone;
+        out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
         switch (p) {
             case DCOMP_IME_PURPOSE_PASSWORD:
-                out_hint = kWlTiHintSensitiveData;
-                out_purpose = kWlTiPurposePassword;
+                out_hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD;
                 break;
             case DCOMP_IME_PURPOSE_NUMBER:
-                out_purpose = kWlTiPurposeNumber;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER;
                 break;
             case DCOMP_IME_PURPOSE_EMAIL:
-                out_purpose = kWlTiPurposeEmail;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL;
                 break;
             case DCOMP_IME_PURPOSE_URL:
-                out_purpose = kWlTiPurposeUrl;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL;
                 break;
             case DCOMP_IME_PURPOSE_PHONE:
-                out_purpose = kWlTiPurposePhone;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE;
                 break;
             case DCOMP_IME_PURPOSE_NORMAL:
             default:
-                out_purpose = kWlTiPurposeNormal;
+                out_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
                 break;
         }
     }
@@ -166,8 +164,8 @@ struct WlImeStateMachine {
             ops.enable(ops.ctx);
         }
         if (send_content && ops.set_content_type) {
-            uint32_t hint = kWlTiHintNone;
-            uint32_t wl_purpose = kWlTiPurposeNormal;
+            uint32_t hint = ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
+            uint32_t wl_purpose = ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL;
             map_content_type(purpose, hint, wl_purpose);
             ops.set_content_type(ops.ctx, hint, wl_purpose);
         }
@@ -185,7 +183,9 @@ struct WlImeStateMachine {
             if (ops.set_text_change_cause) {
                 ops.set_text_change_cause(
                     ops.ctx,
-                    last_change_from_ime ? kWlTiCauseInputMethod : kWlTiCauseOther
+                    last_change_from_ime
+                        ? ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD
+                        : ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER
                 );
             }
         }

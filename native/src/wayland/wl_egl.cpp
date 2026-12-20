@@ -683,7 +683,7 @@ DCOMP_API DcompResult dcomp_window_get_adapter_name(
     uint32_t* out_len_chars
 ) {
     if (!win) return DCOMP_ERR_INVALID_ARG;
-    std::vector<uint16_t> u16 = utf8_to_utf16(win->adapter_name);
+    std::vector<uint16_t> u16 = wl_utf8_to_utf16(win->adapter_name);
     const uint32_t len = static_cast<uint32_t>(u16.size());
     if (out_len_chars) {
         *out_len_chars = len;

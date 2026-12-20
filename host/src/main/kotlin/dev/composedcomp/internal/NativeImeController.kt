@@ -156,6 +156,7 @@ internal class NativeImeController(
         var inImeEdit: Boolean
 
         fun readNonSecureSnapshot(): EditorSnapshot?
+        fun readCompositionRange(): TextRange?
         fun applyBatch(steps: List<EditStep>)
 
         class Modern(
@@ -172,6 +173,8 @@ internal class NativeImeController(
                 val st = request.state
                 return EditorSnapshot(st.text, st.selection, st.composition)
             }
+
+            override fun readCompositionRange(): TextRange? = request.state.composition
 
             override fun applyBatch(steps: List<EditStep>) {
                 if (steps.isEmpty()) return
@@ -205,6 +208,7 @@ internal class NativeImeController(
             override val purpose: Int,
             override val isSecure: Boolean,
             var value: TextFieldValue?,
+            var secureCompositionRange: TextRange?,
             val onEditCommand: (List<EditCommand>) -> Unit,
         ) : ActiveSession {
             override var hasActivePreedit: Boolean = false
@@ -216,6 +220,9 @@ internal class NativeImeController(
                 val v = value ?: return null
                 return EditorSnapshot(v.text, v.selection, v.composition)
             }
+
+            override fun readCompositionRange(): TextRange? =
+                if (isSecure) secureCompositionRange else value?.composition
 
             override fun applyBatch(steps: List<EditStep>) {
                 if (steps.isEmpty()) return
@@ -354,6 +361,7 @@ internal class NativeImeController(
         val isSecure = (purpose == DcompAbi.IME_PURPOSE_PASSWORD)
         val sessionId = ++nextSessionId
         val session = ActiveSession.Modern(sessionId, purpose, isSecure, request)
+        session.hasActivePreedit = request.state.composition?.let { !it.collapsed } ?: false
         activeSession = session
 
         val initialRect = sanitizeRect(request.focusedRectInRoot() ?: request.textFieldRectInRoot())
@@ -389,9 +397,28 @@ internal class NativeImeController(
                                 extractSurroundingSnippet(text, selection, composition),
                                 fromIme = false,
                             )
-                            if (session.hasActivePreedit && composition == null) {
+                            val composing = composition != null && !composition.collapsed
+                            if (session.hasActivePreedit && !composing) {
                                 session.hasActivePreedit = false
                                 backend.resetIme(session.sessionId)
+                            } else {
+                                session.hasActivePreedit = composing
+                            }
+                        }
+                    }
+                } else {
+                    // Track ONLY the non-secret composition range for secure fields (never reading text
+                    // or selection) so external composition termination resets OS IME and clears stale state.
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        snapshotFlow { request.state.composition }.collect { composition ->
+                            if (activeSession !== session) return@collect
+                            if (session.inImeEdit) return@collect
+                            val composing = composition != null && !composition.collapsed
+                            if (session.hasActivePreedit && !composing) {
+                                session.hasActivePreedit = false
+                                backend.resetIme(session.sessionId)
+                            } else {
+                                session.hasActivePreedit = composing
                             }
                         }
                     }
@@ -414,14 +441,16 @@ internal class NativeImeController(
             val purpose = mapImePurpose(imeOptions)
             val isSecure = (purpose == DcompAbi.IME_PURPOSE_PASSWORD)
             val sessionId = ++nextSessionId
-            // Never cache plaintext of secure fields on the session object
+            // Never cache plaintext of secure fields on the session object; track only composition range.
             val session = ActiveSession.Legacy(
                 sessionId = sessionId,
                 purpose = purpose,
                 isSecure = isSecure,
                 value = if (isSecure) null else value,
+                secureCompositionRange = if (isSecure) value.composition else null,
                 onEditCommand = onEditCommand,
             )
+            session.hasActivePreedit = value.composition?.let { !it.collapsed } ?: false
             activeSession = session
             val initialSurrounding = if (!isSecure) {
                 extractSurroundingSnippet(value.text, value.selection, value.composition)
@@ -444,7 +473,21 @@ internal class NativeImeController(
 
         override fun updateState(oldValue: TextFieldValue?, newValue: TextFieldValue) {
             val cur = activeSession as? ActiveSession.Legacy ?: return
-            if (cur.isSecure) return
+            if (cur.isSecure) {
+                cur.secureCompositionRange = newValue.composition
+                if (cur.inImeEdit) {
+                    cur.updatedDuringImeEdit = true
+                    return
+                }
+                val composing = newValue.composition?.let { !it.collapsed } ?: false
+                if (cur.hasActivePreedit && !composing) {
+                    cur.hasActivePreedit = false
+                    backend.resetIme(cur.sessionId)
+                } else {
+                    cur.hasActivePreedit = composing
+                }
+                return
+            }
             cur.value = newValue
             if (cur.inImeEdit) {
                 cur.updatedDuringImeEdit = true
@@ -455,9 +498,12 @@ internal class NativeImeController(
                 extractSurroundingSnippet(newValue.text, newValue.selection, newValue.composition),
                 fromIme = false,
             )
-            if (cur.hasActivePreedit && newValue.composition == null) {
+            val composing = newValue.composition?.let { !it.collapsed } ?: false
+            if (cur.hasActivePreedit && !composing) {
                 cur.hasActivePreedit = false
                 backend.resetIme(cur.sessionId)
+            } else {
+                cur.hasActivePreedit = composing
             }
         }
 
@@ -513,6 +559,10 @@ internal class NativeImeController(
                 simSel = snap.selection
                 simComp = snap.composition
             }
+        } else {
+            // Read only real composition range metadata (never plaintext or selection) so cancel never
+            // acts on a stale boolean and can never delete an ordinary password selection.
+            simComp = session.readCompositionRange()
         }
 
         val hasClear = (update.flags and DcompAbi.IME_FLAG_CLEAR_PREEDIT) != 0
@@ -523,12 +573,7 @@ internal class NativeImeController(
         val hasPreeditCursor = (update.flags and DcompAbi.IME_FLAG_PREEDIT_CURSOR) != 0
 
         fun emitClearIfComposing() {
-            val activeComp = if (session.isSecure) {
-                if (session.hasActivePreedit) TextRange(0, 1) else null
-            } else {
-                simComp?.takeUnless { it.collapsed }
-            }
-            if (activeComp == null) return
+            val activeComp = simComp?.takeUnless { it.collapsed } ?: return
             steps.add(EditStep.ClearPreedit)
             val sb = simText
             if (sb != null) {
@@ -578,7 +623,7 @@ internal class NativeImeController(
 
         // 3. Insert commit string (ignore empty commit when not composing so normal selections stay intact)
         if (hasCommit) {
-            val composingNow = if (session.isSecure) session.hasActivePreedit else (simComp?.collapsed == false)
+            val composingNow = (simComp?.collapsed == false)
             if (update.commitText.isNotEmpty() || composingNow) {
                 steps.add(EditStep.Commit(update.commitText))
                 val sb = simText
@@ -622,6 +667,8 @@ internal class NativeImeController(
                             simSel = TextRange(selStart, selEnd)
                         }
                     }
+                } else {
+                    simComp = TextRange(0, update.preeditText.length)
                 }
                 session.hasActivePreedit = true
             }
@@ -642,7 +689,10 @@ internal class NativeImeController(
             }
         }
 
-        if (steps.isEmpty()) return
+        if (steps.isEmpty()) {
+            session.hasActivePreedit = (simComp?.collapsed == false)
+            return
+        }
 
         session.inImeEdit = true
         if (session is ActiveSession.Legacy) {
@@ -654,33 +704,51 @@ internal class NativeImeController(
             session.inImeEdit = false
         }
 
-        // 5. Publish post-edit collapsed surrounding text once with fromIme = true (non-secure fields only).
-        if (!session.isSecure && activeSession === session) {
-            val postSnippet = when (session) {
-                is ActiveSession.Modern -> {
-                    val st = session.request.state
-                    session.hasActivePreedit = st.composition?.let { !it.collapsed } ?: false
-                    extractSurroundingSnippet(st.text, st.selection, st.composition)
-                }
-                is ActiveSession.Legacy -> {
-                    val updatedVal = if (session.updatedDuringImeEdit) session.value else null
-                    if (updatedVal != null) {
-                        session.hasActivePreedit = updatedVal.composition?.let { !it.collapsed } ?: false
-                        extractSurroundingSnippet(updatedVal.text, updatedVal.selection, updatedVal.composition)
-                    } else {
-                        val sb = simText
-                        if (sb != null) {
-                            val predictedText = sb.toString()
-                            session.value = TextFieldValue(predictedText, simSel, simComp)
-                            extractSurroundingSnippet(predictedText, simSel, simComp)
+        // 5. Reconcile post-edit composition range (all fields) and publish collapsed surrounding
+        //    text once with fromIme = true (non-secure fields only).
+        if (activeSession === session) {
+            if (session.isSecure) {
+                when (session) {
+                    is ActiveSession.Modern -> {
+                        val postComp = session.request.state.composition
+                        session.hasActivePreedit = postComp?.let { !it.collapsed } ?: false
+                    }
+                    is ActiveSession.Legacy -> {
+                        if (session.updatedDuringImeEdit) {
+                            session.hasActivePreedit = session.secureCompositionRange?.let { !it.collapsed } ?: false
                         } else {
-                            null
+                            session.secureCompositionRange = simComp
+                            session.hasActivePreedit = simComp?.let { !it.collapsed } ?: false
                         }
                     }
                 }
-            }
-            if (postSnippet != null) {
-                pushSurrounding(session, postSnippet, fromIme = true)
+            } else {
+                val postSnippet = when (session) {
+                    is ActiveSession.Modern -> {
+                        val st = session.request.state
+                        session.hasActivePreedit = st.composition?.let { !it.collapsed } ?: false
+                        extractSurroundingSnippet(st.text, st.selection, st.composition)
+                    }
+                    is ActiveSession.Legacy -> {
+                        val updatedVal = if (session.updatedDuringImeEdit) session.value else null
+                        if (updatedVal != null) {
+                            session.hasActivePreedit = updatedVal.composition?.let { !it.collapsed } ?: false
+                            extractSurroundingSnippet(updatedVal.text, updatedVal.selection, updatedVal.composition)
+                        } else {
+                            val sb = simText
+                            if (sb != null) {
+                                val predictedText = sb.toString()
+                                session.value = TextFieldValue(predictedText, simSel, simComp)
+                                extractSurroundingSnippet(predictedText, simSel, simComp)
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                }
+                if (postSnippet != null) {
+                    pushSurrounding(session, postSnippet, fromIme = true)
+                }
             }
         }
 

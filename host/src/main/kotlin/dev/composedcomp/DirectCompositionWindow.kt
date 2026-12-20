@@ -57,6 +57,7 @@ import dev.composedcomp.internal.NativeImeController
 import dev.composedcomp.internal.NativeImeStateData
 import dev.composedcomp.internal.NativePlacement
 import dev.composedcomp.internal.SkikoD3D12SurfaceHost
+import dev.composedcomp.internal.UiWindowMutationQueue
 import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
@@ -426,6 +427,7 @@ public fun runDirectCompositionWindow(
     var inSyncResize = false
     var inModalSizeMove = false
     var sceneDispatchDepth = 0
+    var inFlushSafeWork = false
     var pendingResize: Triple<Int, Int, Float>? = null
     var mouseEntered = false
     var lastMousePos = Offset.Zero
@@ -546,6 +548,18 @@ public fun runDirectCompositionWindow(
 
         val oofe = Win32OutOfFrameExecutor(uiDispatcher, safeHandleException)
         outOfFrameExecutor = oofe
+
+        val mutationQueue = UiWindowMutationQueue(
+            isOnUiThread = { uiDispatcher.isOnUiThread() },
+            dispatchToUiThread = { task ->
+                uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
+                    task()
+                })
+            },
+            isUnsafeNow = { inRenderFrame || inSyncResize || sceneDispatchDepth > 0 },
+            isClosed = { !running.get() || shouldClose.get() || !handleAlive.get() },
+            onException = safeHandleException,
+        )
 
         val isLinuxHost = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("linux")
         val imeController = NativeImeController(
@@ -847,6 +861,8 @@ public fun runDirectCompositionWindow(
             }
         }
 
+        lateinit var flushSafeDeferredWork: () -> Unit
+
         fun renderComposeFrame(syncInterval: Int) {
             if (inRenderFrame || !running.get()) return
             inRenderFrame = true
@@ -922,6 +938,7 @@ public fun runDirectCompositionWindow(
             } finally {
                 inRenderFrame = false
             }
+            flushSafeDeferredWork()
         }
 
         fun applySyncResize(initialW: Int, initialH: Int, initialDpi: Float) {
@@ -980,6 +997,36 @@ public fun runDirectCompositionWindow(
                 safeHandleException(t)
             } finally {
                 inSyncResize = false
+            }
+            flushSafeDeferredWork()
+        }
+
+        flushSafeDeferredWork = {
+            if (!inFlushSafeWork && !inRenderFrame && !inSyncResize && sceneDispatchDepth == 0) {
+                if (shouldClose.get() || !handleAlive.get()) {
+                    pendingResize = null
+                    mutationQueue.clear()
+                } else {
+                    inFlushSafeWork = true
+                    try {
+                        while (!shouldClose.get() && handleAlive.get() && !inRenderFrame && !inSyncResize && sceneDispatchDepth == 0) {
+                            val resize = pendingResize
+                            if (resize != null) {
+                                pendingResize = null
+                                applySyncResize(resize.first, resize.second, resize.third)
+                                continue
+                            }
+                            if (!mutationQueue.hasPending()) break
+                            mutationQueue.flushIfSafe()
+                        }
+                        if (shouldClose.get() || !handleAlive.get()) {
+                            pendingResize = null
+                            mutationQueue.clear()
+                        }
+                    } finally {
+                        inFlushSafeWork = false
+                    }
+                }
             }
         }
 
@@ -1240,22 +1287,20 @@ public fun runDirectCompositionWindow(
             } catch (t: Throwable) {
                 safeHandleException(t)
             } finally {
-                if (dispatchesScene) sceneDispatchDepth--
+                if (dispatchesScene) {
+                    sceneDispatchDepth--
+                    if (sceneDispatchDepth == 0) {
+                        flushSafeDeferredWork()
+                    }
+                }
             }
         }
 
-        // Bind state mutators cleanly (marshaling off-UI-thread mutations onto Win32 UI thread;
-        // deferring bounds/placement changes if currently inside a frame or ComposeScene dispatch
-        // to avoid re-entrant surface destruction or FlushCoroutineDispatcher.flush() re-entrancy)
+        // Bind state mutators through one strictly ordered UI-local mutation queue flushed at the
+        // outermost safe dispatch/frame exit (before the next input event in a dispatch batch) and
+        // dropped immediately once close is requested.
         fun runWindowMutationSafe(deferIfInFrame: Boolean = false, action: () -> Unit) {
-            if (!handleAlive.get()) return
-            if (uiDispatcher.isOnUiThread() && !(deferIfInFrame && (inRenderFrame || inSyncResize || sceneDispatchDepth > 0))) {
-                action()
-            } else {
-                uiDispatcher.dispatch(kotlin.coroutines.EmptyCoroutineContext, kotlinx.coroutines.Runnable {
-                    if (handleAlive.get()) action()
-                })
-            }
+            mutationQueue.submit(deferIfUnsafe = deferIfInFrame, action = action)
         }
 
         state.onTitleChanged = { title -> runWindowMutationSafe { loadedNative.setTitle(wh, title) } }
@@ -1370,6 +1415,8 @@ public fun runDirectCompositionWindow(
 
         state.onRequestClose = {
             shouldClose.set(true)
+            pendingResize = null
+            mutationQueue.clear()
             safeWakeWindow()
         }
 
@@ -1443,8 +1490,15 @@ public fun runDirectCompositionWindow(
 
             override fun startWindowMove() {
                 runWindowMutationSafe(deferIfInFrame = true) {
-                    composeScene.cancelPointerInput()
-                    loadedNative.beginMove(wh)
+                    sceneDispatchDepth++
+                    try {
+                        composeScene.cancelPointerInput()
+                    } finally {
+                        sceneDispatchDepth--
+                    }
+                    if (!shouldClose.get() && handleAlive.get()) {
+                        loadedNative.beginMove(wh)
+                    }
                 }
             }
 
@@ -1460,15 +1514,29 @@ public fun runDirectCompositionWindow(
                     WindowResizeEdge.BottomRight -> DcompAbi.RESIZE_EDGE_BOTTOM_RIGHT
                 }
                 runWindowMutationSafe(deferIfInFrame = true) {
-                    composeScene.cancelPointerInput()
-                    loadedNative.beginResize(wh, nativeEdge)
+                    sceneDispatchDepth++
+                    try {
+                        composeScene.cancelPointerInput()
+                    } finally {
+                        sceneDispatchDepth--
+                    }
+                    if (!shouldClose.get() && handleAlive.get()) {
+                        loadedNative.beginResize(wh, nativeEdge)
+                    }
                 }
             }
 
             override fun showWindowMenu(xPx: Int, yPx: Int) {
                 runWindowMutationSafe(deferIfInFrame = true) {
-                    composeScene.cancelPointerInput()
-                    loadedNative.showWindowMenu(wh, xPx, yPx)
+                    sceneDispatchDepth++
+                    try {
+                        composeScene.cancelPointerInput()
+                    } finally {
+                        sceneDispatchDepth--
+                    }
+                    if (!shouldClose.get() && handleAlive.get()) {
+                        loadedNative.showWindowMenu(wh, xPx, yPx)
+                    }
                 }
             }
 
@@ -1481,6 +1549,9 @@ public fun runDirectCompositionWindow(
                     composeScene.sendKeyEvent(event)
                 } finally {
                     sceneDispatchDepth--
+                    if (sceneDispatchDepth == 0) {
+                        flushSafeDeferredWork()
+                    }
                 }
                 dirtyCompose.set(true)
                 safeWakeWindow()
@@ -1533,6 +1604,9 @@ public fun runDirectCompositionWindow(
                 safeHandleException(t)
             } finally {
                 sceneDispatchDepth--
+                if (sceneDispatchDepth == 0) {
+                    flushSafeDeferredWork()
+                }
             }
         }
 
@@ -1561,14 +1635,13 @@ public fun runDirectCompositionWindow(
             val quit = loadedNative.pollEvents(wh, quitOut)
             if (quit || shouldClose.get()) break
 
-            // Apply any deferred resize latched while inside a frame
-            pendingResize?.let { (pw, ph, pdpi) ->
-                pendingResize = null
-                applySyncResize(pw, ph, pdpi)
-            }
+            // Apply any deferred resize or queued window mutations before draining general UI tasks
+            flushSafeDeferredWork()
 
             uiDispatcher.drainDueTasks(safeHandleException)
             oofe.drain()
+            flushSafeDeferredWork()
+            if (shouldClose.get()) break
 
             val needsComposeFrame = dirtyCompose.get() ||
                 composeScene.hasPendingMeasureOrLayout ||
@@ -1622,6 +1695,7 @@ public fun runDirectCompositionWindow(
                 // Double-check readiness after clearing wake flag so no background wakeup can be lost before sleeping
                 uiDispatcher.clearWakeFlag()
                 if (shouldClose.get() || uiDispatcher.hasReadyWork() ||
+                    mutationQueue.hasPending() || pendingResize != null ||
                     (canPresentNow && (dirtyVisuals.get() || dirtyCompose.get() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw))
                 ) {
                     continue
@@ -1632,6 +1706,7 @@ public fun runDirectCompositionWindow(
         }
     } finally {
         running.set(false)
+        pendingResize = null
         state.clearNativeHooks()
 
         val loadedNative = native

@@ -56,6 +56,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & cmake --build $buildDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$isNativeHost = (($Arch -eq "arm64") -and $hostIsArm64) -or (($Arch -eq "x64") -and (-not $hostIsArm64))
+if ($isNativeHost) {
+    & ctest --test-dir $buildDir --output-on-failure
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 $dll = Join-Path $buildDir "dcomp_host.dll"
 if (-not (Test-Path $dll)) { throw "Missing $dll" }
 Get-Item $dll | Select-Object FullName, Length, LastWriteTime

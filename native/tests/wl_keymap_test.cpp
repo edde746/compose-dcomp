@@ -70,7 +70,7 @@ struct FakeWlProtocol {
         o.set_text_change_cause = [](void* c, uint32_t cause) {
             auto* s = static_cast<FakeWlProtocol*>(c);
             s->causes_sent.push_back(cause);
-            s->log.push_back(cause == kWlTiCauseInputMethod ? "cause:IME" : "cause:OTHER");
+            s->log.push_back(cause == ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD ? "cause:IME" : "cause:OTHER");
         };
         o.commit = [](void* c) {
             auto* s = static_cast<FakeWlProtocol*>(c);
@@ -155,8 +155,8 @@ static void test_wl_ime_state_machine() {
         require_cond(sm.commit_serial == 1 && sm.session_enable_serial == 1, "initial serials mismatch");
         require_cond(proto.surrounding_sent.size() == 1 && proto.surrounding_sent[0] == "a\xE6\xBC\xA2" "b@4:1",
                      "a[漢]b surrounding wire encoding mismatch");
-        require_cond(proto.causes_sent.size() == 1 && proto.causes_sent[0] == kWlTiCauseOther,
-                     "initial surrounding cause must be OTHER");
+        require_cond(proto.causes_sent.size() == 1 && proto.causes_sent[0] == ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER,
+                     "initial surrounding cause must be ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_OTHER");
 
         // Compositor sends delete(before=1 byte='a', after=0) + commit("X") + preedit("か", 3, 3) + done(serial=1)
         sm.on_delete_surrounding(1, 0);
@@ -179,8 +179,8 @@ static void test_wl_ime_state_machine() {
         // Subsequent IME-originated surrounding update must report INPUT_METHOD
         const std::vector<uint16_t> post_txt = {'X', 'b'};
         sm.on_set_state(ops, make_state(true, 1, DCOMP_IME_PURPOSE_NORMAL, &post_txt, 1, 1, /*from_ime=*/true), 1.0f);
-        require_cond(proto.causes_sent.size() == 2 && proto.causes_sent[1] == kWlTiCauseInputMethod,
-                     "IME-originated surrounding update must report CHANGE_CAUSE_INPUT_METHOD");
+        require_cond(proto.causes_sent.size() == 2 && proto.causes_sent[1] == ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD,
+                     "IME-originated surrounding update must report ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD");
 
         // Cursor-rect-only incremental update must NOT resend surrounding text with OTHER
         const size_t surr_before_rect = proto.surrounding_sent.size();
@@ -203,12 +203,44 @@ static void test_wl_ime_state_machine() {
         const WlImeProtocolOps ops = proto.ops();
         sm.on_enter(ops, 1.0f);
 
+        // Verify EVERY content_type purpose mapping directly against the generated Wayland protocol enums
+        // AND the wire values from text-input-unstable-v3.xml (SENSITIVE_DATA=0x80, PASSWORD=8, etc.).
+        {
+            uint32_t h = 0, p = 0;
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_NORMAL, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE && h == 0x0u &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL && p == 0u,
+                         "NORMAL content_type wire mismatch");
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_NUMBER, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER && p == 3u,
+                         "NUMBER content_type wire mismatch");
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_PHONE, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE && p == 4u,
+                         "PHONE content_type wire mismatch");
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_URL, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL && p == 5u,
+                         "URL content_type wire mismatch");
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_EMAIL, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL && p == 6u,
+                         "EMAIL content_type wire mismatch");
+            WlImeStateMachine::map_content_type(DCOMP_IME_PURPOSE_PASSWORD, h, p);
+            require_cond(h == ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA && h == 0x80u &&
+                         p == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD && p == 8u,
+                         "PASSWORD content_type wire mismatch");
+        }
+
         const std::vector<uint16_t> secret = {'S', 'e', 'c', 'r', 'e', 't', '!'};
         sm.on_set_state(ops, make_state(true, 10, DCOMP_IME_PURPOSE_PASSWORD, &secret, 7, 7, false, true, 10, 10), 1.0f);
         require_cond(proto.surrounding_sent.empty(), "password field must NEVER send surrounding text");
         require_cond(proto.content_types_sent.size() == 1 &&
-                     proto.content_types_sent[0].first == kWlTiHintSensitiveData &&
-                     proto.content_types_sent[0].second == kWlTiPurposePassword,
+                     proto.content_types_sent[0].first == ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA &&
+                     proto.content_types_sent[0].first == 0x80u &&
+                     proto.content_types_sent[0].second == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD &&
+                     proto.content_types_sent[0].second == 8u,
                      "password field content_type mismatch");
         require_cond(!sm.has_surrounding && sm.surrounding_utf8.empty(), "password state must never cache surrounding text");
 
@@ -287,7 +319,8 @@ static void test_wl_ime_state_machine() {
         require_cond(!sm.defer_outbound_until_matching_done, "matching done must clear deferral");
         require_cond(proto.commit_count == 3, "matching done must flush deferred outbound state");
         require_cond(proto.surrounding_sent.back() == "abc@3:3", "deferred surrounding text mismatch");
-        require_cond(proto.causes_sent.back() == kWlTiCauseInputMethod, "deferred cause must remain INPUT_METHOD");
+        require_cond(proto.causes_sent.back() == ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD,
+                     "deferred cause must remain ZWP_TEXT_INPUT_V3_CHANGE_CAUSE_INPUT_METHOD");
     }
 }
 

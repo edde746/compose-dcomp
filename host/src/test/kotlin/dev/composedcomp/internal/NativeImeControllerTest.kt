@@ -445,6 +445,117 @@ class NativeImeControllerTest {
     }
 
     @Test
+    fun `secure field preedit then external selection then cancel preserves selected password under read tripwire`() = runBlocking {
+        // Modern TextField2 secure field with strict plaintext read tripwire
+        val backend = FakeImeBackend()
+        val controller = NativeImeController(backend)
+        val pwField = FakeModernField(
+            initialText = "TopSecretPassword!42",
+            imeOptions = ImeOptions(keyboardType = KeyboardType.Password),
+            forbidTextRead = true,
+        )
+
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(pwField) }
+        try {
+            yield()
+            val sid = controller.currentSessionId
+            assertEquals(0, pwField.textReadCount)
+
+            // 1. Preedit while focused on secure field -> composition active, still 0 plaintext reads
+            controller.onNativeImeUpdate(preeditUpdate(sid, "x", 1, 1))
+            assertEquals("TopSecretPassword!42x", pwField.text)
+            assertEquals(TextRange(20, 21), pwField.composition)
+            assertEquals(0, pwField.textReadCount)
+
+            // 2. Genuine cancel while composition is STILL active removes only the preedit
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            assertEquals("TopSecretPassword!42", pwField.text)
+            assertNull(pwField.composition)
+            assertEquals(0, pwField.textReadCount)
+
+            // 3a. Preedit -> frame renders (yield) -> external user selection clears composition ->
+            //     snapshotFlow resets OS IME -> subsequent cancel / empty preedit preserves selected password!
+            controller.onNativeImeUpdate(preeditUpdate(sid, "y", 1, 1))
+            assertEquals("TopSecretPassword!42y", pwField.text)
+            assertEquals(TextRange(20, 21), pwField.composition)
+            yield()
+
+            pwField.clearCompositionExternally()
+            pwField.setSelectionExternally(TextRange(9, 17)) // selects "Password"
+            yield()
+            assertEquals(listOf(sid), backend.resetSessionIds)
+
+            val setCompBeforeCancel = pwField.setComposingTextCallCount
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            controller.onNativeImeUpdate(preeditUpdate(sid, "", -1, -1))
+            assertEquals(setCompBeforeCancel, pwField.setComposingTextCallCount)
+            assertEquals("TopSecretPassword!42y", pwField.text)
+            assertEquals(TextRange(9, 17), pwField.selection)
+            assertEquals(0, pwField.textReadCount)
+
+            // 3b. Same-tick preedit -> external selection clears composition -> cancel arrives IMMEDIATELY
+            //     BEFORE snapshotFlow yields (so hasActivePreedit hasn't been cleared by collector yet):
+            //     real composition range lookup must still see null and preserve selected password!
+            pwField.setSelectionExternally(TextRange(pwField.text.length))
+            controller.onNativeImeUpdate(preeditUpdate(sid, "z", 1, 1))
+            assertEquals("TopSecretPassword!42yz", pwField.text)
+            assertEquals(TextRange(21, 22), pwField.composition)
+
+            pwField.clearCompositionExternally()
+            pwField.setSelectionExternally(TextRange(3, 9)) // selects "Secret"
+            val setCompBeforeImmediateCancel = pwField.setComposingTextCallCount
+            controller.onNativeImeUpdate(clearUpdate(sid))
+            controller.onNativeImeUpdate(preeditUpdate(sid, "", -1, -1))
+            assertEquals(setCompBeforeImmediateCancel, pwField.setComposingTextCallCount)
+            assertEquals("TopSecretPassword!42yz", pwField.text)
+            assertEquals(TextRange(3, 9), pwField.selection)
+            assertEquals(0, pwField.textReadCount)
+            assertTrue(backend.stateCalls.none { it.hasSurrounding || it.surroundingText.isNotEmpty() })
+        } finally {
+            job.cancelAndJoin()
+        }
+
+        // Legacy PlatformTextInputService secure field: preedit -> external selection via updateState -> cancel
+        val legacyBackend = FakeImeBackend()
+        val legacyController = NativeImeController(legacyBackend)
+        val processor = EditProcessor()
+        var currentValue = TextFieldValue("LegacySecret99", TextRange(14))
+        processor.reset(currentValue, null)
+
+        fun applyLegacy(cmds: List<EditCommand>) {
+            currentValue = processor.apply(cmds)
+            legacyController.legacyTextInputService.updateState(null, currentValue)
+        }
+
+        legacyController.legacyTextInputService.startInput(
+            value = currentValue,
+            imeOptions = ImeOptions(keyboardType = KeyboardType.Password),
+            onEditCommand = ::applyLegacy,
+            onImeActionPerformed = {},
+        )
+        val lsid = legacyController.currentSessionId
+
+        legacyController.onNativeImeUpdate(preeditUpdate(lsid, "z", 1, 1))
+        assertEquals("LegacySecret99z", currentValue.text)
+        assertEquals(TextRange(14, 15), currentValue.composition)
+
+        // External selection clears composition and reports via updateState
+        currentValue = TextFieldValue("LegacySecret99z", TextRange(6, 12), composition = null)
+        processor.reset(currentValue, null)
+        legacyController.legacyTextInputService.updateState(null, currentValue)
+        assertEquals(listOf(lsid), legacyBackend.resetSessionIds)
+
+        // Subsequent cancel / empty preedit must NOT delete selected "Secret"
+        legacyController.onNativeImeUpdate(clearUpdate(lsid))
+        legacyController.onNativeImeUpdate(preeditUpdate(lsid, "", -1, -1))
+        assertEquals("LegacySecret99z", currentValue.text)
+        assertEquals(TextRange(6, 12), currentValue.selection)
+        assertTrue(legacyBackend.stateCalls.none { it.hasSurrounding || it.surroundingText.isNotEmpty() })
+
+        legacyController.legacyTextInputService.stopInput()
+    }
+
+    @Test
     fun `stale input-method session batches are dropped on editor switch`() = runBlocking {
         val backend = FakeImeBackend()
         val controller = NativeImeController(backend)

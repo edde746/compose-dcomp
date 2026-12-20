@@ -82,12 +82,6 @@ inline T* u64_to_ptr(uint64_t val) {
 }
 
 uint64_t wl_now_ms();
-inline std::string utf16_to_utf8(const uint16_t* str, int32_t max_chars = -1) {
-    return wl_utf16_to_utf8(str, max_chars);
-}
-inline std::vector<uint16_t> utf8_to_utf16(const std::string& s) {
-    return wl_utf8_to_utf16(s);
-}
 
 bool wl_shm_create_buffer(wl_shm* shm, uint32_t width, uint32_t height, WlShmBuffer& out);
 void wl_shm_destroy_buffer(WlShmBuffer& buf);

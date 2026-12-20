@@ -726,7 +726,7 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
                     const int len = xkb_compose_state_get_utf8(win->xkb_compose_st, utf8_buf, sizeof(utf8_buf));
                     xkb_compose_state_reset(win->xkb_compose_st);
                     if (len > 0) {
-                        std::vector<uint16_t> u16 = utf8_to_utf16(std::string(utf8_buf, static_cast<size_t>(len)));
+                        std::vector<uint16_t> u16 = wl_utf8_to_utf16(std::string(utf8_buf, static_cast<size_t>(len)));
                         for (size_t i = 0; i < u16.size(); ++i) {
                             uint32_t cp = u16[i];
                             if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u16.size() &&
@@ -1400,7 +1400,7 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
     win->width_px = win->logical_width;
     win->height_px = win->logical_height;
     win->dpi_scale = 1.0f;
-    win->title_utf8 = cfg->title_utf16 ? utf16_to_utf8(cfg->title_utf16) : "Compose Wayland";
+    win->title_utf8 = cfg->title_utf16 ? wl_utf16_to_utf8(cfg->title_utf16) : "Compose Wayland";
 
     // Consume XDG_ACTIVATION_TOKEN once (never treat DESKTOP_STARTUP_ID as an XDG activation token;
     // unsetenv prevents child processes from inheriting a stale token).
@@ -1905,14 +1905,14 @@ DCOMP_API void dcomp_window_wake(DcompWindow* win) {
 
 DCOMP_API void dcomp_window_set_title(DcompWindow* win, const uint16_t* title_utf16) {
     if (!win || !win->toplevel) return;
-    win->title_utf8 = title_utf16 ? utf16_to_utf8(title_utf16) : "";
+    win->title_utf8 = title_utf16 ? wl_utf16_to_utf8(title_utf16) : "";
     xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
     if (win->display) wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_app_id(DcompWindow* win, const uint16_t* app_id_utf16) {
     if (!win || !win->toplevel) return;
-    std::string id = app_id_utf16 ? utf16_to_utf8(app_id_utf16) : "";
+    std::string id = app_id_utf16 ? wl_utf16_to_utf8(app_id_utf16) : "";
     if (id.empty()) id = "dev.composedcomp";
     win->app_id_utf8 = id;
     xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
@@ -2191,7 +2191,7 @@ DCOMP_API DcompResult dcomp_clipboard_get_text(
     std::vector<uint16_t> u16;
     if (win->owned_selection_source) {
         // Fast path: we currently own the Wayland clipboard selection (avoids self-pipe deadlock)
-        u16 = utf8_to_utf16(win->owned_clipboard_utf8);
+        u16 = wl_utf8_to_utf16(win->owned_clipboard_utf8);
     } else if (win->current_selection_offer && !win->offer_preferred_mime.empty() && win->display) {
         // Reuse cached transfer from the immediately preceding length-probe call for the same offer
         if (win->cached_clip_valid && win->cached_clip_offer == win->current_selection_offer &&
@@ -2241,7 +2241,7 @@ DCOMP_API DcompResult dcomp_clipboard_get_text(
                 if (out_len_chars) *out_len_chars = 0;
                 return DCOMP_ERR_WIN32;
             }
-            u16 = utf8_to_utf16(utf8);
+            u16 = wl_utf8_to_utf16(utf8);
             win->cached_clip_offer = win->current_selection_offer;
             win->cached_clip_utf16 = u16;
             win->cached_clip_valid = true;
@@ -2270,7 +2270,7 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(
     win->cached_clip_offer = nullptr;
     win->cached_clip_utf16.clear();
     win->owned_clipboard_utf8 = (text_utf16 && len_chars > 0)
-        ? utf16_to_utf8(text_utf16, static_cast<int32_t>(len_chars))
+        ? wl_utf16_to_utf8(text_utf16, static_cast<int32_t>(len_chars))
         : "";
 
     if (win->data_device_manager && win->data_device) {
@@ -2308,7 +2308,7 @@ static bool is_allowed_uri_scheme_utf8(const std::string& uri) {
 
 DCOMP_API DcompResult dcomp_open_uri(const uint16_t* uri_utf16) {
     if (!uri_utf16) return DCOMP_ERR_INVALID_ARG;
-    std::string uri = utf16_to_utf8(uri_utf16);
+    std::string uri = wl_utf16_to_utf8(uri_utf16);
     if (uri.empty() || !is_allowed_uri_scheme_utf8(uri)) return DCOMP_ERR_INVALID_ARG;
 
     // Defense-in-depth native fallback using posix_spawn (Kotlin host prefers ProcessBuilder on Linux)
@@ -2359,7 +2359,7 @@ DCOMP_API int32_t dcomp_window_bring_to_front(DcompWindow* win, const uint16_t* 
     // 1. Explicit activation token forwarded from a second instance or launcher.
     //    If the surface is not yet mapped (e.g. awaiting async remap configure), queue it until first map.
     if (activation_token_utf16) {
-        std::string token = utf16_to_utf8(activation_token_utf16);
+        std::string token = wl_utf16_to_utf8(activation_token_utf16);
         if (!token.empty()) {
             if (win->mapped) {
                 win->pending_activation_token.clear();

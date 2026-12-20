@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dcomp_host.h"
+#include "win_ime_echo.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -193,13 +194,12 @@ struct DcompWindow {
     void* ime_user_data{nullptr};
     bool ime_enabled{false};
     bool ime_composing{false};
-    bool ime_result_handled_in_comp{false};
     bool ime_suppress_callbacks{false};
     uint64_t ime_session_id{0};
     int32_t ime_purpose{DCOMP_IME_PURPOSE_NORMAL};
     RECT ime_cursor_rect{0, 0, 1, 20};
     bool has_ime_cursor_rect{false};
-    uint16_t ime_high_surrogate{0};
+    WinImeCharEchoMatcher ime_char_echo;
 
     // DXGI / D3D12
     ComPtr<IDXGIFactory6> dxgi_factory;

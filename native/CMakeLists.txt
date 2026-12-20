@@ -60,6 +60,17 @@ if(WIN32)
         PREFIX ""
         OUTPUT_NAME "dcomp_host"
     )
+
+    enable_testing()
+    add_executable(win_ime_test tests/win_ime_test.cpp)
+    target_include_directories(win_ime_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    if(MSVC)
+        target_compile_options(win_ime_test PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /EHsc)
+    endif()
+    add_test(NAME win_ime_test COMMAND win_ime_test)
 elseif(UNIX AND NOT APPLE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WAYLAND_DEPS REQUIRED IMPORTED_TARGET
@@ -167,9 +178,11 @@ elseif(UNIX AND NOT APPLE)
 
     enable_testing()
     add_executable(wl_keymap_test tests/wl_keymap_test.cpp)
+    add_dependencies(wl_keymap_test wl_protocols)
     target_include_directories(wl_keymap_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src/wayland
+        ${WL_PROTO_OUT}
     )
     target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(wl_keymap_test PRIVATE PkgConfig::WAYLAND_DEPS)

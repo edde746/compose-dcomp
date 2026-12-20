@@ -167,8 +167,7 @@ static void cancel_win_ime_composition(DcompWindow* win) {
     }
     win->ime_suppress_callbacks = prev_suppress;
     win->ime_composing = false;
-    win->ime_result_handled_in_comp = false;
-    win->ime_high_surrogate = 0;
+    win->ime_char_echo.reset();
 }
 
 static void apply_ime_cursor_rect(DcompWindow* win) {
@@ -526,7 +525,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-                win->ime_result_handled_in_comp = false;
+                win->ime_char_echo.reset();
             }
             if (wParam == VK_PROCESSKEY) {
                 // Keystroke is being consumed by the active IMM32/TSF IME; do not forward as a normal Compose key.
@@ -584,8 +583,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_IME_STARTCOMPOSITION: {
-            win->ime_result_handled_in_comp = false;
-            win->ime_high_surrogate = 0;
+            win->ime_char_echo.reset();
             apply_ime_cursor_rect(win);
             return 0;
         }
@@ -593,7 +591,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_IME_COMPOSITION: {
             if (win->ime_suppress_callbacks) {
                 win->ime_composing = false;
-                win->ime_result_handled_in_comp = false;
+                win->ime_char_echo.reset();
                 return 0;
             }
             if (!win->ime_enabled || win->ime_session_id == 0) {
@@ -603,7 +601,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (lParam == 0) {
                 const bool was_composing = win->ime_composing;
                 win->ime_composing = false;
-                win->ime_result_handled_in_comp = false;
+                win->ime_char_echo.reset();
                 if (was_composing) {
                     DcompImeUpdate upd{};
                     upd.struct_size = sizeof(upd);
@@ -643,7 +641,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             upd.flags |= DCOMP_IME_FLAG_COMMIT;
                             upd.commit_utf16 = result_buf.data();
                             upd.commit_len = actual_chars;
-                            win->ime_result_handled_in_comp = true;
+                            win->ime_char_echo.record_committed_result(result_buf.data(), actual_chars);
                             win->ime_composing = false;
                         }
                     }
@@ -681,7 +679,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                 upd.preedit_cursor_end = cpos;
                             }
                             if (!has_result) {
-                                win->ime_result_handled_in_comp = false;
+                                win->ime_char_echo.reset();
                             }
                             win->ime_composing = true;
                         } else {
@@ -713,8 +711,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_IME_ENDCOMPOSITION: {
             const bool was_composing = win->ime_composing;
             win->ime_composing = false;
-            win->ime_result_handled_in_comp = false;
-            win->ime_high_surrogate = 0;
+            win->ime_char_echo.reset();
             if (was_composing && !win->ime_suppress_callbacks && win->ime_enabled && win->ime_session_id != 0) {
                 DcompImeUpdate upd{};
                 upd.struct_size = sizeof(upd);
@@ -741,32 +738,13 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (!win->ime_enabled || win->ime_session_id == 0) {
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
-            // If GCS_RESULTSTR already committed the result in WM_IME_COMPOSITION, drop WM_IME_CHAR to avoid duplicates.
-            if (win->ime_result_handled_in_comp) {
-                return 0;
-            }
-            // Standalone WM_IME_CHAR fallback (e.g. legacy IMEs, handwriting/emoji input without GCS_RESULTSTR).
+            // Suppress only code units that echo a recently committed GCS_RESULTSTR; forward
+            // standalone WM_IME_CHAR characters (including UTF-16 surrogate pairs) via COMMIT.
             const uint16_t ch = static_cast<uint16_t>(wParam & 0xFFFFu);
-            if (ch >= 0xD800u && ch <= 0xDBFFu) {
-                win->ime_high_surrogate = ch;
-                return 0;
-            }
             uint16_t commit_units[2]{};
-            uint32_t commit_len = 0;
-            if (ch >= 0xDC00u && ch <= 0xDFFFu) {
-                if (win->ime_high_surrogate != 0) {
-                    commit_units[0] = win->ime_high_surrogate;
-                    commit_units[1] = ch;
-                    commit_len = 2;
-                    win->ime_high_surrogate = 0;
-                } else {
-                    return 0;
-                }
-            } else {
-                win->ime_high_surrogate = 0;
-                if (ch == 0) return 0;
-                commit_units[0] = ch;
-                commit_len = 1;
+            const uint32_t commit_len = win->ime_char_echo.consume_wm_ime_char(ch, commit_units);
+            if (commit_len == 0) {
+                return 0;
             }
             DcompImeUpdate upd{};
             upd.struct_size = sizeof(upd);
@@ -1978,8 +1956,7 @@ DCOMP_API void dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState*
         }
         win->ime_enabled = false;
         win->ime_composing = false;
-        win->ime_result_handled_in_comp = false;
-        win->ime_high_surrogate = 0;
+        win->ime_char_echo.reset();
         win->ime_session_id = want_enabled ? state->session_id : 0;
         win->ime_purpose = state->purpose;
         win->has_ime_cursor_rect = false;
@@ -1994,8 +1971,7 @@ DCOMP_API void dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState*
         }
         win->has_ime_cursor_rect = false;
         win->ime_cursor_rect = RECT{0, 0, 1, 20};
-        win->ime_result_handled_in_comp = false;
-        win->ime_high_surrogate = 0;
+        win->ime_char_echo.reset();
         win->ime_composing = false;
         win->ime_session_id = state->session_id;
         win->ime_purpose = state->purpose;

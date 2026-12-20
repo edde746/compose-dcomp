@@ -1102,10 +1102,14 @@ private fun runM3PlezyFeaturesVerification() {
                 )
 
                 // 6. Off-monitor placement restore uses default origin with saved size unchanged
+                val sizeBeforeClamp = windowState.sizePx
                 windowState.restorePlacement(WindowPlacementSnapshot(50_000, 50_000, 640, 420, WindowPlacementMode.Normal))
                 withTimeout(5_000L) {
-                    snapshotFlow { windowState.sizePx }.first { it.width in 500..650 && it.height in 320..430 }
+                    snapshotFlow { windowState.sizePx }.first {
+                        it != sizeBeforeClamp && it.width in 500..640 && it.height in 320..420
+                    }
                 }
+                val sizeAfterClamp = windowState.sizePx
                 val clamped = windowState.capturePlacement()
                 offMonitorClampedOk.set(clamped.x < 40_000 && clamped.y < 40_000 && clamped.width == 640 && clamped.height == 420)
 
@@ -1113,7 +1117,9 @@ private fun runM3PlezyFeaturesVerification() {
                 // must be preserved verbatim without moving or shrinking.
                 windowState.restorePlacement(WindowPlacementSnapshot(-655, -422, 660, 430, WindowPlacementMode.Normal))
                 withTimeout(5_000L) {
-                    snapshotFlow { windowState.sizePx }.first { it.width in 620..670 && it.height in 350..440 }
+                    snapshotFlow { windowState.sizePx }.first {
+                        it.width > sizeAfterClamp.width && it.height > sizeAfterClamp.height
+                    }
                 }
                 val sliver = windowState.capturePlacement()
                 thinSliverPlacement.set(sliver)

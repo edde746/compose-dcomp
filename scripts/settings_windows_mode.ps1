@@ -7,8 +7,9 @@ SystemUsesLightTheme) to Light or Dark through UI Automation, as a user would wi
 The harness's opt-in shelltheme-settings suite runs it, in the interactive session, on a test machine or account. It
 finds controls by their automation IDs and the English names of their items.
 
-It refuses to start while Settings runs in this session, so the Settings it opens is its own: that is the only one it
-closes, and stops if it doesn't end.
+It refuses to start while Settings runs in this session. The Settings it then drives is its own: the SystemSettings
+process that shows the page it automates. That one it closes, and stops if it doesn't end; any other is left alone, and
+when it can't tell which one it drove, it stops none and fails.
 #>
 param([Parameter(Mandatory = $true)][ValidateSet("Light", "Dark")][string]$Mode)
 $ErrorActionPreference = "Stop"
@@ -59,6 +60,7 @@ if ($open.Count -gt 0) {
 }
 
 $window = $null
+$owned = $null
 Start-Process "ms-settings:colors"
 try {
     $window = Wait-For {
@@ -66,6 +68,9 @@ try {
             Where-Object { $_.Current.ClassName -eq "ApplicationFrameWindow" -and $_.Current.Name -eq "Settings" } | Select-Object -First 1
     } "the Settings window"
     $colorMode = Wait-For { Find-Descendant $window $AE::AutomationIdProperty $ColorModeId } "Settings > Personalization > Colors"
+    # The process that provides the page's controls: the instance this script drives.
+    $owned = Get-Process -Id $colorMode.Current.ProcessId -ErrorAction SilentlyContinue
+    if (-not $owned -or $owned.ProcessName -ne "SystemSettings") { $owned = $null; Write-Output "can't tell which Settings shows the page (pid $($colorMode.Current.ProcessId))" }
     Write-Output "Choose your mode: $(Get-Selected $colorMode)"
     $windowsMode = Find-Descendant $window $AE::NameProperty $WindowsModeName $ComboBox
     if (-not $windowsMode) {
@@ -79,10 +84,12 @@ try {
 } finally {
     # Closed, and waited for until its process is gone: Settings writes some of its state (Themes' "Pre-High Contrast
     # Scheme") as it ends, and the suite puts that back only after.
-    # (The window belongs to ApplicationFrameHost; Settings' own process is SystemSettings.) No Settings ran in this
-    # session before this script started one, so the one running now is that one.
+    # (The window belongs to ApplicationFrameHost; Settings' own process is SystemSettings.) Only the instance that
+    # showed the page is waited for, or stopped; one opened since is never touched.
     if ($window) { $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() }
-    foreach ($p in Get-Settings) {
-        if (-not $p.WaitForExit(20000)) { Stop-Process -Id $p.Id -Force; Write-Output "the Settings this script started (pid $($p.Id)) didn't end within 20 s of closing: stopped it" }
+    if ($owned) {
+        if (-not $owned.WaitForExit(20000)) { Stop-Process -Id $owned.Id -Force; Write-Output "the Settings this script drove (pid $($owned.Id)) didn't end within 20 s of closing: stopped it" }
+    } elseif ((Get-Settings).Count -gt 0) {
+        throw "Settings is running (pid $((Get-Settings | ForEach-Object Id) -join ', ')), and this script can't tell whether it is the one it opened: not stopped"
     }
 }

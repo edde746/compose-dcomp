@@ -127,7 +127,9 @@ env -u DISPLAY ./gradlew :sample:run
 
 Run the automated verification harnesses with `scripts/run_harness_suite.ps1 -Suite all` (Windows) or `./scripts/run_harness_linux.sh linux` (Linux Wayland).
 
-The opt-in `shelltheme` suite (`scripts/run_harness_suite.ps1 -Suite shelltheme`, or `./scripts/run_harness_linux.sh shelltheme` on KDE Plasma) checks that `shellTheme` and `systemTheme` follow a live change of the desktop's colour preference. **It changes that preference for a moment** (Windows: `SystemUsesLightTheme`; Plasma: the colour scheme), so run it on a test machine or account. It saves the original under `%LOCALAPPDATA%\compose-dcomp` (Linux: `$XDG_STATE_HOME/compose-dcomp`) before changing it and puts it back exactly; after a killed run, the script's `shelltheme-restore` step or the next `shelltheme` run puts it back. On Windows it refuses to run while `SystemUsesLightTheme` is anything but a `REG_DWORD` or unset.
+The opt-in `shelltheme` suite (`scripts/run_harness_suite.ps1 -Suite shelltheme`, or `./scripts/run_harness_linux.sh shelltheme` on KDE Plasma) checks that `shellTheme` and `systemTheme` follow a live change of the desktop's colour preference.
+- **Windows: it changes `SystemUsesLightTheme` for a moment**, so run it on a test machine or account. It saves the value's type and data under `%LOCALAPPDATA%\compose-dcomp` before changing it and puts back what it saved; after a killed run, the script's `shelltheme-restore` step or the next run puts it back. It refuses to run while the value is anything but a `REG_DWORD` or unset.
+- **Linux: it changes nothing of the account.** The colour scheme switches in a session of its own: a private D-Bus session bus with its own xdg-desktop-portal and KDE backend, and disposable home and XDG directories that start from a copy of `kdeglobals`. It needs `unshare` with unprivileged user namespaces, `dbus-run-session`, `xdg-desktop-portal-kde` and `plasma-apply-colorscheme`, and fails if the account's `kdeglobals`, `gtkrc`, `gtkrc-2.0`, `Trolltech.conf` or GTK settings change.
 
 ## Repository Layout
 

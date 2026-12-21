@@ -38,10 +38,4 @@ run_harness() {
         "$@"
 }
 
-if [[ "$SUITE" == "shelltheme" ]]; then
-    # However the run ends, puts back the colour scheme a killed run left changed (from the suite's journal).
-    trap 'run_harness shelltheme-restore' EXIT
-    trap 'exit 143' TERM INT
-fi
-
 run_harness "$SUITE"

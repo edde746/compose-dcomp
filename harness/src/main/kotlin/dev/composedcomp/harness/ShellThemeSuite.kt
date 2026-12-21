@@ -18,7 +18,6 @@ import java.lang.foreign.Arena
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -35,47 +34,47 @@ private val isWindows = System.getProperty("os.name", "").lowercase(Locale.ROOT)
 
 /**
  * `shelltheme` (opt-in, not in `all`): `shellTheme` and `systemTheme` follow a live change of the desktop's colour
- * preference. It changes a setting of the account it runs in for a moment, so run it on a test machine or account.
+ * preference.
  *
  * - Windows: `SystemUsesLightTheme` (the taskbar's and Start's scheme) is flipped in the registry and the window is
  *   sent the `ImmersiveColorSet` setting change that Windows' Settings sends with it: `shellTheme` follows, while
- *   `systemTheme` (`AppsUseLightTheme`) stays. The suite runs only while the value is a `REG_DWORD` or unset; any other
- *   value, or one it can't read, fails the suite before anything is changed.
- * - Linux (KDE Plasma): the colour scheme is switched between Breeze Light and Breeze Dark with
- *   `plasma-apply-colorscheme`; the XDG Desktop Portal's `color-scheme` change reaches `systemTheme`, `shellTheme` and
- *   `isSystemInDarkTheme()`, and the switch back returns them.
- *
- * Before changing anything the suite saves the original in a journal ([ShellThemeJournal]: the registry value's type
- * and data; the scheme's name and the `kdeglobals` file), puts it back exactly at its end, however the suite ends, and
- * deletes the journal. A run that is killed before that leaves the journal behind: `shelltheme-restore`, which
- * `scripts/run_harness_suite.ps1` and `scripts/run_harness_linux.sh` run after every `shelltheme` run, and the next
- * `shelltheme` run put the original back from it.
+ *   `systemTheme` (`AppsUseLightTheme`) stays. It changes that value of the account it runs in for a moment, so run it
+ *   on a test machine or account. The suite runs only while the value is a `REG_DWORD` or unset; any other value, or
+ *   one it can't read, fails the suite before anything is changed. Before the change the suite saves the value (its
+ *   type and data) in a journal ([ShellThemeJournal]), sets it back exactly at its end, however the suite ends, and
+ *   deletes the journal. A run that is killed before that leaves the journal behind: `shelltheme-restore`, which
+ *   `scripts/run_harness_suite.ps1` runs after every `shelltheme` run, and the next run put the value back from it.
+ * - Linux (KDE Plasma): changes nothing of the account. The check runs in a session of its own ([runLinuxShellTheme]):
+ *   a private D-Bus session bus with its own XDG Desktop Portal and KDE portal backend, over a disposable home and XDG
+ *   directories that start from a copy of the account's `kdeglobals`. There `plasma-apply-colorscheme` switches
+ *   between Breeze Light and Breeze Dark, and the portal's `SettingChanged` for `color-scheme` reaches `systemTheme`,
+ *   `shellTheme` and `isSystemInDarkTheme()`. The suite checks that the account's own colour files (`kdeglobals`,
+ *   `gtkrc`, `gtkrc-2.0`, `Trolltech.conf` and the GTK settings Plasma writes) are byte for byte as before.
  */
 internal fun runShellThemeSuite() {
-    restoreShellThemeLeftover()
-    if (isWindows) runWindowsShellTheme() else runLinuxShellTheme()
+    if (isWindows) {
+        restoreShellThemeLeftover()
+        runWindowsShellTheme()
+    } else {
+        runLinuxShellTheme()
+    }
 }
 
 /** `shelltheme-restore`: puts back the setting a killed `shelltheme` run left changed, from its journal. */
 internal fun runShellThemeRestore() {
-    if (!restoreShellThemeLeftover()) println("[shelltheme-restore] no journal at ${ShellThemeJournal.dir}: nothing to restore")
+    if (!isWindows) {
+        println("[shelltheme-restore] nothing to restore: the Linux run changes only a session of its own")
+    } else if (!restoreShellThemeLeftover()) {
+        println("[shelltheme-restore] no journal at ${ShellThemeJournal.dir}: nothing to restore")
+    }
 }
 
 /** Puts back what the journal of a `shelltheme` run that didn't finish holds; false when there is none. */
 private fun restoreShellThemeLeftover(): Boolean {
     if (!ShellThemeJournal.exists()) return false
     println("[shelltheme] a journal from a run that didn't finish is at ${ShellThemeJournal.dir}: putting its setting back")
-    if (isWindows) {
-        val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "the journal at ${ShellThemeJournal.dir} has no $SHELL_VALUE" }
-        putBackShellValue(parseShellValue(saved.decodeToString()))
-    } else {
-        val scheme = checkNotNull(ShellThemeJournal.read("scheme")) { "the journal at ${ShellThemeJournal.dir} has no scheme" }.decodeToString()
-        val file = ShellThemeJournal.read("kdeglobals")?.let { bytes ->
-            val attributes = checkNotNull(ShellThemeJournal.read("kdeglobals.attributes")) { "the journal at ${ShellThemeJournal.dir} has no kdeglobals.attributes" }
-            SavedFile.parse(bytes, attributes.decodeToString())
-        }
-        putBackColorScheme(scheme, file)
-    }
+    val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "the journal at ${ShellThemeJournal.dir} has no $SHELL_VALUE" }
+    putBackShellValue(parseShellValue(saved.decodeToString()))
     return true
 }
 
@@ -156,72 +155,120 @@ private fun notifyImmersiveColorSet(hwnd: Long) = Arena.ofConfined().use { a ->
 
 // Linux (KDE Plasma)
 
+/**
+ * Runs [runShellThemeSession] in a child JVM inside a session of its own, so nothing of the account changes:
+ * - `unshare --user --map-current-user --pid --fork --kill-child`: a PID namespace, so whatever the session starts
+ *   (the portal, its backends, the bus) dies with it, a killed run included;
+ * - `dbus-run-session`: a private session bus, where xdg-desktop-portal and xdg-desktop-portal-kde are D-Bus
+ *   activated (Qt offscreen, with KDE's platform theme, which reads the palette from `kdeglobals`);
+ * - a disposable `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` and
+ *   `XDG_RUNTIME_DIR`, the config starting from a copy of the account's `kdeglobals`. `plasma-apply-colorscheme`'s
+ *   writes (`kdeglobals`, and through `runRdb` `gtkrc`, `gtkrc-2.0` and `Trolltech.conf`) land there.
+ * The window reaches the compositor through `WAYLAND_DISPLAY` as an absolute path.
+ */
 private fun runLinuxShellTheme() {
-    println("[shelltheme] Testing that systemTheme, shellTheme and isSystemInDarkTheme() follow a real portal colour-scheme change...")
-    val schemes = colorSchemes()
-    val original = checkNotNull(schemes.current) {
-        "[shelltheme] refusing to run: plasma-apply-colorscheme names no current colour scheme; nothing was changed"
-    }
-    check(LIGHT_SCHEME in schemes.all && DARK_SCHEME in schemes.all) {
-        "[shelltheme] refusing to run: $LIGHT_SCHEME or $DARK_SCHEME isn't installed (${schemes.all}); nothing was changed"
-    }
-    val kdeglobals = kdeglobalsPath()
-    val originalFile = SavedFile.of(kdeglobals)
-    println("[shelltheme] colour scheme $original, $kdeglobals ${originalFile ?: "absent"}")
-    ShellThemeJournal.save(buildMap {
-        put("scheme", original.encodeToByteArray())
-        originalFile?.let {
-            put("kdeglobals", it.bytes)
-            put("kdeglobals.attributes", it.attributes().encodeToByteArray())
+    println("[shelltheme] Testing that systemTheme, shellTheme and isSystemInDarkTheme() follow a real portal colour-scheme change, in a session of its own...")
+    val account = AccountColourFiles.snapshot()
+    val runtime = checkNotNull(System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }) { "XDG_RUNTIME_DIR is unset" }
+    val display = checkNotNull(System.getenv("WAYLAND_DISPLAY")?.takeIf { it.isNotBlank() }) { "WAYLAND_DISPLAY is unset" }
+    val session = Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-shelltheme-${System.getProperty("user.name")}")
+    // A killed run's session; its processes died with its PID namespace.
+    deleteTree(session)
+    try {
+        val home = session.resolve("home")
+        val config = home.resolve(".config")
+        val sessionRuntime = session.resolve("run")
+        Files.createDirectories(config)
+        Files.createDirectories(sessionRuntime, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        AccountColourFiles.kdeglobals()?.let { Files.copy(it, config.resolve("kdeglobals"), StandardCopyOption.COPY_ATTRIBUTES) }
+        val environment = buildMap {
+            put("PATH", System.getenv("PATH") ?: "/usr/bin:/bin")
+            put("LANG", "C.UTF-8")
+            put("HOME", home.toString())
+            put("XDG_CONFIG_HOME", config.toString())
+            put("XDG_DATA_HOME", home.resolve(".local/share").toString())
+            put("XDG_CACHE_HOME", home.resolve(".cache").toString())
+            put("XDG_STATE_HOME", home.resolve(".local/state").toString())
+            put("XDG_RUNTIME_DIR", sessionRuntime.toString())
+            put("XDG_DATA_DIRS", System.getenv("XDG_DATA_DIRS")?.takeIf { it.isNotBlank() } ?: "/usr/local/share:/usr/share")
+            put("XDG_CONFIG_DIRS", System.getenv("XDG_CONFIG_DIRS")?.takeIf { it.isNotBlank() } ?: "/etc/xdg")
+            put("XDG_CURRENT_DESKTOP", "KDE")
+            put("XDG_SESSION_TYPE", "wayland")
+            put("KDE_FULL_SESSION", "true")
+            put("KDE_SESSION_VERSION", "6")
+            put("QT_QPA_PLATFORM", "offscreen")
+            put("QT_QPA_PLATFORMTHEME", "kde")
+            put("WAYLAND_DISPLAY", if (display.startsWith("/")) display else Path.of(runtime, display).toString())
         }
-    })
+        val r = runSubprocess(
+            mainClass = "dev.composedcomp.harness.HarnessMainKt",
+            extraJvmArgs = emptyList(),
+            appArgs = listOf("shelltheme-session"),
+            timeoutSeconds = 180L,
+            wrapper = listOf("unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "dbus-run-session", "--"),
+            environment = environment,
+        )
+        r.output.lineSequence().filter { it.startsWith("[shelltheme") }.forEach { println("  $it") }
+        check(r.exitCode == 0) { "[shelltheme] the session's run failed (exit ${r.exitCode}):\n${r.output.takeLast(3000)}" }
+    } finally {
+        deleteTree(session)
+        val changed = AccountColourFiles.changedSince(account)
+        check(changed.isEmpty()) { "[shelltheme] the account's colour files changed during the run: $changed" }
+        println("[shelltheme] the account's ${account.size} colour files are byte for byte as before (${account.count { it.value != null }} present, the rest absent)")
+    }
+    println("[shelltheme] PASSED")
+}
+
+/** `shelltheme-session`: the Linux check proper, in the session [runLinuxShellTheme] made for it. */
+internal fun runShellThemeSession() {
+    // Ends with the run that started it: its stdin is a pipe from that JVM, which closes when it ends, however it ends,
+    // and this JVM's end ends the session (dbus-run-session, the PID namespace's first process).
+    Thread({
+        System.`in`.readAllBytes()
+        Runtime.getRuntime().halt(3)
+    }, "shelltheme-parent-watch").apply { isDaemon = true }.start()
+    check(System.getenv("XDG_CONFIG_HOME")?.contains("compose-dcomp-shelltheme") == true) {
+        "shelltheme-session runs only in the session the shelltheme suite makes for it"
+    }
+    val schemes = colorSchemes()
+    val original = checkNotNull(schemes.current) { "[shelltheme] plasma-apply-colorscheme names no current colour scheme" }
+    check(LIGHT_SCHEME in schemes.all && DARK_SCHEME in schemes.all) { "[shelltheme] $LIGHT_SCHEME or $DARK_SCHEME isn't installed (${schemes.all})" }
+    println("[shelltheme] the session's colour scheme is $original")
     val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme")
     val composedDark = AtomicReference<Boolean?>(null)
     val failure = AtomicReference<String?>("the suite didn't run")
-    try {
-        runDirectCompositionWindow(
-            state = state,
-            config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
-            onCloseRequest = { state.close() },
-        ) {
-            val dark = isSystemInDarkTheme()
-            SideEffect { composedDark.set(dark) }
-            Box(Modifier.fillMaxSize())
-            LaunchedEffect(Unit) {
-                try {
-                    // The portal's first read is asynchronous.
-                    repeat(100) { if (state.systemTheme == WindowSystemTheme.Unknown) delay(50L) }
-                    val start = state.systemTheme
-                    check(start != WindowSystemTheme.Unknown) { "the portal reports no colour-scheme preference (systemTheme Unknown)" }
-                    check(state.shellTheme == start) { "shellTheme ${state.shellTheme} at start, systemTheme $start" }
-                    val (target, want) = if (start == WindowSystemTheme.Dark) {
-                        LIGHT_SCHEME to WindowSystemTheme.Light
-                    } else {
-                        DARK_SCHEME to WindowSystemTheme.Dark
+    runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
+        onCloseRequest = { state.close() },
+    ) {
+        val dark = isSystemInDarkTheme()
+        SideEffect { composedDark.set(dark) }
+        Box(Modifier.fillMaxSize())
+        LaunchedEffect(Unit) {
+            try {
+                // The portal's first read is asynchronous, and the portal is D-Bus activated on it.
+                repeat(200) { if (state.systemTheme == WindowSystemTheme.Unknown) delay(50L) }
+                val start = state.systemTheme
+                check(start != WindowSystemTheme.Unknown) { "the portal reports no colour-scheme preference (systemTheme Unknown)" }
+                check(state.shellTheme == start) { "shellTheme ${state.shellTheme} at start, systemTheme $start" }
+                val (target, want) = if (start == WindowSystemTheme.Dark) LIGHT_SCHEME to WindowSystemTheme.Light else DARK_SCHEME to WindowSystemTheme.Dark
+                for ((scheme, expected) in listOf(target to want, original to start)) {
+                    withContext(Dispatchers.IO) { plasmaApplyColorScheme(scheme) }
+                    check(awaitThemes(state, shell = expected, system = expected, composedDark = composedDark, tries = 200)) {
+                        "after $scheme: systemTheme ${state.systemTheme}, shellTheme ${state.shellTheme}, isSystemInDarkTheme() ${composedDark.get()}; want $expected"
                     }
-                    withContext(Dispatchers.IO) { plasmaApplyColorScheme(target) }
-                    check(awaitThemes(state, shell = want, system = want, composedDark = composedDark, tries = 200)) {
-                        "after $target: systemTheme ${state.systemTheme}, shellTheme ${state.shellTheme}, isSystemInDarkTheme() ${composedDark.get()}; want $want"
-                    }
-                    println("[shelltheme] $target -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}, isSystemInDarkTheme()=${composedDark.get()}")
-                    withContext(Dispatchers.IO) { plasmaApplyColorScheme(original) }
-                    check(awaitThemes(state, shell = start, system = start, composedDark = composedDark, tries = 200)) {
-                        "after $original again: systemTheme ${state.systemTheme}, shellTheme ${state.shellTheme}, isSystemInDarkTheme() ${composedDark.get()}; want $start"
-                    }
-                    println("[shelltheme] $original again -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}, isSystemInDarkTheme()=${composedDark.get()}")
-                    failure.set(null)
-                } catch (e: Throwable) {
-                    failure.set(e.message ?: e.toString())
-                } finally {
-                    state.close()
+                    println("[shelltheme] $scheme -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}, isSystemInDarkTheme()=${composedDark.get()}")
                 }
+                failure.set(null)
+            } catch (e: Throwable) {
+                failure.set(e.message ?: e.toString())
+            } finally {
+                state.close()
             }
         }
-    } finally {
-        putBackColorScheme(original, originalFile)
     }
     failure.get()?.let { error("[shelltheme] failed: $it") }
-    println("[shelltheme] PASSED")
 }
 
 private class ColorSchemes(val all: List<String>, val current: String?)
@@ -240,27 +287,41 @@ private fun plasmaApplyColorScheme(arg: String): String {
     return r.output
 }
 
-private fun kdeglobalsPath(): Path =
-    Path.of(System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() } ?: "${System.getProperty("user.home")}/.config", "kdeglobals")
+/**
+ * The account's files a Plasma colour-scheme change writes: `kdeglobals`; `runRdb`'s `gtkrc`, `gtkrc-2.0` and the Qt
+ * palette's `Trolltech.conf`; and the GTK settings KDE's GTK integration keeps in step with them. Each is compared by
+ * content, permissions and modification time, absence included.
+ */
+private object AccountColourFiles {
+    private val home: Path = Path.of(System.getProperty("user.home"))
+    private val config: Path = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }?.let { Path.of(it) } ?: home.resolve(".config")
+    private val paths: List<Path> = listOf(
+        "kdeglobals", "gtkrc", "gtkrc-2.0", "Trolltech.conf",
+        "gtk-3.0/settings.ini", "gtk-3.0/gtk.css", "gtk-3.0/colors.css",
+        "gtk-4.0/settings.ini", "gtk-4.0/gtk.css", "gtk-4.0/colors.css",
+        "xsettingsd/xsettingsd.conf", "dconf/user",
+    ).map { config.resolve(it) } + home.resolve(".gtkrc-2.0")
+
+    fun kdeglobals(): Path? = config.resolve("kdeglobals").takeIf { Files.isRegularFile(it) }
+
+    fun snapshot(): Map<Path, SavedFile?> = paths.associateWith { SavedFile.of(it) }
+
+    fun changedSince(before: Map<Path, SavedFile?>): List<String> = before.mapNotNull { (path, saved) ->
+        val now = SavedFile.of(path)
+        when {
+            saved == null && now == null -> null
+            saved == null -> "$path was created"
+            now == null -> "$path was deleted"
+            !(saved.bytes contentEquals now.bytes) -> "$path's content changed"
+            saved.attributes() != now.attributes() -> "$path's mode or time changed (${saved.attributes()} -> ${now.attributes()})"
+            else -> null
+        }
+    }
+}
 
 /** A file's content, permissions and modification time. */
 private class SavedFile(val bytes: ByteArray, val mode: String, val modifiedNanos: Long) {
     fun attributes(): String = "$mode $modifiedNanos"
-
-    fun matches(path: Path): Boolean = of(path)?.let { it.bytes contentEquals bytes && it.attributes() == attributes() } == true
-
-    /** Writes the file whole (a new file moved into place), then its permissions and modification time. */
-    fun writeTo(path: Path) {
-        if (!(of(path)?.bytes contentEquals bytes)) {
-            val tmp = path.resolveSibling("${path.fileName}.compose-dcomp-restore")
-            Files.write(tmp, bytes)
-            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        }
-        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(mode))
-        Files.setLastModifiedTime(path, FileTime.from(modifiedNanos, TimeUnit.NANOSECONDS))
-    }
-
-    override fun toString(): String = "${bytes.size} bytes, $mode, modified ${FileTime.from(modifiedNanos, TimeUnit.NANOSECONDS)}"
 
     companion object {
         fun of(path: Path): SavedFile? = if (!Files.exists(path)) null else SavedFile(
@@ -268,25 +329,7 @@ private class SavedFile(val bytes: ByteArray, val mode: String, val modifiedNano
             PosixFilePermissions.toString(Files.getPosixFilePermissions(path)),
             Files.getLastModifiedTime(path).to(TimeUnit.NANOSECONDS),
         )
-
-        fun parse(bytes: ByteArray, attributes: String): SavedFile {
-            val (mode, modified) = attributes.trim().split(' ')
-            return SavedFile(bytes, mode, modified.toLong())
-        }
     }
-}
-
-/**
- * Applies [scheme] unless it is current, puts kdeglobals back as [file] (content, permissions and modification time;
- * removed for null), then deletes the journal.
- */
-private fun putBackColorScheme(scheme: String, file: SavedFile?) {
-    if (colorSchemes().current != scheme) plasmaApplyColorScheme(scheme)
-    val kdeglobals = kdeglobalsPath()
-    if (file == null) Files.deleteIfExists(kdeglobals) else if (!file.matches(kdeglobals)) file.writeTo(kdeglobals)
-    check(file?.matches(kdeglobals) ?: !Files.exists(kdeglobals)) { "$kdeglobals isn't as it was after putting it back" }
-    ShellThemeJournal.delete()
-    println("[shelltheme] colour scheme $scheme and $kdeglobals (${file ?: "absent"}) are as they were")
 }
 
 // Both
@@ -308,20 +351,19 @@ private suspend fun awaitThemes(
     return reached()
 }
 
+private fun deleteTree(path: Path) {
+    if (!Files.exists(path)) return
+    Files.walk(path).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+}
+
 /**
- * The original setting a `shelltheme` run changes, saved before it changes it: a directory of one file per item,
- * written whole and moved into place, under `%LOCALAPPDATA%\compose-dcomp` (Windows) or
- * `$XDG_STATE_HOME/compose-dcomp` (Linux), outside any checkout, so whichever run comes next finds it.
+ * The original setting a Windows `shelltheme` run changes, saved before it changes it: a directory of one file per item,
+ * written whole and moved into place, under `%LOCALAPPDATA%\compose-dcomp`, outside any checkout, so whichever run comes
+ * next finds it.
  */
 private object ShellThemeJournal {
-    val dir: Path = if (isWindows) {
+    val dir: Path by lazy {
         Path.of(checkNotNull(System.getenv("LOCALAPPDATA")) { "LOCALAPPDATA is unset" }, "compose-dcomp", "shelltheme-journal")
-    } else {
-        Path.of(
-            System.getenv("XDG_STATE_HOME")?.takeIf { it.isNotBlank() } ?: "${System.getProperty("user.home")}/.local/state",
-            "compose-dcomp",
-            "shelltheme-journal",
-        )
     }
 
     fun exists(): Boolean = Files.isDirectory(dir)
@@ -339,9 +381,4 @@ private object ShellThemeJournal {
     fun read(name: String): ByteArray? = dir.resolve(name).takeIf { Files.isRegularFile(it) }?.let(Files::readAllBytes)
 
     fun delete() = deleteTree(dir)
-
-    private fun deleteTree(path: Path) {
-        if (!Files.exists(path)) return
-        Files.walk(path).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
-    }
 }

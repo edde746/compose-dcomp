@@ -52,16 +52,46 @@ HRESULT swap_chain_resize(DcompSyntheticUnderlay* s, uint32_t w, uint32_t h) {
     return s->swap_chain->ResizeBuffers(kSwapChainBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
 }
 
-// Registers fence_event for target unless a registration for it is still pending (each one stays with the fence until
-// it completes). False when registration failed: the caller polls.
+// Arranges for fence_event to fire by target, keeping at most one registration outstanding (each stays with the fence
+// until it completes). False: the caller polls instead (an earlier target than the outstanding one, or registration
+// failed).
 bool arm_fence_event(DcompSyntheticUnderlay* s, uint64_t target) {
-    if (s->armed == target && s->fence->GetCompletedValue() < target) return true;
+    if (s->armed != 0 && s->fence->GetCompletedValue() < s->armed) {
+        // Fires at s->armed: by target, or before it (the caller then arms again).
+        return target >= s->armed;
+    }
     if (FAILED(s->fence->SetEventOnCompletion(target, s->fence_event))) {
         s->armed = 0;
         return false;
     }
     s->armed = target;
     return true;
+}
+
+// Under s->mutex: the thread starts a step that calls DXGI, unless the surface was destroyed.
+bool begin_step(DcompSyntheticUnderlay* s) {
+    if (s->closed) return false;
+    s->working = true;
+    return true;
+}
+
+// Under s->mutex: the step ended; what's in flight now.
+void end_step(DcompSyntheticUnderlay* s) {
+    s->working = false;
+    s->submitted = s->fence_value;
+    s->untracked_work = s->untracked;
+}
+
+// Whether frames wait: WARP, and the window isn't shown, or is minimized (DWM takes no buffer then).
+bool window_hides_frames(const DcompSyntheticUnderlay* s) {
+    return s->hold_until_visible && (!IsWindowVisible(s->hold_until_visible) || IsIconic(s->hold_until_visible));
+}
+
+// Under g_unreleased_mutex: count s among the retained surfaces.
+void count_retained(DcompSyntheticUnderlay* s) {
+    if (s->counted) return;
+    s->counted = true;
+    ++g_retaining;
 }
 
 DcompResult acquire_buffers(DcompSyntheticUnderlay* s) {
@@ -232,12 +262,10 @@ DcompResult take_error(DcompSyntheticUnderlay* s) {
 
 // Once destroyed: releases the objects after the queue ran everything submitted, or once the device is lost.
 void retire(DcompSyntheticUnderlay* s) {
-    bool retaining = false;  // counted in g_retaining: waiting for its queue
-    auto count_retaining = [&retaining] {
-        if (retaining) return;
+    // Counted at destroy when it had work in flight; otherwise here, if the queue turns out not to have run.
+    auto count_retaining = [s] {
         std::lock_guard<std::mutex> lock(g_unreleased_mutex);
-        ++g_retaining;
-        retaining = true;
+        count_retained(s);
     };
     for (;;) {
         if (s->device->GetDeviceRemovedReason() != S_OK) break;
@@ -257,12 +285,12 @@ void retire(DcompSyntheticUnderlay* s) {
         }
     }
     release_objects(s);
-    delete s;
     {
         std::lock_guard<std::mutex> lock(g_unreleased_mutex);
         --g_unreleased;
-        if (retaining) --g_retaining;
+        if (s->counted) --g_retaining;
     }
+    delete s;
     g_unreleased_cv.notify_all();
 }
 
@@ -313,10 +341,15 @@ DWORD WINAPI run(void* param) {
                 if (completed < s->fence_value) {
                     wait_for = s->fence_value;
                 } else {
+                    {
+                        std::lock_guard<std::mutex> lock(s->mutex);
+                        if (!begin_step(s)) continue;
+                    }
                     bool usable = false;
                     const DcompResult r = resize_buffers(s, want_w, want_h, &usable);
                     {
                         std::lock_guard<std::mutex> lock(s->mutex);
+                        end_step(s);
                         s->have_width = s->width;
                         s->have_height = s->height;
                         if (r != DCOMP_OK && usable && s->resize_requested == resize_seq) {
@@ -334,7 +367,7 @@ DWORD WINAPI run(void* param) {
                     s->resized_cv.notify_all();
                     continue;
                 }
-            } else if (frame && s->hold_until_visible && !IsWindowVisible(s->hold_until_visible)) {
+            } else if (frame && window_hides_frames(s)) {
                 timeout = kHiddenPollMs;
             } else if (frame) {
                 const uint32_t idx = s->swap_chain->GetCurrentBackBufferIndex();
@@ -352,17 +385,17 @@ DWORD WINAPI run(void* param) {
                     float phase = 0.0f;
                     {
                         std::lock_guard<std::mutex> lock(s->mutex);
+                        if (!begin_step(s)) continue;
                         phase = s->phase_seconds;
                         s->frame_requested = false;
                     }
                     const DcompResult r = draw_and_present(s, idx, phase);
-                    if (r != DCOMP_OK) {
-                        {
-                            std::lock_guard<std::mutex> lock(s->mutex);
-                            record_error(s, r, true);
-                        }
-                        s->resized_cv.notify_all();
+                    {
+                        std::lock_guard<std::mutex> lock(s->mutex);
+                        end_step(s);
+                        record_error(s, r, true);
                     }
+                    if (r != DCOMP_OK) s->resized_cv.notify_all();
                     continue;
                 }
             }
@@ -487,6 +520,11 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t wid
 DCOMP_API void dcomp_synth_underlay_destroy(DcompSyntheticUnderlay* synth) {
     if (!synth) return;
     std::lock_guard<std::mutex> lock(synth->mutex);
+    // Counted now if it has work in flight: in a DXGI call (which may not return soon), or submitted and not yet run.
+    if (synth->working || synth->untracked_work || synth->fence->GetCompletedValue() < synth->submitted) {
+        std::lock_guard<std::mutex> retained(g_unreleased_mutex);
+        count_retained(synth);
+    }
     synth->closed = true;
     SetEvent(synth->wake_event);
 }

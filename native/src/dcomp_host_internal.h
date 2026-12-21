@@ -260,6 +260,10 @@ struct DcompSyntheticUnderlay {
     DcompResult resize_result{DCOMP_OK};
     DcompResult failed{DCOMP_OK};   // the surface can't render any more (device lost, buffers lost): every call
     DcompResult reported{DCOMP_OK}; // an error the thread hit that no caller saw yet: the next call returns it once
+    bool working{false};            // the thread is in a step that calls DXGI (Present, ResizeBuffers)
+    uint64_t submitted{0};          // fence_value after the thread's last step
+    bool untracked_work{false};     // untracked after the thread's last step
+    bool counted{false};            // counted in the retained surfaces (under the library's retention mutex)
     std::atomic<uint64_t> present_count{0};
 
     // The surface's thread's own (create's before the thread starts).
@@ -276,10 +280,10 @@ struct DcompSyntheticUnderlay {
     uint64_t fence_value{0};        // the last value the queue was asked to signal
     uint64_t backbuffer_fence_values[kSwapChainBufferCount]{};
     bool untracked{false};          // work was submitted whose Signal failed: no fence value covers it yet
-    uint64_t armed{0};              // the fence value fence_event is registered for (0: none)
+    uint64_t armed{0};              // the one fence value fence_event is registered for (0: none)
     uint32_t width{1};
     uint32_t height{1};
-    // WARP: DWM gives a buffer back only once the window shows, so frames wait for the window to be visible.
+    // WARP: DWM gives a buffer back only once the window is shown and not minimized, so frames wait for that.
     HWND hold_until_visible{nullptr};
     HMODULE module{nullptr};        // the reference to this library the thread holds until it exits
 };
@@ -294,8 +298,8 @@ struct DcompSynthTestHooks {
 extern DcompSynthTestHooks g_synth_test_hooks;
 #endif
 
-// Destroyed synthetic underlays whose queue hasn't run yet keep their objects; past this many, create fails
-// (DCOMP_ERR_OUT_OF_MEMORY) until one is released.
+// Destroyed synthetic underlays with work in flight (in a DXGI call, or submitted and not yet run) keep their objects;
+// while this many do, in the whole library, create fails (DCOMP_ERR_OUT_OF_MEMORY) until one is released.
 constexpr uint32_t kSynthMaxRetaining = 4;
 
 // Waits up to timeout_ms for every destroyed synthetic underlay to have released its objects; false on timeout.

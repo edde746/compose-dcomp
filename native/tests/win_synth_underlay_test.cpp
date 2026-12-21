@@ -1,6 +1,6 @@
 // The synthetic underlay's hazards, on a WARP device without a window: the queue is stalled with a fence wait the test
 // controls, Signal fails through a test seam, and Present waits for the test's UI thread to pump through another.
-// Usage: win_synth_underlay_test [destroy|signal|present|resize|resize-order|budget|unload]... (all by default). Prints a
+// Usage: win_synth_underlay_test [destroy|signal|present|resize|resize-order|budget|budget-present|unload]... (all by default). Prints a
 // RESULT line per check. Exits 77 (CTest's skip) only in a session without DWM (a service's, session 0), unless
 // COMPOSE_DCOMP_REQUIRE_SYNTH_TEST=1; any other setup failure fails.
 
@@ -287,7 +287,45 @@ void check_budget() {
     require(wait_until([&] { return create_result() == DCOMP_OK; }, 2000), "create still failed once they were released");
 }
 
-// 7. The DLL unloaded (FreeLibrary) after destroy while an underlay's queue can't run: its thread keeps the DLL loaded
+// 7. Destroyed underlays whose thread is still inside Present count against the bound at once: create fails while
+// they are held, and works again once they return and release everything.
+HANDLE g_release_presents = nullptr;
+std::atomic<int> g_held_presents{0};
+
+HRESULT held_present(IDXGISwapChain3* sc) {
+    g_held_presents.fetch_add(1);
+    WaitForSingleObject(g_release_presents, 10000);
+    return sc->Present(0, 0);
+}
+
+void check_budget_present() {
+    g_release_presents = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::vector<DcompSyntheticUnderlay*> held;
+    for (uint32_t i = 0; i < kSynthMaxRetaining; ++i) held.push_back(create(32, 32));
+    std::vector<IDXGISwapChain3*> swap_chains;
+    g_synth_test_hooks.present.store(held_present);
+    for (DcompSyntheticUnderlay* s : held) {
+        swap_chains.push_back(s->swap_chain.Get());
+        swap_chains.back()->AddRef();
+        dcomp_synth_underlay_render_frame(s, 0.2f);
+    }
+    require(wait_until([] { return g_held_presents.load() == static_cast<int>(kSynthMaxRetaining); }, 2000),
+            "the frames' Present calls never ran");
+    for (DcompSyntheticUnderlay* s : held) dcomp_synth_underlay_destroy(s);
+    DcompSyntheticUnderlay* extra = nullptr;
+    require(dcomp_synth_underlay_create(g_gpu.win, 16, 16, &extra) == DCOMP_ERR_OUT_OF_MEMORY,
+            "underlays destroyed inside Present weren't counted against the bound");
+    SetEvent(g_release_presents);
+    g_synth_test_hooks.present.store(nullptr);
+    for (IDXGISwapChain3* sc : swap_chains) {
+        require(wait_until([sc] { return refs(sc) == 1; }, 5000), "an underlay held in Present wasn't released after it");
+        sc->Release();
+    }
+    require(dcomp_synth_underlay_create(g_gpu.win, 16, 16, &extra) == DCOMP_OK, "create still failed once they were released");
+    dcomp_synth_underlay_destroy(extra);
+}
+
+// 8. The DLL unloaded (FreeLibrary) after destroy while an underlay's queue can't run: its thread keeps the DLL loaded
 // until it ends, then the DLL unloads.
 void check_unload() {
     wchar_t path[MAX_PATH];
@@ -367,6 +405,7 @@ int main(int argc, char** argv) {
         {"resize", check_resize},
         {"resize-order", check_resize_order},
         {"budget", check_budget},
+        {"budget-present", check_budget_present},
         {"unload", check_unload},
     };
     for (const auto& [name, run] : checks) {

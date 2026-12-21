@@ -11,6 +11,10 @@
 //                  had then                                                                -> "ok hold"
 //   release        answers the kept calls, newest first (so a client with two reads out
 //                  would see the older answer last), and answers at once again             -> "ok release <count>"
+//   drop           forgets the kept calls without answering them (a portal that lost
+//                  them), and answers at once again                                        -> "ok drop <count>"
+//   fail           answers each Read from then on with the portal's NotFound error, as for
+//                  a setting it doesn't have (release or drop answers at once again)      -> "ok fail"
 //   count          -> "reads <calls so far> held <kept now>"
 //   quit           exits                                                                   -> "ok quit"
 // It prints "ready" once it owns the name, and exits when stdin closes.
@@ -42,6 +46,7 @@ struct Portal {
     DBusConnection* conn{nullptr};
     dbus_uint32_t value{0};
     bool holding{false};
+    bool failing{false};
     unsigned long reads{0};
     std::vector<HeldRead> held;
 };
@@ -95,7 +100,9 @@ DBusHandlerResult handle(DBusConnection*, DBusMessage* msg, void* data) {
             reply_error(p, msg, "org.freedesktop.portal.Error.NotFound", "Requested setting not found");
         } else {
             ++p.reads;
-            if (p.holding) {
+            if (p.failing) {
+                reply_error(p, msg, "org.freedesktop.portal.Error.NotFound", "Requested setting not found");
+            } else if (p.holding) {
                 dbus_message_ref(msg);
                 p.held.push_back({msg, p.value});
             } else {
@@ -153,6 +160,7 @@ void command(Portal& p, const std::string& line) {
         say("ok hold");
     } else if (verb == "release") {
         p.holding = false;
+        p.failing = false;
         const size_t count = p.held.size();
         for (auto it = p.held.rbegin(); it != p.held.rend(); ++it) {
             reply_read(p, it->call, it->value);
@@ -161,6 +169,16 @@ void command(Portal& p, const std::string& line) {
         p.held.clear();
         dbus_connection_flush(p.conn);
         say("ok release " + std::to_string(count));
+    } else if (verb == "drop") {
+        p.holding = false;
+        p.failing = false;
+        const size_t count = p.held.size();
+        for (HeldRead& h : p.held) dbus_message_unref(h.call);
+        p.held.clear();
+        say("ok drop " + std::to_string(count));
+    } else if (verb == "fail") {
+        p.failing = true;
+        say("ok fail");
     } else if (verb == "count") {
         say("reads " + std::to_string(p.reads) + " held " + std::to_string(p.held.size()));
     } else if (verb == "quit") {

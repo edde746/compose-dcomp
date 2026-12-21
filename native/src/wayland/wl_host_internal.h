@@ -346,7 +346,7 @@ void wl_portal_retire(DcompWindow* win);
 void wl_portal_destroy(DcompWindow* win);
 // The portal connection's fd and the poll events it waits for (POLLOUT while it has messages to send), or -1.
 int wl_portal_get_fd(DcompWindow* win, short* out_events);
-// Milliseconds until the portal's next D-Bus timeout (a reply's deadline) is due, or -1 for none.
+// Milliseconds until the portal's next D-Bus timeout (a reply's deadline) or colour-read retry is due, or -1 for none.
 int wl_portal_timeout_ms(DcompWindow* win);
 // Reads and writes what the connection can without blocking, runs due timeouts and dispatches; emits THEME_CHANGED.
 void wl_portal_dispatch(DcompWindow* win);

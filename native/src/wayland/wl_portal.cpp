@@ -14,6 +14,9 @@ namespace {
 
 constexpr uint32_t kDefaultLinuxDoubleClickMs = 400u;
 constexpr uint32_t kDefaultLinuxDragThresholdDp = 8u;
+// A colour read that got no reply (NoReply: its deadline passed, or the portal left the bus without answering) is
+// sent again once, this long after.
+constexpr uint64_t kColorReadRetryDelayMs = 2000u;
 
 std::atomic<int32_t> g_cached_theme{DCOMP_SYSTEM_THEME_UNKNOWN};
 std::atomic<uint32_t> g_cached_double_click_ms{kDefaultLinuxDoubleClickMs};
@@ -102,6 +105,13 @@ struct WlPortalMonitor {
     // a new read, so a burst of changes costs two reads and an older answer never lands after a newer one.
     bool color_read_in_flight{false};
     bool color_read_stale{false};
+    // The read in flight is the retry of one that got no reply: it isn't retried again.
+    bool color_read_is_retry{false};
+    // When the retry of a read that got no reply is due (wl_now_ms), or 0 for none. A change clears it: it reads at
+    // once instead.
+    uint64_t color_retry_due_ms{0};
+    // Each read's reply deadline (DBUS_TIMEOUT_USE_DEFAULT, 25 s, unless COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS says).
+    int reply_timeout_ms{DBUS_TIMEOUT_USE_DEFAULT};
     std::vector<WlPortalPending*> pending_calls;
     // The connection's timeouts (reply deadlines), run by the window's wait loop: libdbus fires none on its own.
     std::vector<WlPortalTimeout> timeouts;
@@ -131,6 +141,7 @@ static void portal_toggle_timeout(DBusTimeout* timeout, void* data) {
 }
 
 static void request_color_scheme(WlPortalMonitor* mon);
+static void send_color_read(WlPortalMonitor* mon, bool retry);
 
 static void apply_portal_setting(WlPortalMonitor* mon, PortalQueryKind kind, int64_t val) {
     if (!mon) return;
@@ -166,11 +177,15 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
     WlPortalMonitor* mon = req->monitor;
 
     DBusMessage* reply = dbus_pending_call_steal_reply(pending);
+    const bool color = req->kind == PortalQueryKind::ColorScheme && mon;
     bool stale = false;
-    if (req->kind == PortalQueryKind::ColorScheme && mon) {
+    bool was_retry = false;
+    if (color) {
         mon->color_read_in_flight = false;
         stale = mon->color_read_stale;
         mon->color_read_stale = false;
+        was_retry = mon->color_read_is_retry;
+        mon->color_read_is_retry = false;
     }
     if (reply) {
         if (!stale && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
@@ -179,6 +194,11 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
             if (dbus_message_iter_init(reply, &iter) && extract_int_from_variant_iter(&iter, val)) {
                 apply_portal_setting(mon, req->kind, val);
             }
+        } else if (color && !stale && !was_retry && dbus_message_is_error(reply, DBUS_ERROR_NO_REPLY)) {
+            // No answer (the reply's deadline passed, or the portal left the bus without one) says nothing about
+            // the scheme, and the portal may not signal again: read once more, after a pause. Any other error is
+            // the portal's answer (no such setting, no such method) and asking again won't change it.
+            mon->color_retry_due_ms = wl_now_ms() + kColorReadRetryDelayMs;
         }
         dbus_message_unref(reply);
     }
@@ -195,13 +215,20 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
 
 static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind);
 
+static void send_color_read(WlPortalMonitor* mon, bool retry) {
+    mon->color_read_is_retry = retry;
+    mon->color_read_in_flight =
+        send_async_portal_read(mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme);
+}
+
 static void request_color_scheme(WlPortalMonitor* mon) {
+    // A change supersedes a retry still waiting for its time: the read it asks for answers both.
+    mon->color_retry_due_ms = 0;
     if (mon->color_read_in_flight) {
         mon->color_read_stale = true;
         return;
     }
-    mon->color_read_in_flight =
-        send_async_portal_read(mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme);
+    send_color_read(mon, false);
 }
 
 static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg, void* user_data) {
@@ -266,7 +293,7 @@ static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const c
     dbus_message_append_args(msg, DBUS_TYPE_STRING, &ns, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID);
 
     DBusPendingCall* pending = nullptr;
-    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, DBUS_TIMEOUT_USE_DEFAULT) || !pending) {
+    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, mon->reply_timeout_ms) || !pending) {
         dbus_message_unref(msg);
         return false;
     }
@@ -313,6 +340,11 @@ void wl_portal_init(DcompWindow* win) {
     }
     mon->owner = win;
     mon->conn = conn;
+    // For the harness's portal check (L3-5): a short reply deadline, so a read's expiry is quick to reach.
+    if (const char* v = std::getenv("COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS"); v && *v) {
+        const long ms = std::strtol(v, nullptr, 10);
+        if (ms > 0) mon->reply_timeout_ms = static_cast<int>(std::min(ms, 600000L));
+    }
 
     if (!dbus_connection_add_filter(conn, portal_message_filter, mon, nullptr)) {
         dbus_connection_close(conn);
@@ -396,11 +428,14 @@ int wl_portal_timeout_ms(DcompWindow* win) {
     if (!win || !win->portal) return -1;
     const uint64_t now = wl_now_ms();
     int64_t next = -1;
-    for (const WlPortalTimeout& t : win->portal->timeouts) {
-        if (!dbus_timeout_get_enabled(t.timeout)) continue;
-        const int64_t left = t.due_ms > now ? static_cast<int64_t>(t.due_ms - now) : 0;
+    auto consider = [&](uint64_t due_ms) {
+        const int64_t left = due_ms > now ? static_cast<int64_t>(due_ms - now) : 0;
         if (next < 0 || left < next) next = left;
+    };
+    for (const WlPortalTimeout& t : win->portal->timeouts) {
+        if (dbus_timeout_get_enabled(t.timeout)) consider(t.due_ms);
     }
+    if (win->portal->color_retry_due_ms != 0) consider(win->portal->color_retry_due_ms);
     return static_cast<int>(std::min<int64_t>(next, 60000));
 }
 
@@ -430,6 +465,12 @@ void wl_portal_dispatch(DcompWindow* win) {
         dbus_timeout_handle(timeout);
     }
     while (dbus_connection_dispatch(mon->conn) == DBUS_DISPATCH_DATA_REMAINS) {}
+
+    // A colour read that got no reply is sent once more when its pause is over, unless a change has read since.
+    if (mon->color_retry_due_ms != 0 && mon->color_retry_due_ms <= wl_now_ms()) {
+        mon->color_retry_due_ms = 0;
+        if (!mon->color_read_in_flight) send_color_read(mon, true);
+    }
 
     const bool should_notify = mon->dirty_notify;
     const bool dead = mon->disconnected || !dbus_connection_get_is_connected(mon->conn);

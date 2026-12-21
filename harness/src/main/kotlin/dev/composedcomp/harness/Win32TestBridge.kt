@@ -386,6 +386,37 @@ internal object Win32TestBridge {
     fun isZoomed(hwnd: Long): Boolean = (mhIsZoomed.invokeExact(hwnd) as Int) != 0
     fun isWindowVisible(hwnd: Long): Boolean = (mhIsWindowVisible.invokeExact(hwnd) as Int) != 0
 
+    // COM calls through an object's vtable (the function's address is the handle's first argument).
+    private val mhComUlong = linker.downcallHandle(FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG))
+    private val mhComHrOut = linker.downcallHandle(
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)
+    )
+
+    private fun comMethod(obj: Long, index: Int): MemorySegment {
+        val vtable = MemorySegment.ofAddress(obj).reinterpret(ValueLayout.ADDRESS.byteSize()).get(ValueLayout.ADDRESS, 0L)
+        return vtable.reinterpret(ValueLayout.ADDRESS.byteSize() * (index + 1)).getAtIndex(ValueLayout.ADDRESS, index.toLong())
+    }
+
+    /** IUnknown::AddRef on a COM object the caller keeps alive; returns the new count. */
+    fun comAddRef(obj: Long): Int = mhComUlong.invokeExact(comMethod(obj, 1), obj) as Int
+
+    /** IUnknown::Release; returns the new count. */
+    fun comRelease(obj: Long): Int = mhComUlong.invokeExact(comMethod(obj, 2), obj) as Int
+
+    /** The references to a COM object the caller holds one of. */
+    fun comRefCount(obj: Long): Int {
+        comAddRef(obj)
+        return comRelease(obj)
+    }
+
+    /** IDXGISwapChain1::GetDesc1's buffer size (vtable slot 18). */
+    fun swapChainSize(swapChain: Long): Pair<Int, Int> = Arena.ofConfined().use { arena ->
+        val desc = arena.allocate(48L, 4L)
+        val hr = mhComHrOut.invokeExact(comMethod(swapChain, 18), swapChain, desc) as Int
+        check(hr == 0) { "IDXGISwapChain1::GetDesc1 failed: 0x${Integer.toHexString(hr)}" }
+        desc.get(ValueLayout.JAVA_INT, 0L) to desc.get(ValueLayout.JAVA_INT, 4L)
+    }
+
     fun immHasContext(hwnd: Long): Boolean {
         val himc = mhImmGetContext.invokeExact(hwnd) as Long
         if (himc != 0L) {

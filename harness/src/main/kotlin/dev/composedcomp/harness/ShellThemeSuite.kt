@@ -24,6 +24,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Duration
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -34,6 +35,8 @@ private const val PERSONALIZE = """$THEMES\Personalize"""
 private const val SHELL_VALUE = "SystemUsesLightTheme"
 private const val APPS_VALUE = "AppsUseLightTheme"
 private const val UNSET = "unset"
+// In the journal while settings_windows_mode.ps1 may have a Settings running: "<pid>\t<start time>", or "unknown".
+private const val SETTINGS_PROCESS = "settings-process"
 private const val WM_SETTINGCHANGE = 0x001A
 private const val LIGHT_SCHEME = "BreezeLight"
 private const val DARK_SCHEME = "BreezeDark"
@@ -211,7 +214,8 @@ internal fun runShellThemeSettingsSuite() = ShellThemeLock.hold {
 
 /** Runs the UI Automation script that sets Settings' "Choose your default Windows mode" to [mode]; its output. */
 private fun setWindowsModeInSettings(script: Path, mode: String): String {
-    val r = runCommand(listOf("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-Mode", mode), timeoutSeconds = 90L)
+    val marker = ShellThemeJournal.dir.resolve(SETTINGS_PROCESS).toString()
+    val r = runCommand(listOf("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-Mode", mode, "-Marker", marker), timeoutSeconds = 90L)
     check(r.exitCode == 0) { "settings_windows_mode.ps1 -Mode $mode failed (exit ${r.exitCode}):\n${r.output}" }
     return r.output
 }
@@ -412,12 +416,41 @@ private fun parseShellValue(saved: String): RegistryValue? = if (saved == UNSET)
  * holds ([SettingsSideEffects]), then deletes the journal.
  */
 private fun putBackShellValue(original: RegistryValue?) {
-    // The whole journal is read and checked before anything is put back.
+    // Nothing is put back while the Settings a run drove may still write, and the whole journal is read and checked
+    // first.
+    checkSettingsGone()
     val sideEffects = SettingsSideEffects.decode()
     if (Win32Registry.read(PERSONALIZE, SHELL_VALUE) != original) Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
     sideEffects?.let(SettingsSideEffects::restore)
     ShellThemeJournal.delete()
     println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}, as it was")
+}
+
+/**
+ * Fails, keeping the journal, while the Settings that settings_windows_mode.ps1 recorded in it ([SETTINGS_PROCESS]) may
+ * still run: the same process (its ID and start time), or for "unknown" any Settings. The script removes the record
+ * once its Settings has ended.
+ */
+private fun checkSettingsGone() {
+    val record = ShellThemeJournal.read(SETTINGS_PROCESS)?.decodeToString()?.trim() ?: return
+    val kept = "the journal at ${ShellThemeJournal.dir} is kept; run shelltheme-restore once it has ended"
+    val live = if (record == "unknown") {
+        ProcessHandle.allProcesses().filter { p ->
+            p.info().command().map { it.substringAfterLast('\\').equals("SystemSettings.exe", ignoreCase = true) }.orElse(false)
+        }.toList()
+    } else {
+        val f = record.split('\t')
+        val pid = f.getOrNull(0)?.toLongOrNull()
+        val start = f.getOrNull(1)?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        check(f.size == 2 && pid != null && start != null) { "[shelltheme] the journal's $SETTINGS_PROCESS '$record' isn't a process: $kept" }
+        // A process whose start time can't be read counts as the same one.
+        listOfNotNull(ProcessHandle.of(pid).orElse(null)?.takeIf { p ->
+            p.isAlive && p.info().startInstant().map { Duration.between(it, start).abs() < Duration.ofSeconds(2) }.orElse(true)
+        })
+    }
+    check(live.isEmpty()) {
+        "[shelltheme] the Settings a run drove ($record) is still running (pid ${live.joinToString { it.pid().toString() }}), and may write what the journal would put back: nothing was put back, $kept"
+    }
 }
 
 /** What Windows sends every top-level window as the colour settings change. */

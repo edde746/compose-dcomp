@@ -235,12 +235,9 @@ private fun colorSchemes(): ColorSchemes {
 
 /** Runs plasma-apply-colorscheme with [arg] (no display connection: it writes kdeglobals and notifies over D-Bus). */
 private fun plasmaApplyColorScheme(arg: String): String {
-    val pb = ProcessBuilder("plasma-apply-colorscheme", arg).redirectErrorStream(true)
-    pb.environment()["QT_QPA_PLATFORM"] = "offscreen"
-    val process = pb.start()
-    val out = process.inputStream.bufferedReader().readText()
-    check(process.waitFor(30L, TimeUnit.SECONDS) && process.exitValue() == 0) { "plasma-apply-colorscheme $arg failed: $out" }
-    return out
+    val r = runCommand(listOf("plasma-apply-colorscheme", arg), timeoutSeconds = 30L, environment = mapOf("QT_QPA_PLATFORM" to "offscreen"))
+    check(r.exitCode == 0) { "plasma-apply-colorscheme $arg failed (exit ${r.exitCode}): ${r.output}" }
+    return r.output
 }
 
 private fun kdeglobalsPath(): Path =

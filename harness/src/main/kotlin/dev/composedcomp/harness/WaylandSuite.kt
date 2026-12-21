@@ -182,6 +182,7 @@ internal fun runWaylandSuite() {
     runL3WaylandRegressions()
     runL3PlezyFeaturesVerification()
     runL3IconSizes()
+    runL3Portal()
 }
 
 @OptIn(UnsafeNativeHandleApi::class)

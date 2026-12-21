@@ -176,7 +176,7 @@ static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg
                             std::strcmp(key, "color-scheme") == 0) {
                             // xdg-desktop-portal passes on every Settings backend's signal (Plasma's portals.conf:
                             // Settings=kde;gtk), so a switch to light can end with the gtk backend's 0 (GNOME's
-                            // "default") after KDE's 2. ReadOne answers in the backends' preference order.
+                            // "default") after KDE's 2. Read answers in the backends' preference order.
                             send_async_portal_read(
                                 mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme
                             );
@@ -199,13 +199,15 @@ static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
+// Sends Settings.Read, which every version of the portal has (version 1, e.g. xdg-desktop-portal 1.14, has no
+// ReadOne); its value comes wrapped in one more variant, which extract_int_from_variant_iter unwraps.
 static void send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind) {
     if (!mon || !mon->conn) return;
     DBusMessage* msg = dbus_message_new_method_call(
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings",
-        "ReadOne"
+        "Read"
     );
     if (!msg) return;
     dbus_message_append_args(msg, DBUS_TYPE_STRING, &ns, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID);

@@ -187,6 +187,11 @@ elseif(UNIX AND NOT APPLE)
     target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(wl_keymap_test PRIVATE PkgConfig::WAYLAND_DEPS)
     add_test(NAME wl_keymap_test COMMAND wl_keymap_test)
+
+    # The harness's stand-in for a version-1 Settings portal (WaylandSuite L3-5); not part of the library.
+    add_executable(wl_fake_portal tests/wl_fake_portal.cpp)
+    target_compile_options(wl_fake_portal PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wl_fake_portal PRIVATE PkgConfig::WAYLAND_DEPS)
 else()
     message(FATAL_ERROR "Unsupported platform: compose-dcomp native host targets Windows and Linux (Wayland).")
 endif()

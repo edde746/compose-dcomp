@@ -66,6 +66,7 @@ import kotlin.math.roundToInt
  * - `all`: runs `m1`, `m2`, and `m3` sequentially.
  * - `linux`: the Linux Wayland suite (L1–L3).
  * - `wayland-icon-probe`: internal subprocess target for the Wayland suite's icon-size check (L3-4).
+ * - `wayland-portal-probe`: internal subprocess target for the Wayland suite's Settings portal check (L3-5).
  * - `shelltheme`: (Windows and KDE Plasma, opt-in, not in `all`: it changes the account's colour setting for a moment;
  *   run it on a test machine or account) `shellTheme` and `systemTheme` follow a live change of the desktop's colour
  *   preference ([runShellThemeSuite]).
@@ -82,6 +83,7 @@ fun main(args: Array<String>) {
         "m3" -> runMilestone3Suite()
         "m3-interactive-only" -> runM3DesktopFeaturesHardening()
         "wayland-icon-probe" -> runWaylandIconProbe()
+        "wayland-portal-probe" -> runWaylandPortalProbe()
         "shelltheme" -> runShellThemeSuite()
         "shelltheme-restore" -> runShellThemeRestore()
         "all" -> {

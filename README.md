@@ -56,6 +56,27 @@ fun main() {
 - **Linux runtime libraries:** `libdcomp_host.so` links `libwayland-client`, `libwayland-egl`, `libwayland-cursor`, `libxkbcommon`, `libEGL`, `libGLESv2`, and **`libdbus-1.so.3`** (zero X11/GLX/XCB). `libdbus-1.so.3` is required at runtime to load the native host library; if no D-Bus session bus or XDG Desktop Portal is running, appearance and double-click settings fall back gracefully.
 - **Window chrome:** Native title bars on Windows and SSD Wayland compositors (KDE, Sway, Hyprland); automatic Compose client-side frame (move, resize, window menu) on CSD-only compositors like GNOME/Mutter, or opt-out via `autoClientSideDecorations = false`.
 - **CJK & IME input:** Native inline composition and candidate window positioning on Windows (`IMM32`) and Linux Wayland (`zwp_text_input_v3` for fcitx5/IBus) for both `BasicTextField(TextFieldState)` and legacy `TextField`.
+- **Native ABI:** the host jar checks its native library's ABI version on load (ABI 5 since 0.4.0). Use the jar's bundled library, or one from the same release with `-Dcompose.dcomp.native.path`: an older one fails to load with `ABI mismatch: expected 5, got 4`.
+
+### Window icons and the shell's colour scheme
+
+Since 0.4.0 a window's small and big icons can be set apart, and `shellTheme` reports the scheme of the shell they're shown on, apart from the apps' `systemTheme`:
+
+```kotlin
+// In runDirectCompositionWindow's content. iconBgra(side, dark) is the app's own: side × side straight-alpha BGRA.
+val darkShell = state.shellTheme == WindowSystemTheme.Dark // Windows: SystemUsesLightTheme (taskbar, Start)
+val darkApps = state.systemTheme == WindowSystemTheme.Dark // Windows: AppsUseLightTheme; isSystemInDarkTheme() follows it
+LaunchedEffect(darkShell, darkApps, state.dpiScale) {
+    val small = (16 * state.dpiScale).roundToInt() // SM_CXSMICON
+    val big = (32 * state.dpiScale).roundToInt() // SM_CXICON
+    state.setIconBgra(iconBgra(small, darkApps), small, small, WindowIconSize.Small) // the title bar
+    state.setIconBgra(iconBgra(big, darkShell), big, big, WindowIconSize.Big) // the taskbar button and Alt+Tab
+}
+```
+
+- The three-argument `setIconBgra(pixels, width, height)` sets both icons from one image (`WindowIconSize.Both`), as before. An untyped callable reference to it is now ambiguous; give it its type: `val setter: (ByteArray, Int, Int) -> Unit = state::setIconBgra`.
+- **Windows** sets the window's `ICON_SMALL` and `ICON_BIG` slots; the shell decides where each shows and scales it, so give each the size of its metric at the window's DPI.
+- **Linux:** `shellTheme` is the portal's colour scheme, as `systemTheme` is. A Wayland toplevel has one icon, set through `xdg_toplevel_icon_v1` where the compositor offers it (KDE Plasma does): `Small` leaves it alone, `Big` and `Both` replace it, and a non-square image is centred in a transparent square.
 
 ## Benchmarks
 
@@ -102,7 +123,11 @@ pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
 env -u DISPLAY ./gradlew :sample:run
 ```
 
+`:host:nativeSmokeTest` (after building the native library) loads the host jar's bundled library without a window, checks its ABI-5 exports, and checks that 0.3.0's ABI-4 library fails with the version mismatch.
+
 Run the automated verification harnesses with `scripts/run_harness_suite.ps1 -Suite all` (Windows) or `./scripts/run_harness_linux.sh linux` (Linux Wayland).
+
+The opt-in `shelltheme` suite (`scripts/run_harness_suite.ps1 -Suite shelltheme`, or `./scripts/run_harness_linux.sh shelltheme` on KDE Plasma) checks that `shellTheme` and `systemTheme` follow a live change of the desktop's colour preference. **It changes that preference for a moment** (Windows: `SystemUsesLightTheme`; Plasma: the colour scheme), so run it on a test machine or account. It saves the original under `%LOCALAPPDATA%\compose-dcomp` (Linux: `$XDG_STATE_HOME/compose-dcomp`) before changing it and puts it back exactly; after a killed run, the script's `shelltheme-restore` step or the next `shelltheme` run puts it back. On Windows it refuses to run while `SystemUsesLightTheme` is anything but a `REG_DWORD` or unset.
 
 ## Repository Layout
 

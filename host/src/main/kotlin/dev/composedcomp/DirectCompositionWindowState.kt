@@ -19,9 +19,13 @@ public enum class WindowSystemTheme {
 }
 
 /**
- * Which of a window's icons [DirectCompositionWindowState.setIconBgra] replaces. Windows keeps two per window: the
- * [Small] one in the title bar (`ICON_SMALL`, at `SM_CXSMICON`) and the [Big] one on the taskbar button and in Alt+Tab
- * (`ICON_BIG`, at `SM_CXICON`). A Wayland toplevel has one icon: [Small] leaves it as it is, [Big] and [Both] replace it.
+ * Which of a window's icons [DirectCompositionWindowState.setIconBgra] replaces.
+ *
+ * - Windows: the window's two icon slots. [Small] is `ICON_SMALL`, which the title bar shows (`SM_CXSMICON`, 16 px at
+ *   100 %); [Big] is `ICON_BIG`, which the taskbar button and Alt+Tab show (`SM_CXICON`, 32 px at 100 %); [Both] sets
+ *   the two from one image. Which slot the shell shows where, and how it scales it, is the shell's choice.
+ * - Wayland: a toplevel has one icon, set through `xdg_toplevel_icon_v1` when the compositor offers it (otherwise the
+ *   call changes nothing). [Small] leaves it as it is; [Big] and [Both] replace it.
  */
 public enum class WindowIconSize {
     Both,
@@ -216,7 +220,8 @@ public class DirectCompositionWindowState(
     /**
      * The OS shell's own colour scheme, tracked live as [systemTheme] is: on Windows the taskbar's and Start's
      * (`SystemUsesLightTheme`), which the user can set apart from the apps' ([systemTheme], `AppsUseLightTheme`), and
-     * which an icon on the taskbar is seen against; on Linux the same as [systemTheme].
+     * which an icon on the taskbar is seen against; on Linux the same as [systemTheme]. Compose's
+     * `isSystemInDarkTheme()` follows [systemTheme]; this one is for what the shell shows, such as the window's icons.
      */
     public val shellTheme: WindowSystemTheme
         get() = shellThemeState
@@ -259,15 +264,24 @@ public class DirectCompositionWindowState(
         onMinMaxSizeChanged?.invoke(minWidthPx, minHeightPx, maxWidthPx, maxHeightPx)
     }
 
-    /** Sets both of the window's icons ([WindowIconSize.Both]) to [bgraPixels]. */
+    /**
+     * Sets both of the window's icons ([WindowIconSize.Both]) to [bgraPixels], as the sized overload does.
+     *
+     * With the sized overload beside it, an untyped callable reference (`val setter = state::setIconBgra`) is
+     * ambiguous; give it the function type it needs: `val setter: (ByteArray, Int, Int) -> Unit = state::setIconBgra`.
+     */
     public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int) {
         setIconBgra(bgraPixels, width, height, WindowIconSize.Both)
     }
 
     /**
-     * Sets the window's [size] icon ([WindowIconSize]) to [bgraPixels], `width × height` straight-alpha BGRA. The image
-     * is shown as given: pick the size the OS shows it at (on Windows `SM_CXSMICON` or `SM_CXICON` at the window's DPI,
-     * 16 or 32 at 100 %) and set it again when [dpiScale] changes.
+     * Sets the window's [size] icon ([WindowIconSize]) to [bgraPixels], `width × height` straight-alpha BGRA.
+     *
+     * The image is handed over at its own size, which the shell scales to whatever size it shows the icon at: on
+     * Windows, give each slot an image of its metric at the window's DPI (`SM_CXSMICON` for [WindowIconSize.Small],
+     * `SM_CXICON` for [WindowIconSize.Big]; 16 and 32 px at 100 %) and set it again when [dpiScale] changes. On Wayland
+     * a non-square image is centred in a transparent square, as `xdg_toplevel_icon_v1` takes square buffers only, and
+     * the call changes nothing on a compositor without that protocol.
      */
     public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int, size: WindowIconSize) {
         require(width in 1..MAX_ICON_DIMENSION && height in 1..MAX_ICON_DIMENSION) {

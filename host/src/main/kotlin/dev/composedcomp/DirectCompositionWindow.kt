@@ -19,9 +19,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
-import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
-import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isAltPressed
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isMetaPressed
@@ -40,7 +38,6 @@ import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.scene.ComposeScene
-import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.createFontFamilyResolver
 import androidx.compose.ui.text.input.PlatformTextInputService
@@ -57,6 +54,7 @@ import dev.composedcomp.internal.NativeImeBackend
 import dev.composedcomp.internal.NativeImeController
 import dev.composedcomp.internal.NativeImeStateData
 import dev.composedcomp.internal.NativePlacement
+import dev.composedcomp.internal.ScenePointers
 import dev.composedcomp.internal.SkikoD3D12SurfaceHost
 import dev.composedcomp.internal.UiWindowMutationQueue
 import dev.composedcomp.internal.Win32InputTranslator
@@ -460,7 +458,7 @@ public fun runDirectCompositionWindow(
     var debugErrors = 0
     var liveObjects = 0
     val frameTimestamps = if (recordFrameTimestamps) ArrayList<Long>(2048) else null
-    val activeTouchPointers = LinkedHashMap<Int, ComposeScenePointer>()
+    val scenePointers = ScenePointers()
 
     val trackedPlanes = CopyOnWriteArrayList<NativeCompositionPlane>()
     val trackedSynths = CopyOnWriteArrayList<SyntheticUnderlaySurface>()
@@ -1083,7 +1081,7 @@ public fun runDirectCompositionWindow(
                             dirtyCompose.set(true)
                         }
                         if (!focused) {
-                            activeTouchPointers.clear()
+                            scenePointers.forgetTouches()
                             composeScene.cancelPointerInput()
                         }
                     }
@@ -1133,34 +1131,15 @@ public fun runDirectCompositionWindow(
                         windowInfo.keyboardModifiers = mods
                         if (!mouseEntered) {
                             mouseEntered = true
-                            composeScene.sendPointerEvent(
-                                eventType = PointerEventType.Enter,
-                                position = pos,
-                                timeMillis = ev.timestampMs,
-                                type = PointerType.Mouse,
-                                buttons = btns,
-                                keyboardModifiers = mods,
-                            )
+                            scenePointers.sendMouse(composeScene, PointerEventType.Enter, pos, btns, mods, ev.timestampMs)
                         }
-                        composeScene.sendPointerEvent(
-                            eventType = PointerEventType.Move,
-                            position = pos,
-                            timeMillis = ev.timestampMs,
-                            type = PointerType.Mouse,
-                            buttons = btns,
-                            keyboardModifiers = mods,
-                        )
+                        scenePointers.sendMouse(composeScene, PointerEventType.Move, pos, btns, mods, ev.timestampMs)
                     }
                     DcompAbi.EVENT_MOUSE_LEAVE -> {
                         mouseEntered = false
                         val mods = Win32InputTranslator.toModifiers(ev.modifiers)
-                        composeScene.sendPointerEvent(
-                            eventType = PointerEventType.Exit,
-                            position = lastMousePos,
-                            timeMillis = ev.timestampMs,
-                            type = PointerType.Mouse,
-                            buttons = PointerButtons(),
-                            keyboardModifiers = mods,
+                        scenePointers.sendMouse(
+                            composeScene, PointerEventType.Exit, lastMousePos, PointerButtons(), mods, ev.timestampMs,
                         )
                     }
                     DcompAbi.EVENT_MOUSE_BUTTON -> {
@@ -1171,13 +1150,13 @@ public fun runDirectCompositionWindow(
                         val mods = Win32InputTranslator.toModifiers(ev.modifiers)
                         val btns = Win32InputTranslator.toPointerButtons(ev.buttonsMask)
                         windowInfo.keyboardModifiers = mods
-                        composeScene.sendPointerEvent(
+                        scenePointers.sendMouse(
+                            composeScene,
                             eventType = if (down) PointerEventType.Press else PointerEventType.Release,
                             position = pos,
-                            timeMillis = ev.timestampMs,
-                            type = PointerType.Mouse,
                             buttons = btns,
                             keyboardModifiers = mods,
+                            timeMillis = ev.timestampMs,
                             button = btn,
                         )
                     }
@@ -1194,14 +1173,14 @@ public fun runDirectCompositionWindow(
                             Offset(ev.f2, ev.f3)
                         }
                         windowInfo.keyboardModifiers = mods
-                        composeScene.sendPointerEvent(
+                        scenePointers.sendMouse(
+                            composeScene,
                             eventType = PointerEventType.Scroll,
                             position = pos,
-                            scrollDelta = scrollDelta,
-                            timeMillis = ev.timestampMs,
-                            type = PointerType.Mouse,
                             buttons = btns,
                             keyboardModifiers = mods,
+                            timeMillis = ev.timestampMs,
+                            scrollDelta = scrollDelta,
                         )
                     }
                     DcompAbi.EVENT_KEY -> {
@@ -1240,49 +1219,15 @@ public fun runDirectCompositionWindow(
                     }
                     DcompAbi.EVENT_POINTER_TOUCH -> {
                         platformContext.inputModeManager.requestInputMode(InputMode.Touch)
-                        val rawId = ev.i0
-                        val pid = PointerId(rawId.toUInt().toLong())
-                        val pos = Offset(ev.f0, ev.f1)
-                        val phase = ev.i1 // 1=down, 2=move, 3=up, 4=cancel
                         val mods = Win32InputTranslator.toModifiers(ev.modifiers)
                         windowInfo.keyboardModifiers = mods
-
-                        if (phase == 4) {
-                            activeTouchPointers.remove(rawId)
-                            composeScene.cancelPointerInput()
-                        } else {
-                            val pressed = (phase != 3)
-                            val ptr = ComposeScenePointer(
-                                id = pid,
-                                position = pos,
-                                pressed = pressed,
-                                type = PointerType.Touch,
-                                pressure = ev.f2,
-                            )
-                            activeTouchPointers[rawId] = ptr
-                            val etype = when (phase) {
-                                1 -> PointerEventType.Press
-                                3 -> PointerEventType.Release
-                                else -> PointerEventType.Move
-                            }
-                            // Pass ALL active touch contacts so Compose multi-touch gestures work cleanly
-                            composeScene.sendPointerEvent(
-                                eventType = etype,
-                                pointers = activeTouchPointers.values.toList(),
-                                timeMillis = ev.timestampMs,
-                                keyboardModifiers = mods,
-                            )
-                            if (phase == 3) {
-                                activeTouchPointers.remove(rawId)
-                            }
-                        }
+                        // ev.i1 phase: 1=down, 2=move, 3=up, 4=cancel
+                        scenePointers.sendTouch(
+                            composeScene, ev.i0, ev.i1, Offset(ev.f0, ev.f1), ev.f2, mods, ev.timestampMs,
+                        )
                     }
                     DcompAbi.EVENT_POINTER_CANCEL -> {
-                        if ((ev.flags and 0x1) != 0) {
-                            activeTouchPointers.remove(ev.i0)
-                        } else {
-                            activeTouchPointers.clear()
-                        }
+                        scenePointers.forgetTouches(if ((ev.flags and 0x1) != 0) ev.i0 else null)
                         composeScene.cancelPointerInput()
                     }
                     DcompAbi.EVENT_ENTER_SIZE_MOVE -> {

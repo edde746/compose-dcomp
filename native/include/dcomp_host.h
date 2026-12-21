@@ -123,9 +123,13 @@ typedef enum DcompSystemTheme {
     DCOMP_SYSTEM_THEME_DARK    = 2,
 } DcompSystemTheme;
 
-// Which of a window's icons dcomp_window_set_icon_bgra_sized replaces. Windows keeps two per window: the small icon
-// (ICON_SMALL: the title bar, at SM_CXSMICON) and the big one (ICON_BIG: the taskbar button and Alt+Tab, at SM_CXICON).
-// Wayland has one icon per toplevel: SMALL is ignored there, BIG and BOTH replace it.
+// Which of a window's icons dcomp_window_set_icon_bgra_sized replaces.
+// Windows: the HWND's two icon slots, WM_SETICON's ICON_SMALL (shown in the title bar; SM_CXSMICON, 16 px at 100 %)
+// and ICON_BIG (the taskbar button and Alt+Tab; SM_CXICON, 32 px at 100 %). The image is used at its own size: the shell
+// decides where each slot shows and scales it to the size it needs. BOTH sets the two slots from one image.
+// Wayland: a toplevel has one icon, set through xdg_toplevel_icon_v1 when the compositor offers
+// xdg_toplevel_icon_manager_v1 (otherwise every call succeeds and changes nothing): SMALL leaves it alone, BIG and BOTH
+// replace it. A non-square image is centred in a transparent square buffer, as the protocol takes square buffers only.
 typedef enum DcompIconSize {
     DCOMP_ICON_SIZE_BOTH  = 0,
     DCOMP_ICON_SIZE_SMALL = 1,
@@ -161,6 +165,8 @@ typedef enum DcompEventType {
     DCOMP_EVENT_DPI_CHANGED        = 3,
     DCOMP_EVENT_FOCUS_CHANGED      = 4,
     DCOMP_EVENT_STATE_CHANGED      = 5,
+    // The colour schemes or the double-click settings changed. i0: the apps' theme (dcomp_get_system_theme),
+    // i1: the shell's theme (dcomp_get_shell_theme), both DcompSystemTheme; on Wayland the two are equal.
     DCOMP_EVENT_THEME_CHANGED      = 6,
     DCOMP_EVENT_DECORATION_CHANGED = 7,
     DCOMP_EVENT_MOUSE_MOVE         = 10,
@@ -188,8 +194,8 @@ typedef struct DcompEvent {
     uint32_t type;          // offset 0  (DcompEventType)
     uint32_t modifiers;     // offset 4  (DCOMP_MOD_*)
     uint32_t buttons_mask;  // offset 8  (DCOMP_BTN_*)
-    int32_t  i0;            // offset 12 (width / button / vk / focused / placement / pointer_id)
-    int32_t  i1;            // offset 16 (height / down / scancode / touch_phase[1=down,2=move,3=up,4=cancel] / scroll_lines)
+    int32_t  i0;            // offset 12 (width / button / vk / focused / placement / pointer_id / apps' theme)
+    int32_t  i1;            // offset 16 (height / down / scancode / touch_phase[1=down,2=move,3=up,4=cancel] / scroll_lines / shell's theme)
     int32_t  i2;            // offset 20 (key_location / codepoint / dpi_x)
     int32_t  i3;            // offset 24 (is_down / dpi_y)
     uint32_t flags;         // offset 28 (key: bit0=repeat, bit1=extended; cancel: bit0=touch, bit1=mouse)

@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DCOMP_HOST_ABI_VERSION 4u
+#define DCOMP_HOST_ABI_VERSION 5u
 
 // Global init flags
 #define DCOMP_INIT_FLAG_DEBUG_LAYER 0x00000001u
@@ -122,6 +122,15 @@ typedef enum DcompSystemTheme {
     DCOMP_SYSTEM_THEME_LIGHT   = 1,
     DCOMP_SYSTEM_THEME_DARK    = 2,
 } DcompSystemTheme;
+
+// Which of a window's icons dcomp_window_set_icon_bgra_sized replaces. Windows keeps two per window: the small icon
+// (ICON_SMALL: the title bar, at SM_CXSMICON) and the big one (ICON_BIG: the taskbar button and Alt+Tab, at SM_CXICON).
+// Wayland has one icon per toplevel: SMALL is ignored there, BIG and BOTH replace it.
+typedef enum DcompIconSize {
+    DCOMP_ICON_SIZE_BOTH  = 0,
+    DCOMP_ICON_SIZE_SMALL = 1,
+    DCOMP_ICON_SIZE_BIG   = 2,
+} DcompIconSize;
 
 typedef enum DcompImeContentPurpose {
     DCOMP_IME_PURPOSE_NORMAL   = 0,
@@ -363,6 +372,8 @@ DCOMP_API void        dcomp_window_set_always_on_top(DcompWindow* win, int32_t e
 DCOMP_API void        dcomp_window_set_min_max_size(DcompWindow* win, uint32_t min_w, uint32_t min_h, uint32_t max_w, uint32_t max_h);
 DCOMP_API void        dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled);
 DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t* bgra_pixels, uint32_t width, uint32_t height);
+// [size] is a DcompIconSize; dcomp_window_set_icon_bgra is this with DCOMP_ICON_SIZE_BOTH.
+DCOMP_API DcompResult dcomp_window_set_icon_bgra_sized(DcompWindow* win, int32_t size, const uint8_t* bgra_pixels, uint32_t width, uint32_t height);
 DCOMP_API DcompResult dcomp_window_get_placement(DcompWindow* win, DcompWindowPlacement* out_placement);
 DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWindowPlacement* placement);
 DCOMP_API DcompResult dcomp_window_set_bounds_px(DcompWindow* win, int32_t x, int32_t y, uint32_t width_px, uint32_t height_px);
@@ -382,6 +393,10 @@ DCOMP_API void        dcomp_window_begin_move(DcompWindow* win);
 DCOMP_API void        dcomp_window_begin_resize(DcompWindow* win, int32_t edge);
 DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px);
 DCOMP_API int32_t     dcomp_get_system_theme(void);
+// The OS shell's own colour scheme (DcompSystemTheme): on Windows the taskbar's and Start's (Personalize's
+// SystemUsesLightTheme), which can differ from the apps' (AppsUseLightTheme, dcomp_get_system_theme); on Linux the same
+// as dcomp_get_system_theme. DCOMP_EVENT_THEME_CHANGED carries it in i1.
+DCOMP_API int32_t     dcomp_get_shell_theme(void);
 DCOMP_API uint32_t    dcomp_get_double_click_time_ms(void);
 DCOMP_API void        dcomp_window_get_double_click_size_px(DcompWindow* win, uint32_t* out_w_px, uint32_t* out_h_px);
 

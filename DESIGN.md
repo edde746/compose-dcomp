@@ -168,7 +168,7 @@ HWND (WS_EX_NOREDIRECTIONBITMAP, Per-Monitor DPI Awareness v2)
 ### 3.2 Versioned Flat C ABI (`native/include/dcomp_host.h`)
 
 The authoritative C ABI contract lives in `native/include/dcomp_host.h` (verified at compile time with `static_assert`s on `sizeof`, `alignof`, and `offsetof` in `dcomp_graphics.cpp`). Key invariants:
-- `DCOMP_HOST_ABI_VERSION = 4u`, checked on `dcomp_global_init` and `DcompNative.load()`.
+- `DCOMP_HOST_ABI_VERSION = 5u`, checked on `dcomp_global_init` and `DcompNative.load()`.
 - Four flat, zero-padding ABI structs: `DcompEvent` (64B, 8-byte aligned), `DcompWindowConfig` (56B), `DcompD3D12Handles` (56B), `DcompWindowPlacement` (24B).
 - `dcomp_window_get_d3d12_handles` exposes raw unwrapped `ID3D12Device*` / `IDXGIAdapter1*` / `ID3D12CommandQueue*` for external renderers; `dcomp_window_get_skia_device` exposes the thin `SkiaD3D12DeviceProxy` exclusively for Skiko's `DirectContext.makeDirect3D`.
 - Debug/hygiene introspection: `dcomp_window_is_debug_layer_active`, `dcomp_is_dxgi_debug_available`, `dcomp_get_debug_error_count`, `dcomp_report_live_objects`.

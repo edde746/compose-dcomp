@@ -19,6 +19,17 @@ public enum class WindowSystemTheme {
 }
 
 /**
+ * Which of a window's icons [DirectCompositionWindowState.setIconBgra] replaces. Windows keeps two per window: the
+ * [Small] one in the title bar (`ICON_SMALL`, at `SM_CXSMICON`) and the [Big] one on the taskbar button and in Alt+Tab
+ * (`ICON_BIG`, at `SM_CXICON`). A Wayland toplevel has one icon: [Small] leaves it as it is, [Big] and [Both] replace it.
+ */
+public enum class WindowIconSize {
+    Both,
+    Small,
+    Big,
+}
+
+/**
  * Window placement states supported by the native Win32 host.
  */
 public enum class WindowPlacementMode {
@@ -85,6 +96,7 @@ public class DirectCompositionWindowState(
     private var syncResizeCountState by mutableLongStateOf(0L)
     private var visibleState by mutableStateOf(true)
     private var systemThemeState by mutableStateOf(WindowSystemTheme.Unknown)
+    private var shellThemeState by mutableStateOf(WindowSystemTheme.Unknown)
     private var doubleClickTimeoutMillisState by mutableLongStateOf(400L)
     private var doubleClickSizePxState by mutableStateOf(IntSize(8, 8))
     private var usesClientSideDecorationsState by mutableStateOf(false)
@@ -97,7 +109,7 @@ public class DirectCompositionWindowState(
     internal var onAlwaysOnTopChanged: ((Boolean) -> Unit)? = null
     internal var onDarkTitleBarChanged: ((Boolean) -> Unit)? = null
     internal var onMinMaxSizeChanged: ((Int, Int, Int, Int) -> Unit)? = null
-    internal var onSetIconBgra: ((ByteArray, Int, Int) -> Unit)? = null
+    internal var onSetIconBgra: ((ByteArray, Int, Int, WindowIconSize) -> Unit)? = null
     internal var onCapturePlacement: (() -> WindowPlacementSnapshot?)? = null
     internal var onRestorePlacement: ((WindowPlacementSnapshot) -> Unit)? = null
     internal var onRequestClose: (() -> Unit)? = null
@@ -201,6 +213,14 @@ public class DirectCompositionWindowState(
     public val systemTheme: WindowSystemTheme
         get() = systemThemeState
 
+    /**
+     * The OS shell's own colour scheme, tracked live as [systemTheme] is: on Windows the taskbar's and Start's
+     * (`SystemUsesLightTheme`), which the user can set apart from the apps' ([systemTheme], `AppsUseLightTheme`), and
+     * which an icon on the taskbar is seen against; on Linux the same as [systemTheme].
+     */
+    public val shellTheme: WindowSystemTheme
+        get() = shellThemeState
+
     /** OS double-click interval in milliseconds (Windows `GetDoubleClickTime`, Linux XDG Portal). */
     public val doubleClickTimeoutMillis: Long
         get() = doubleClickTimeoutMillisState
@@ -239,7 +259,17 @@ public class DirectCompositionWindowState(
         onMinMaxSizeChanged?.invoke(minWidthPx, minHeightPx, maxWidthPx, maxHeightPx)
     }
 
+    /** Sets both of the window's icons ([WindowIconSize.Both]) to [bgraPixels]. */
     public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int) {
+        setIconBgra(bgraPixels, width, height, WindowIconSize.Both)
+    }
+
+    /**
+     * Sets the window's [size] icon ([WindowIconSize]) to [bgraPixels], `width × height` straight-alpha BGRA. The image
+     * is shown as given: pick the size the OS shows it at (on Windows `SM_CXSMICON` or `SM_CXICON` at the window's DPI,
+     * 16 or 32 at 100 %) and set it again when [dpiScale] changes.
+     */
+    public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int, size: WindowIconSize) {
         require(width in 1..MAX_ICON_DIMENSION && height in 1..MAX_ICON_DIMENSION) {
             "Icon dimensions must be in 1..$MAX_ICON_DIMENSION, got ${width}x${height}"
         }
@@ -247,7 +277,7 @@ public class DirectCompositionWindowState(
         require(bgraPixels.size.toLong() >= requiredBytes) {
             "BGRA buffer too small (${bgraPixels.size} bytes) for ${width}x${height} (need $requiredBytes)"
         }
-        onSetIconBgra?.invoke(bgraPixels, width, height)
+        onSetIconBgra?.invoke(bgraPixels, width, height, size)
     }
 
     public fun capturePlacement(): WindowPlacementSnapshot =
@@ -330,6 +360,10 @@ public class DirectCompositionWindowState(
 
     internal fun updateSystemTheme(theme: WindowSystemTheme) {
         systemThemeState = theme
+    }
+
+    internal fun updateShellTheme(theme: WindowSystemTheme) {
+        shellThemeState = theme
     }
 
     internal fun updateDoubleClickTimeoutMillis(timeoutMs: Long) {

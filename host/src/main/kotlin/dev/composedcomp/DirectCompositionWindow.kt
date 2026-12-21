@@ -763,6 +763,7 @@ public fun runDirectCompositionWindow(
 
         // Query initial OS appearance, double-click metrics, confirmed placement, and decoration mode (SSD vs GNOME CSD)
         state.updateSystemTheme(toSystemTheme(loadedNative.getSystemTheme()))
+        state.updateShellTheme(toSystemTheme(loadedNative.getShellTheme()))
         refreshOsInputSettings()
         val initialDecoMode = loadedNative.getDecorationMode(wh)
         state.updateUsesClientSideDecorations(initialDecoMode == DcompAbi.DECORATION_CLIENT_SIDE)
@@ -1201,6 +1202,7 @@ public fun runDirectCompositionWindow(
                     }
                     DcompAbi.EVENT_THEME_CHANGED -> {
                         state.updateSystemTheme(toSystemTheme(ev.i0))
+                        state.updateShellTheme(toSystemTheme(ev.i1))
                         refreshOsInputSettings()
                         dirtyCompose.set(true)
                     }
@@ -1396,10 +1398,15 @@ public fun runDirectCompositionWindow(
         state.onMinMaxSizeChanged = { minW, minH, maxW, maxH ->
             runWindowMutationSafe(deferIfInFrame = true) { loadedNative.setMinMaxSize(wh, minW, minH, maxW, maxH) }
         }
-        state.onSetIconBgra = { pixels, w, h ->
+        state.onSetIconBgra = { pixels, w, h, size ->
             runWindowMutationSafe {
-                val res = loadedNative.setIconBgra(wh, pixels, w, h)
-                check(res == DcompAbi.OK) { "dcomp_window_set_icon_bgra failed: ${DcompAbi.resultName(res)}" }
+                val nativeSize = when (size) {
+                    WindowIconSize.Both -> DcompAbi.ICON_SIZE_BOTH
+                    WindowIconSize.Small -> DcompAbi.ICON_SIZE_SMALL
+                    WindowIconSize.Big -> DcompAbi.ICON_SIZE_BIG
+                }
+                val res = loadedNative.setIconBgra(wh, nativeSize, pixels, w, h)
+                check(res == DcompAbi.OK) { "dcomp_window_set_icon_bgra_sized failed: ${DcompAbi.resultName(res)}" }
             }
         }
         var lastPlacement: WindowPlacementSnapshot? = null

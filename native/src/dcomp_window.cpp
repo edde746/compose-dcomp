@@ -272,6 +272,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 DcompEvent ev{};
                 ev.type = DCOMP_EVENT_THEME_CHANGED;
                 ev.i0 = dcomp_get_system_theme();
+                ev.i1 = dcomp_get_shell_theme();
                 emit_event(win, ev);
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1480,9 +1481,14 @@ DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled)
 }
 
 DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t* bgra_pixels, uint32_t width, uint32_t height) {
+    return dcomp_window_set_icon_bgra_sized(win, DCOMP_ICON_SIZE_BOTH, bgra_pixels, width, height);
+}
+
+DCOMP_API DcompResult dcomp_window_set_icon_bgra_sized(DcompWindow* win, int32_t size, const uint8_t* bgra_pixels, uint32_t width, uint32_t height) {
     if (!win || !win->hwnd || !bgra_pixels ||
         width == 0 || height == 0 ||
-        width > kMaxIconDimension || height > kMaxIconDimension) {
+        width > kMaxIconDimension || height > kMaxIconDimension ||
+        size < DCOMP_ICON_SIZE_BOTH || size > DCOMP_ICON_SIZE_BIG) {
         return DCOMP_ERR_INVALID_ARG;
     }
 
@@ -1518,27 +1524,31 @@ DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t
     ii.fIcon = TRUE;
     ii.hbmColor = color_bmp;
     ii.hbmMask = mask_bmp;
-    HICON new_big = CreateIconIndirect(&ii);
+    HICON created = CreateIconIndirect(&ii);
 
     DeleteObject(color_bmp);
     if (mask_bmp) DeleteObject(mask_bmp);
-    if (!new_big) {
+    if (!created) {
         return DCOMP_ERR_WIN32;
     }
-    HICON new_small = CopyIcon(new_big);
-    if (!new_small) {
-        DestroyIcon(new_big);
+    const bool sets_big = size != DCOMP_ICON_SIZE_SMALL;
+    const bool sets_small = size != DCOMP_ICON_SIZE_BIG;
+    // BOTH: one image for both icons, each its own HICON (the window destroys each of its own).
+    HICON new_big = sets_big ? created : nullptr;
+    HICON new_small = sets_small ? (sets_big ? CopyIcon(created) : created) : nullptr;
+    if (sets_small && !new_small) {
+        DestroyIcon(created);
         return DCOMP_ERR_WIN32;
     }
 
-    HICON old_big = win->icon_big;
-    HICON old_small = win->icon_small;
-    win->icon_big = new_big;
-    win->icon_small = new_small;
+    HICON old_big = sets_big ? win->icon_big : nullptr;
+    HICON old_small = sets_small ? win->icon_small : nullptr;
+    if (sets_big) win->icon_big = new_big;
+    if (sets_small) win->icon_small = new_small;
 
     // Assign new icons to HWND BEFORE destroying the previous HICON handles
-    SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(win->icon_big));
-    SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(win->icon_small));
+    if (sets_big) SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(win->icon_big));
+    if (sets_small) SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(win->icon_small));
 
     if (old_big) DestroyIcon(old_big);
     if (old_small) DestroyIcon(old_small);
@@ -1918,13 +1928,14 @@ DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int
     }
 }
 
-DCOMP_API int32_t dcomp_get_system_theme(void) {
+// Personalize's [value_name] (AppsUseLightTheme, SystemUsesLightTheme) as a DcompSystemTheme; UNKNOWN when unset.
+static int32_t read_personalize_theme(const wchar_t* value_name) {
     DWORD value = 1;
     DWORD size = sizeof(value);
     const LSTATUS status = RegGetValueW(
         HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
+        value_name,
         RRF_RT_REG_DWORD,
         nullptr,
         &value,
@@ -1934,6 +1945,14 @@ DCOMP_API int32_t dcomp_get_system_theme(void) {
         return (value == 0) ? DCOMP_SYSTEM_THEME_DARK : DCOMP_SYSTEM_THEME_LIGHT;
     }
     return DCOMP_SYSTEM_THEME_UNKNOWN;
+}
+
+DCOMP_API int32_t dcomp_get_system_theme(void) {
+    return read_personalize_theme(L"AppsUseLightTheme");
+}
+
+DCOMP_API int32_t dcomp_get_shell_theme(void) {
+    return read_personalize_theme(L"SystemUsesLightTheme");
 }
 
 DCOMP_API uint32_t dcomp_get_double_click_time_ms(void) {

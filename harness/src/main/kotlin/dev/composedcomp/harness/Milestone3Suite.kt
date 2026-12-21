@@ -76,6 +76,7 @@ import dev.composedcomp.NativeUnderlayPlane
 import dev.composedcomp.SyntheticUnderlaySurface
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.Win32PointerIcons
+import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.WindowSystemTheme
@@ -264,7 +265,22 @@ internal fun runM3DesktopFeaturesHardening() {
                 windowState.darkTitleBar = false
                 windowState.darkTitleBar = true
                 delay(40L)
-                iconWin32Ok.set(Win32TestBridge.getWindowIcon(hwnd) != 0L)
+                val bothBig = Win32TestBridge.getWindowIcon(hwnd, big = true)
+                val bothSmall = Win32TestBridge.getWindowIcon(hwnd, big = false)
+                // Then each icon on its own: the small one replaced leaves the big one as it was, and the other way.
+                windowState.setIconBgra(ByteArray(16 * 16 * 4) { if (it % 4 == 3) 0xFF.toByte() else 0x40.toByte() }, 16, 16, WindowIconSize.Small)
+                delay(40L)
+                val smallOnlySmall = Win32TestBridge.getWindowIcon(hwnd, big = false)
+                val smallOnlyBig = Win32TestBridge.getWindowIcon(hwnd, big = true)
+                windowState.setIconBgra(iconBytes, 32, 32, WindowIconSize.Big)
+                delay(40L)
+                val bigOnlyBig = Win32TestBridge.getWindowIcon(hwnd, big = true)
+                val bigOnlySmall = Win32TestBridge.getWindowIcon(hwnd, big = false)
+                iconWin32Ok.set(
+                    bothBig != 0L && bothSmall != 0L && bothBig != bothSmall &&
+                        smallOnlySmall != 0L && smallOnlySmall != bothSmall && smallOnlyBig == bothBig &&
+                        bigOnlyBig != 0L && bigOnlyBig != bothBig && bigOnlySmall == smallOnlySmall,
+                )
                 titleWin32Ok.set(Win32TestBridge.getWindowText(hwnd) == "compose-dcomp M3 Updated Title")
                 darkTitleBarWin32Ok.set(Win32TestBridge.isDarkTitleBarEnabled(hwnd))
 
@@ -441,7 +457,7 @@ internal fun runM3DesktopFeaturesHardening() {
     check(cursorHandExactOk.get()) { "M3-1 failed: HCURSOR did not match exact IDC_HAND handle!" }
     check(cursorResizeExactOk.get()) { "M3-1 failed: HCURSOR did not match exact IDC_SIZEWE handle!" }
     check(titleWin32Ok.get()) { "M3-1 failed: GetWindowTextW did not match updated title!" }
-    check(iconWin32Ok.get()) { "M3-1 failed: WM_GETICON returned 0 after setIconBgra!" }
+    check(iconWin32Ok.get()) { "M3-1 failed: WM_GETICON's small and big icons don't follow setIconBgra's Both, Small and Big!" }
     check(darkTitleBarWin32Ok.get()) { "M3-1 failed: DwmGetWindowAttribute dark titlebar not enabled!" }
     check(topmostOk.get()) { "M3-1 failed: alwaysOnTop WS_EX_TOPMOST toggle failed" }
     check(minMaxClampOk.get()) { "M3-1 failed: min/max size clamping failed!" }

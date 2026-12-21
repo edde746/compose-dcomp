@@ -341,12 +341,18 @@ void wl_portal_dispatch(DcompWindow* win) {
         DcompEvent ev{};
         ev.type = DCOMP_EVENT_THEME_CHANGED;
         ev.i0 = g_cached_theme.load(std::memory_order_relaxed);
+        ev.i1 = ev.i0;
         wl_emit_event(win, ev);
     }
 }
 
 DCOMP_API int32_t dcomp_get_system_theme(void) {
     return g_cached_theme.load(std::memory_order_relaxed);
+}
+
+// The portal's color-scheme is the desktop's one preference: the shell follows it as the apps do.
+DCOMP_API int32_t dcomp_get_shell_theme(void) {
+    return dcomp_get_system_theme();
 }
 
 DCOMP_API uint32_t dcomp_get_double_click_time_ms(void) {

@@ -177,6 +177,24 @@ class HostUnitTest {
         assertFailsWith<IllegalArgumentException> {
             state.setIconBgra(ByteArray(4), width = 2, height = 2)
         }
+        assertFailsWith<IllegalArgumentException> {
+            state.setIconBgra(ByteArray(4), width = 2, height = 2, size = WindowIconSize.Small)
+        }
+    }
+
+    @Test
+    fun `setIconBgra hands the native window the icon size asked for, both by default`() {
+        val state = DirectCompositionWindowState()
+        assertEquals(WindowSystemTheme.Unknown, state.shellTheme)
+        val sizes = mutableListOf<WindowIconSize>()
+        state.onSetIconBgra = { _, _, _, size -> sizes += size }
+        state.setIconBgra(ByteArray(4), width = 1, height = 1)
+        state.setIconBgra(ByteArray(4), width = 1, height = 1, size = WindowIconSize.Small)
+        state.setIconBgra(ByteArray(4), width = 1, height = 1, size = WindowIconSize.Big)
+        assertEquals(listOf(WindowIconSize.Both, WindowIconSize.Small, WindowIconSize.Big), sizes)
+        state.updateShellTheme(WindowSystemTheme.Light)
+        state.updateSystemTheme(WindowSystemTheme.Dark)
+        assertEquals(WindowSystemTheme.Light, state.shellTheme, "the shell's scheme is kept apart from the apps'")
     }
 
     @Test
@@ -237,7 +255,7 @@ class HostUnitTest {
     @Test
     fun `Win32PointerIcons None and ProGuard rules match real reflection and FFM signatures`() {
         assertTrue(Win32PointerIcons.None != Win32PointerIcons.Default)
-        assertEquals(4, DcompAbi.ABI_VERSION)
+        assertEquals(5, DcompAbi.ABI_VERSION)
 
         val cl = DirectCompositionConfig::class.java.classLoader
         val hostRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-host.pro")

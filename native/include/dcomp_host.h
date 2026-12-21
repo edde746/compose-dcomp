@@ -370,6 +370,9 @@ DCOMP_API uint32_t    dcomp_get_wheel_scroll_lines(void);
 DCOMP_API int32_t     dcomp_window_bring_to_front(DcompWindow* win, const uint16_t* activation_token_utf16);
 DCOMP_API int32_t     dcomp_window_get_decoration_mode(DcompWindow* win);
 DCOMP_API int32_t     dcomp_window_is_configured(DcompWindow* win);
+// The press (touch contact id, or DCOMP_MOUSE_BUTTON_*) the host accepted: begin_move/begin_resize/
+// show_window_menu use its input serial on Wayland. No-op on Windows.
+DCOMP_API void        dcomp_window_set_active_gesture(DcompWindow* win, int32_t is_touch, int32_t id);
 DCOMP_API void        dcomp_window_begin_move(DcompWindow* win);
 DCOMP_API void        dcomp_window_begin_resize(DcompWindow* win, int32_t edge);
 DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px);

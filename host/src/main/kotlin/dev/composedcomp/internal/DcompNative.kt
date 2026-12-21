@@ -418,6 +418,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private val mhBringToFront by lazyDowncall("dcomp_window_bring_to_front", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhGetDecorationMode by lazyDowncall("dcomp_window_get_decoration_mode", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
     private val mhIsConfigured by lazyDowncall("dcomp_window_is_configured", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS))
+    private val mhSetActiveGesture by lazyDowncall("dcomp_window_set_active_gesture", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhBeginMove by lazyDowncall("dcomp_window_begin_move", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
     private val mhBeginResize by lazyDowncall("dcomp_window_begin_resize", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhShowWindowMenu by lazyDowncall("dcomp_window_show_window_menu", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
@@ -839,6 +840,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     }
     fun getDecorationMode(win: MemorySegment): Int = mhGetDecorationMode.invokeExact(win) as Int
     fun isConfigured(win: MemorySegment): Boolean = (mhIsConfigured.invokeExact(win) as Int) != 0
+    fun setActiveGesture(win: MemorySegment, isTouch: Boolean, id: Int) { mhSetActiveGesture.invokeExact(win, if (isTouch) 1 else 0, id) }
     fun beginMove(win: MemorySegment) { mhBeginMove.invokeExact(win) }
     fun beginResize(win: MemorySegment, edge: Int) { mhBeginResize.invokeExact(win, edge) }
     fun showWindowMenu(win: MemorySegment, xPx: Int, yPx: Int) { mhShowWindowMenu.invokeExact(win, xPx, yPx) }

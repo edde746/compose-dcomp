@@ -1149,7 +1149,7 @@ public fun runDirectCompositionWindow(
                         val mods = Win32InputTranslator.toModifiers(ev.modifiers)
                         val btns = Win32InputTranslator.toPointerButtons(ev.buttonsMask)
                         windowInfo.keyboardModifiers = mods
-                        scenePointers.sendMouse(
+                        val accepted = scenePointers.sendMouse(
                             composeScene,
                             eventType = if (down) PointerEventType.Press else PointerEventType.Release,
                             position = pos,
@@ -1158,6 +1158,8 @@ public fun runDirectCompositionWindow(
                             timeMillis = ev.timestampMs,
                             button = btn,
                         )
+                        // Only a press the scene got may start a window move/resize/menu (Wayland input serial).
+                        if (down && accepted) loadedNative.setActiveGesture(wh, isTouch = false, id = ev.i0)
                     }
                     DcompAbi.EVENT_MOUSE_WHEEL -> {
                         val pos = Offset(ev.f0, ev.f1)
@@ -1221,9 +1223,10 @@ public fun runDirectCompositionWindow(
                         val mods = Win32InputTranslator.toModifiers(ev.modifiers)
                         windowInfo.keyboardModifiers = mods
                         // ev.i1 phase: 1=down, 2=move, 3=up, 4=cancel
-                        scenePointers.sendTouch(
+                        val accepted = scenePointers.sendTouch(
                             composeScene, ev.i0, ev.i1, Offset(ev.f0, ev.f1), ev.f2, mods, ev.timestampMs,
                         )
+                        if (ev.i1 == 1 && accepted) loadedNative.setActiveGesture(wh, isTouch = true, id = ev.i0)
                     }
                     DcompAbi.EVENT_POINTER_CANCEL -> {
                         // One contact or all: cancelling is scene-wide, so every pointer is forgotten with it.

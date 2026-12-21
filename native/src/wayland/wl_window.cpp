@@ -532,10 +532,9 @@ static void pointer_button(void* data, wl_pointer*, uint32_t serial, uint32_t ti
     const bool down = (state == WL_POINTER_BUTTON_STATE_PRESSED);
     if (down) {
         win->active_mouse_buttons |= mask;
+        // The gesture serial is taken only once the host accepts this press (dcomp_window_set_active_gesture):
+        // a press the host drops (another pointer source owns the scene) must not steal a title drag.
         win->active_pointer_button_serials[button] = serial;
-        win->active_gesture_serial = serial;
-        win->active_gesture_is_touch = false;
-        win->active_gesture_id = static_cast<int32_t>(button);
     } else {
         win->active_mouse_buttons &= ~mask;
         win->active_pointer_button_serials.erase(button);
@@ -823,10 +822,7 @@ static void touch_down(void* data, wl_touch*, uint32_t serial, uint32_t time_ms,
     auto* win = static_cast<DcompWindow*>(data);
     if (!win || surface != win->surface) return;
     win->last_input_serial = serial;
-    win->active_touch_serials[id] = serial;
-    win->active_gesture_serial = serial;
-    win->active_gesture_is_touch = true;
-    win->active_gesture_id = id;
+    win->active_touch_serials[id] = serial; // gesture serial: see dcomp_window_set_active_gesture
     const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
     const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
     win->active_touches[id] = {px, py};
@@ -2433,6 +2429,35 @@ static uint32_t consume_active_gesture_serial(DcompWindow* win, bool& out_was_to
     }
     win->active_gesture_serial = 0;
     return serial;
+}
+
+static uint32_t linux_button_of(int32_t dcomp_button) {
+    switch (dcomp_button) {
+        case DCOMP_MOUSE_BUTTON_PRIMARY:   return BTN_LEFT;
+        case DCOMP_MOUSE_BUTTON_SECONDARY: return BTN_RIGHT;
+        case DCOMP_MOUSE_BUTTON_TERTIARY:  return BTN_MIDDLE;
+        case DCOMP_MOUSE_BUTTON_BACK:      return BTN_SIDE;
+        case DCOMP_MOUSE_BUTTON_FORWARD:   return BTN_EXTRA;
+        default: return 0;
+    }
+}
+
+DCOMP_API void dcomp_window_set_active_gesture(DcompWindow* win, int32_t is_touch, int32_t id) {
+    if (!win) return;
+    if (is_touch) {
+        auto it = win->active_touch_serials.find(id);
+        if (it == win->active_touch_serials.end()) return;
+        win->active_gesture_serial = it->second;
+        win->active_gesture_is_touch = true;
+        win->active_gesture_id = id;
+    } else {
+        const uint32_t button = linux_button_of(id);
+        auto it = win->active_pointer_button_serials.find(button);
+        if (it == win->active_pointer_button_serials.end()) return;
+        win->active_gesture_serial = it->second;
+        win->active_gesture_is_touch = false;
+        win->active_gesture_id = static_cast<int32_t>(button);
+    }
 }
 
 DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {

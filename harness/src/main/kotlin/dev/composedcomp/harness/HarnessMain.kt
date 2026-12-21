@@ -66,6 +66,10 @@ import kotlin.math.roundToInt
  *         WM_DPICHANGED, Dispatchers.Main, exception handler resilience, 8-thread RectManager stress, WARP fallback,
  *         and interactive --limit-modules zero-AWT proof).
  * - `m3-interactive-only`: internal subprocess target for `--limit-modules` interactive desktop feature proof.
+ * - `m3-warp-preshow`: internal subprocess target for M3-4's WARP underlay presenting before its window shows.
+ * - `m3-warp-preshow-close`: internal subprocess target for M3-4's WARP underlay closed before its window shows.
+ * - `m3-warp-minimized-close`, `m3-warp-minimized-restore`: internal subprocess targets for M3-4's WARP underlays in a
+ *   window first shown minimized.
  * - `all`: runs `m1`, `m2`, and `m3` sequentially.
  * - `linux`: the Linux Wayland suite (L1–L3).
  * - `wayland-icon-probe`: internal subprocess target for the Wayland suite's icon-size check (L3-4).
@@ -90,6 +94,10 @@ fun main(args: Array<String>) {
         "m2" -> runMilestone2Suite()
         "m3" -> runMilestone3Suite()
         "m3-interactive-only" -> runM3DesktopFeaturesHardening()
+        "m3-warp-preshow" -> runM3WarpPreShowProbe()
+        "m3-warp-preshow-close" -> runM3WarpPreShowCloseProbe()
+        "m3-warp-minimized-close" -> runM3WarpMinimizedProbe(restore = false)
+        "m3-warp-minimized-restore" -> runM3WarpMinimizedProbe(restore = true)
         "wayland-icon-probe" -> runWaylandIconProbe()
         "wayland-portal-probe" -> runWaylandPortalProbe()
         "shelltheme" -> runShellThemeSuite()

@@ -70,6 +70,7 @@ import dev.composedcomp.CompositionPlane
 import dev.composedcomp.CompositionPlaneLayer
 import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionExceptionHandler
+import dev.composedcomp.DirectCompositionWindowScope
 import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.FrameTelemetry
 import dev.composedcomp.NativeUnderlayPlane
@@ -221,11 +222,15 @@ internal fun runM3DesktopFeaturesHardening() {
                 }
 
                 // 4. Hover over PointerIcon.Hand & Win32PointerIcons.ResizeHorizontal -> verify EXACT HCURSOR handle match!
+                // The real cursor goes there too: the first WM_MOUSEMOVE tracks the mouse's leaving (TME_LEAVE), and
+                // with the real cursor elsewhere Windows answers WM_MOUSELEAVE at once, which resets the pointer icon.
                 val expectedHand = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_HAND)
                 val expectedSizeWe = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_SIZEWE)
+                val hoverOrigin = getClientRectScreenPx()
                 handBoxRectRef.get()?.let { r ->
                     val hx = ((r.left + r.right) * 0.5f).roundToInt()
                     val hy = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32Input.setCursorPos(hoverOrigin[0] + hx, hoverOrigin[1] + hy)
                     Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(hx, hy))
                     delay(80L)
                     // Also trigger WM_SETCURSOR(HTCLIENT=1) as Win32 does when pointer moves in client area
@@ -235,6 +240,7 @@ internal fun runM3DesktopFeaturesHardening() {
                 resizeCursorBoxRectRef.get()?.let { r ->
                     val rx = ((r.left + r.right) * 0.5f).roundToInt()
                     val ry = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32Input.setCursorPos(hoverOrigin[0] + rx, hoverOrigin[1] + ry)
                     Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(rx, ry))
                     delay(80L)
                     Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 0x02000001L)
@@ -797,6 +803,51 @@ private fun runM3MultiThreadedRectManagerStress() {
 private fun runM3WarpSoftwareFallback() {
     println("[M3-4] Verifying WARP software D3D12 fallback (SampleApp subprocess + visual capture + 0 AWT/errors/leaks)...")
 
+    // A synthetic underlay presenting on WARP before its window shows: DWM may take none of those frames until the window
+    // shows (it did take them while another app kept presenting, Edge on the test VM), so a producer that waited for one
+    // hung the window's thread before the window ever showed, and a queue waiting for DWM may never run. On WARP the
+    // underlay now holds its frames until the window is visible. A hang is this child's timeout.
+    val preValues = runWarpPreShowChild("m3-warp-preshow", WARP_PRESHOW_MARK, "the pre-show WARP underlay child")
+    val preLine = preValues.getValue("line")
+    check(preValues["visibleAtFrames"] == "false") { "M3-4 failed: the pre-show child's frames weren't before the window showed: $preLine" }
+    val preShowPresents = preValues["preShowPresents"]?.toLongOrNull() ?: -1L
+    check(preShowPresents == 0L) { "M3-4 failed: the WARP underlay presented before its window showed: $preLine" }
+    check(preValues["visibleAfterShow"] == "true") { "M3-4 failed: the pre-show child's window never showed: $preLine" }
+    check(preValues["sizeAfterShow"] == "400x300") {
+        "M3-4 failed: the resize made before the window showed wasn't applied once it showed, with no further frame: $preLine"
+    }
+    check((preValues["afterShowPresents"]?.toLongOrNull() ?: -1L) > 0L) {
+        "M3-4 failed: the underlay presented nothing once its window showed: $preLine"
+    }
+    check(preValues["released"] == "true") { "M3-4 failed: the closed underlay didn't release its swap chain once its window was gone: $preLine" }
+
+    // The same frames into many underlays, then the window closes before it ever shows: closing them (on the window's
+    // thread) mustn't wait for their queues, and none may keep its objects once the window is gone (a queue that waited
+    // for DWM there never ran, so each kept a thread, queue and swap chain for the life of the process).
+    val closeValues = runWarpPreShowChild("m3-warp-preshow-close", WARP_PRESHOW_CLOSE_MARK, "WARP underlays closed before their window showed")
+    val closeLine = closeValues.getValue("line")
+    check(closeValues["visibleAtClose"] == "false") { "M3-4 failed: the closing child's window showed: $closeLine" }
+    check((closeValues["closeMs"]?.toLongOrNull() ?: -1L) in 0L..1000L) { "M3-4 failed: closing the underlays waited for their queues: $closeLine" }
+    check(closeValues["released"] == "$WARP_PRESHOW_CLOSE_UNDERLAYS/$WARP_PRESHOW_CLOSE_UNDERLAYS") {
+        "M3-4 failed: underlays closed before their window showed kept their objects: $closeLine"
+    }
+
+    // The window's first show minimized: it's visible (WS_VISIBLE) but DWM takes no buffer, so the underlays present
+    // nothing until it's restored; closed still minimized, they release everything. Restored, each presents its latest
+    // frame with no further call; hidden again, nothing.
+    for (restore in listOf(false, true)) {
+        val child = if (restore) "m3-warp-minimized-restore" else "m3-warp-minimized-close"
+        val v = runWarpPreShowChild(child, WARP_MINIMIZED_MARK, "WARP underlays in a window first shown minimized ($child)")
+        val line = v.getValue("line")
+        check(v["iconicAtShow"] == "true") { "M3-4 failed: $child's window didn't show minimized: $line" }
+        check(v["presentsWhileMinimized"] == "0") { "M3-4 failed: $child's underlays presented while minimized: $line" }
+        check(v["released"] == "$WARP_MINIMIZED_UNDERLAYS/$WARP_MINIMIZED_UNDERLAYS") { "M3-4 failed: $child's underlays kept their objects: $line" }
+        if (restore) {
+            check(v["presentedAfterRestore"] == "$WARP_MINIMIZED_UNDERLAYS") { "M3-4 failed: not every underlay presented its pending frame once restored: $line" }
+            check(v["presentsWhileHidden"] == "0") { "M3-4 failed: the underlays presented while the window was hidden: $line" }
+        }
+    }
+
     val sub = runSampleSubprocess(
         extraJvmArgs = listOf("-Xlog:class+load"),
         appArgs = listOf("--prefer-warp", "--debug-layer", "--auto-exit-frames", "20"),
@@ -917,6 +968,245 @@ private fun runM3WarpSoftwareFallback() {
     check(warpRes.debugErrorCount == 0) { "M3-4 failed: WARP debugErrorCount=${warpRes.debugErrorCount}" }
     check(warpRes.liveObjectCount == 0) { "M3-4 failed: WARP liveObjectCount=${warpRes.liveObjectCount}" }
     println("  PASS: WARP software fallback rendered cleanly with 2-plane compositing, 0 AWT classes, 0 errors/leaks!")
+}
+
+private const val WARP_PRESHOW_MARK = "WARP_PRESHOW"
+private const val WARP_PRESHOW_CLOSE_MARK = "WARP_PRESHOW_CLOSE"
+private const val WARP_PRESHOW_CLOSE_UNDERLAYS = 12
+private const val WARP_MINIMIZED_MARK = "WARP_MINIMIZED"
+private const val WARP_MINIMIZED_UNDERLAYS = 4
+private const val WARP_PRESHOW_FRAMES = 8
+
+/**
+ * Waits up to timeoutMs for the swap chain (whose one reference the caller holds) to have no other reference; releases
+ * the caller's. The references there were at the end.
+ */
+private fun releaseAndCountOthers(swapChain: Long, timeoutMs: Long): Int {
+    val by = System.nanoTime() + timeoutMs * 1_000_000L
+    var refs = Win32TestBridge.comRefCount(swapChain)
+    while (refs > 1 && System.nanoTime() < by) {
+        Thread.sleep(50L)
+        refs = Win32TestBridge.comRefCount(swapChain)
+    }
+    Win32TestBridge.comRelease(swapChain)
+    return refs - 1
+}
+
+/** Runs a WARP pre-show child (30 s at most: a hang is its timeout); its result line's values, and the line as `line`. */
+private fun runWarpPreShowChild(child: String, mark: String, what: String): Map<String, String> {
+    val run = runSubprocess(
+        mainClass = "dev.composedcomp.harness.HarnessMainKt",
+        extraJvmArgs = emptyList(),
+        appArgs = listOf(child),
+        timeoutSeconds = 30L,
+    )
+    val line = run.output.lineSequence().lastOrNull { it.startsWith("$mark ") }
+    println("  $what: exitCode=${run.exitCode} $line")
+    check(run.exitCode == 0 && line != null) { "M3-4 failed: $what (child) exited ${run.exitCode}\n${run.output.takeLast(3000)}" }
+    val values = Regex("""(\w+)=(\S+)""").findAll(line).associate { it.groupValues[1] to it.groupValues[2] }
+    check(values["isWarp"] == "true") { "M3-4 failed: $what didn't run on WARP: $line" }
+    return values + ("line" to line)
+}
+
+/** The window's first composition (before the window shows), on WARP: an attached underlay renders [WARP_PRESHOW_FRAMES] frames, 20 ms apart, as a producer would. */
+@OptIn(UnsafeNativeHandleApi::class)
+private fun DirectCompositionWindowScope.renderBeforeShow(plane: CompositionPlane, synth: SyntheticUnderlaySurface): Boolean {
+    plane.attachDxgiSwapChain(synth.swapChainHandle)
+    val visible = Win32TestBridge.isWindowVisible(hwnd)
+    repeat(WARP_PRESHOW_FRAMES) {
+        synth.renderFrame(it * 0.05f)
+        Thread.sleep(20L)
+    }
+    return visible
+}
+
+/**
+ * `m3-warp-preshow`, M3-4's child: on WARP, the window's first composition (before the window shows) renders
+ * [WARP_PRESHOW_FRAMES] frames into an attached synthetic underlay and resizes it. Once the window shows, waits (5 s
+ * at most) for the resize to be applied with no further frame, then renders until a frame is presented, and closes
+ * the window (the plane first, then the underlay). Prints whether the window was visible at those frames and after,
+ * the frames presented before it showed, the buffers' size once it showed, the frames presented after, and whether
+ * the underlay released its swap chain (5 s at most) once the window was gone.
+ */
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runM3WarpPreShowProbe() {
+    val visibleAtFrames = AtomicReference<Boolean?>(null)
+    val preShowPresents = AtomicLong(-1L)
+    val visibleAfterShow = AtomicReference<Boolean?>(null)
+    val sizeAfterShow = AtomicReference<String?>(null)
+    val afterShowPresents = AtomicLong(-1L)
+    val swapChain = AtomicLong(0L)
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 WARP underlay before show")
+    val res = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320, preferWarp = true, vsync = true),
+        onCloseRequest = { state.close() },
+    ) {
+        val synthRef = remember { AtomicReference<SyntheticUnderlaySurface?>(null) }
+        DisposableEffect(Unit) {
+            val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
+            val synth = createSyntheticUnderlay(320, 240)
+            swapChain.set(synth.swapChainHandle.also { Win32TestBridge.comAddRef(it) })
+            visibleAtFrames.set(renderBeforeShow(plane, synth))
+            preShowPresents.set(synth.presentCount)
+            synth.resize(400, 300)
+            synthRef.set(synth)
+            onDispose {
+                plane.close()
+                synthRef.getAndSet(null)?.close()
+            }
+        }
+        LaunchedEffect(Unit) {
+            try {
+                val synth = synthRef.get() ?: return@LaunchedEffect
+                val sc = synth.swapChainHandle
+                val shownBy = System.nanoTime() + 5_000_000_000L
+                while (!Win32TestBridge.isWindowVisible(hwnd) && System.nanoTime() < shownBy) delay(16L)
+                visibleAfterShow.set(Win32TestBridge.isWindowVisible(hwnd))
+                val resizedBy = System.nanoTime() + 5_000_000_000L
+                while (Win32TestBridge.swapChainSize(sc) != (400 to 300) && System.nanoTime() < resizedBy) delay(16L)
+                sizeAfterShow.set(Win32TestBridge.swapChainSize(sc).let { (w, h) -> "${w}x$h" })
+                val before = synth.presentCount
+                val presentedBy = System.nanoTime() + 5_000_000_000L
+                var phase = 1f
+                while (synth.presentCount <= before && System.nanoTime() < presentedBy) {
+                    synth.renderFrame(phase)
+                    phase += 0.05f
+                    delay(16L)
+                }
+                afterShowPresents.set(synth.presentCount - before)
+            } finally {
+                windowState.close()
+            }
+        }
+        Box(modifier = Modifier.fillMaxSize())
+    }
+    println(
+        "$WARP_PRESHOW_MARK visibleAtFrames=${visibleAtFrames.get()} preShowPresents=${preShowPresents.get()} " +
+            "visibleAfterShow=${visibleAfterShow.get()} sizeAfterShow=${sizeAfterShow.get()} " +
+            "afterShowPresents=${afterShowPresents.get()} released=${releaseAndCountOthers(swapChain.get(), 5000L) == 0} " +
+            "isWarp=${res.isWarpAdapter}"
+    )
+}
+
+/**
+ * `m3-warp-preshow-close`, M3-4's child: on WARP, the window's first composition renders [WARP_PRESHOW_FRAMES] frames
+ * into each of [WARP_PRESHOW_CLOSE_UNDERLAYS] attached synthetic underlays, then closes the window, which never shows;
+ * the underlays are closed (on the window's thread) while still attached. Prints whether the window was visible at the
+ * close, the frames presented, how long the closes took, and how many underlays released their swap chain (5 s at
+ * most) once the window was gone.
+ */
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runM3WarpPreShowCloseProbe() {
+    val visibleAtClose = AtomicReference<Boolean?>(null)
+    val presents = AtomicLong(0L)
+    val closeMs = AtomicLong(-1L)
+    val swapChains = CopyOnWriteArrayList<Long>()
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 WARP underlays closed before show")
+    val res = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320, preferWarp = true, vsync = true),
+        onCloseRequest = { state.close() },
+    ) {
+        DisposableEffect(Unit) {
+            val underlays = List(WARP_PRESHOW_CLOSE_UNDERLAYS) {
+                val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = it)
+                val synth = createSyntheticUnderlay(320, 240)
+                swapChains += synth.swapChainHandle.also { sc -> Win32TestBridge.comAddRef(sc) }
+                renderBeforeShow(plane, synth)
+                presents.addAndGet(synth.presentCount)
+                plane to synth
+            }
+            windowState.close()
+            onDispose {
+                visibleAtClose.set(Win32TestBridge.isWindowVisible(hwnd))
+                val start = System.nanoTime()
+                for ((_, synth) in underlays) synth.close()
+                closeMs.set((System.nanoTime() - start) / 1_000_000L)
+                for ((plane, _) in underlays) plane.close()
+            }
+        }
+        Box(modifier = Modifier.fillMaxSize())
+    }
+    val released = swapChains.count { releaseAndCountOthers(it, 5000L) == 0 }
+    println(
+        "$WARP_PRESHOW_CLOSE_MARK visibleAtClose=${visibleAtClose.get()} presents=${presents.get()} closeMs=${closeMs.get()} " +
+            "released=$released/${swapChains.size} isWarp=${res.isWarpAdapter}"
+    )
+}
+
+/**
+ * `m3-warp-minimized-close` / `m3-warp-minimized-restore`, M3-4's children: on WARP, a window whose first show is
+ * minimized. Its first composition renders [WARP_PRESHOW_FRAMES] frames into each of [WARP_MINIMIZED_UNDERLAYS] attached
+ * underlays; once it shows (minimized) and 500 ms more, counts their presents. Restoring: restores it and waits (5 s at
+ * most) for each underlay to present with no further call, then hides it, renders a frame into each, and counts the
+ * presents over 500 ms. Then closes the window (the underlays first) and counts the swap chains released (5 s at most).
+ */
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runM3WarpMinimizedProbe(restore: Boolean) {
+    val iconicAtShow = AtomicReference<Boolean?>(null)
+    val presentsWhileMinimized = AtomicLong(-1L)
+    val presentedAfterRestore = AtomicInteger(-1)
+    val presentsWhileHidden = AtomicLong(-1L)
+    val swapChains = CopyOnWriteArrayList<Long>()
+    val synths = CopyOnWriteArrayList<SyntheticUnderlaySurface>()
+    val state = DirectCompositionWindowState(
+        initialTitle = "compose-dcomp M3 WARP underlays, first shown minimized",
+        initialPlacementMode = WindowPlacementMode.Minimized,
+    )
+    val res = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320, preferWarp = true, vsync = true),
+        onCloseRequest = { state.close() },
+    ) {
+        DisposableEffect(Unit) {
+            val planes = List(WARP_MINIMIZED_UNDERLAYS) {
+                val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = it)
+                val synth = createSyntheticUnderlay(320, 240)
+                swapChains += synth.swapChainHandle.also { sc -> Win32TestBridge.comAddRef(sc) }
+                renderBeforeShow(plane, synth)
+                synths += synth
+                plane
+            }
+            onDispose {
+                for (synth in synths) synth.close()
+                for (plane in planes) plane.close()
+            }
+        }
+        LaunchedEffect(Unit) {
+            try {
+                val presents = { synths.sumOf { it.presentCount } }
+                val shownBy = System.nanoTime() + 5_000_000_000L
+                while (!Win32TestBridge.isWindowVisible(hwnd) && System.nanoTime() < shownBy) delay(16L)
+                iconicAtShow.set(Win32TestBridge.isIconic(hwnd))
+                delay(500L)
+                presentsWhileMinimized.set(presents())
+                if (restore) {
+                    windowState.placementMode = WindowPlacementMode.Normal
+                    val presentedBy = System.nanoTime() + 5_000_000_000L
+                    while (synths.any { it.presentCount == 0L } && System.nanoTime() < presentedBy) delay(16L)
+                    presentedAfterRestore.set(synths.count { it.presentCount > 0L })
+                    windowState.isVisible = false
+                    val hiddenBy = System.nanoTime() + 5_000_000_000L
+                    while (Win32TestBridge.isWindowVisible(hwnd) && System.nanoTime() < hiddenBy) delay(16L)
+                    delay(100L)
+                    val before = presents()
+                    synths.forEach { it.renderFrame(2f) }
+                    delay(500L)
+                    presentsWhileHidden.set(presents() - before)
+                }
+            } finally {
+                windowState.close()
+            }
+        }
+        Box(modifier = Modifier.fillMaxSize())
+    }
+    val released = swapChains.count { releaseAndCountOthers(it, 5000L) == 0 }
+    println(
+        "$WARP_MINIMIZED_MARK restore=$restore iconicAtShow=${iconicAtShow.get()} presentsWhileMinimized=${presentsWhileMinimized.get()} " +
+            "presentedAfterRestore=${presentedAfterRestore.get()} presentsWhileHidden=${presentsWhileHidden.get()} " +
+            "released=$released/${swapChains.size} isWarp=${res.isWarpAdapter}"
+    )
 }
 
 private fun runM3InteractiveNoDesktopModuleProof() {

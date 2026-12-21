@@ -63,6 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build Release dcomp_host.dll (${{ matrix.arch }}, MSVC /W4 /WX)
+        # The synthetic underlay's checks must run (hosted runners have a desktop session), not skip.
+        env:
+          COMPOSE_DCOMP_REQUIRE_SYNTH_TEST: "1"
         run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch ${{ matrix.arch }}
       - name: Verify PE architecture (${{ matrix.arch }})
         run: |

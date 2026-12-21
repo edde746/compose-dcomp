@@ -49,6 +49,9 @@ jobs:
           mkdir -p ~/.gradle
           printf '%s\n' "org.gradle.java.installations.fromEnv=JAVA_HOME" org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties
       - name: Build dcomp_host.dll (${{ matrix.arch }}, MSVC /W4 /WX)
+        # The synthetic underlay's checks must run (hosted runners have a desktop session), not skip.
+        env:
+          COMPOSE_DCOMP_REQUIRE_SYNTH_TEST: "1"
         run: pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch ${{ matrix.arch }}
       - name: Verify PE architecture (${{ matrix.arch }})
         run: |

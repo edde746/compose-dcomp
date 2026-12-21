@@ -411,7 +411,21 @@ DCOMP_API void        dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCa
 DCOMP_API void        dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState* state);
 DCOMP_API void        dcomp_window_reset_ime(DcompWindow* win, uint64_t session_id);
 
-// Synthetic D3D12/DXGI underlay producer (for sample & verification harness)
+// Synthetic D3D12/DXGI underlay producer (for sample & verification harness). Its GPU work (recording, Present,
+// ResizeBuffers, waiting for its queue) runs on a thread of its own; no call waits for the GPU or DWM without a bound.
+// - render_frame asks for a frame and returns at once: DCOMP_OK means the request was taken, not that a frame was
+//   presented. A frame that can't be presented yet (on WARP, while the window is hidden or minimized) is replaced by the next
+//   one asked for; get_present_count counts successful DXGI present submissions.
+// - resize waits 100 ms at most for the new size; past that the surface applies the latest size itself once its
+//   earlier frames have run, and presents its latest frame at that size, with no further call.
+// - destroy returns at once; the surface releases its objects once its queue ran everything submitted (or the device
+//   is lost). No call on the surface may run concurrently with destroy, or follow it. While 4 destroyed surfaces
+//   in the whole library still have work in flight (in a DXGI call, or submitted to a queue that hasn't run it),
+//   create fails with DCOMP_ERR_OUT_OF_MEMORY: capacity pressure, not necessarily an allocation failure, even on another
+//   window's healthy device. It limits new surfaces only: surfaces live already can exceed it once destroyed. Each surface's thread holds a reference
+//   to this library until it ends, so unloading the library after destroy unloads it only once those threads end.
+// - An error the surface's thread hit is returned by the next render_frame or resize; DCOMP_ERR_DEVICE_LOST (or a
+//   swap chain left without buffers) by every call after it.
 DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t width, uint32_t height, DcompSyntheticUnderlay** out_synth);
 DCOMP_API void        dcomp_synth_underlay_destroy(DcompSyntheticUnderlay* synth);
 DCOMP_API uint64_t    dcomp_synth_underlay_get_swapchain(DcompSyntheticUnderlay* synth);

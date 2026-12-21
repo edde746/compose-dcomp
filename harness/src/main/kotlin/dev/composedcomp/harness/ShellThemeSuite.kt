@@ -18,11 +18,13 @@ import java.lang.foreign.Arena
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Duration
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -33,6 +35,8 @@ private const val PERSONALIZE = """$THEMES\Personalize"""
 private const val SHELL_VALUE = "SystemUsesLightTheme"
 private const val APPS_VALUE = "AppsUseLightTheme"
 private const val UNSET = "unset"
+// In the journal while settings_windows_mode.ps1 may have a Settings running: "<pid>\t<start time>", or "unknown".
+private const val SETTINGS_PROCESS = "settings-process"
 private const val WM_SETTINGCHANGE = 0x001A
 private const val LIGHT_SCHEME = "BreezeLight"
 private const val DARK_SCHEME = "BreezeDark"
@@ -83,8 +87,11 @@ internal fun runShellThemeRestore() = ShellThemeLock.hold {
 private fun restoreShellThemeLeftover(): Boolean {
     if (!ShellThemeJournal.exists()) return false
     println("[shelltheme] a journal from a run that didn't finish is at ${ShellThemeJournal.dir}: putting its setting back")
-    val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "the journal at ${ShellThemeJournal.dir} has no $SHELL_VALUE" }
-    putBackShellValue(parseShellValue(saved.decodeToString()))
+    val kept = "the journal at ${ShellThemeJournal.dir} is kept"
+    val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "[shelltheme] the journal lacks $SHELL_VALUE: $kept" }.decodeToString()
+    val original = runCatching { parseShellValue(saved) }.getOrElse { throw IllegalStateException("[shelltheme] the journal's $SHELL_VALUE '$saved' isn't a registry value: $kept", it) }
+    check(original == null || original.isDword) { "[shelltheme] the journal's $SHELL_VALUE is $original, not a REG_DWORD or unset: $kept" }
+    putBackShellValue(original)
     return true
 }
 
@@ -143,9 +150,10 @@ private fun runWindowsShellTheme() {
  * Automation and sets only "Choose your default Windows mode", to the other scheme and back; nothing is sent to the
  * window. A passive trace of the window's messages ([Win32MessageTrace]) shows what Settings broadcast, and
  * `shellTheme` must follow while `systemTheme` and `AppsUseLightTheme` stay. The original `SystemUsesLightTheme` is
- * saved in the same journal as `shelltheme`'s and put back exactly at the end, with what Settings changes besides
- * ([SettingsSideEffects]: opening its Colors page makes it save the current theme as `Custom.theme` and point
- * `CurrentTheme` there).
+ * saved in the same journal as `shelltheme`'s and put back exactly at the end, with what Settings is known to change
+ * besides and `AppsUseLightTheme` ([SettingsSideEffects]: opening its Colors page makes it save the current theme as
+ * `Custom.theme` and point `CurrentTheme` there). The script refuses to start while Settings is running, and closes
+ * or stops only the Settings it started.
  */
 @OptIn(UnsafeNativeHandleApi::class)
 internal fun runShellThemeSettingsSuite() = ShellThemeLock.hold {
@@ -207,7 +215,8 @@ internal fun runShellThemeSettingsSuite() = ShellThemeLock.hold {
 
 /** Runs the UI Automation script that sets Settings' "Choose your default Windows mode" to [mode]; its output. */
 private fun setWindowsModeInSettings(script: Path, mode: String): String {
-    val r = runCommand(listOf("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-Mode", mode), timeoutSeconds = 90L)
+    val marker = ShellThemeJournal.dir.resolve(SETTINGS_PROCESS).toString()
+    val r = runCommand(listOf("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-Mode", mode, "-Marker", marker), timeoutSeconds = 90L)
     check(r.exitCode == 0) { "settings_windows_mode.ps1 -Mode $mode failed (exit ${r.exitCode}):\n${r.output}" }
     return r.output
 }
@@ -230,48 +239,93 @@ private fun journalShellValue(withSettingsSideEffects: Boolean = false): Registr
 }
 
 /**
- * What Settings > Personalization > Colors changes besides the mode it is asked to set: Themes' `CurrentTheme` and
- * Themes\HighContrast's `Pre-High Contrast Scheme` values (their type and data, or absence), and the files under
- * `%LOCALAPPDATA%\Microsoft\Windows\Themes` (content and modification time; ones it adds are deleted).
+ * What Settings > Personalization > Colors is known to change besides the mode it is asked to set, and what the run
+ * must leave as it is, saved and put back:
+ * - Themes' `CurrentTheme` and Themes\HighContrast's `Pre-High Contrast Scheme` values (their type and data, or
+ *   absence), which opening the page points at the `Custom.theme` it saves;
+ * - that `Custom.theme` under `%LOCALAPPDATA%\Microsoft\Windows\Themes` (content and modification time, or absence);
+ * - `AppsUseLightTheme`, which the run checks Settings leaves alone, put back should UI Automation change it after all.
+ * Nothing else under Themes is touched: a change there is reported and left as it is.
  */
 private object SettingsSideEffects {
     // (key under HKCU, value name)
-    private val registryValues = listOf(THEMES to "CurrentTheme", "$THEMES\\HighContrast" to "Pre-High Contrast Scheme")
+    private val registryValues = listOf(
+        THEMES to "CurrentTheme",
+        "$THEMES\\HighContrast" to "Pre-High Contrast Scheme",
+        PERSONALIZE to APPS_VALUE,
+    )
     private val dir: Path by lazy { Path.of(checkNotNull(System.getenv("LOCALAPPDATA")) { "LOCALAPPDATA is unset" }, "Microsoft", "Windows", "Themes") }
-    private const val FILES = "themes-files"
-    private const val MAX_BYTES = 16L shl 20
+    private const val CUSTOM_THEME = "Custom.theme"
+    // Its modification time, or UNSET; and its content.
+    private const val CUSTOM_TIME = "themes-custom-time"
+    private const val CUSTOM_BYTES = "themes-custom"
+    // The other files under Themes, for the report: "<relative path>\t<size>\t<modification time>" lines.
+    private const val OTHERS = "themes-others"
+    // 0.4.0's journal: the whole Themes folder, a "f<i>\t<relative path>\t<modification time>" line per file (and
+    // "d\t<relative path>" per directory), each file's content in "themes-files-<i>".
+    private const val OLD_FILES = "themes-files"
 
     fun save(): Map<String, ByteArray> = buildMap {
         for ((key, name) in registryValues) put(journalName(key, name), (Win32Registry.read(key, name)?.serialize() ?: UNSET).encodeToByteArray())
-        val manifest = StringBuilder()
-        if (Files.isDirectory(dir)) {
-            val entries = Files.walk(dir).use { it.filter { p -> p != dir }.sorted().toList() }
-            check(entries.filter(Files::isRegularFile).sumOf(Files::size) <= MAX_BYTES) { "[shelltheme] refusing to run: $dir holds more than $MAX_BYTES bytes to save" }
-            entries.forEachIndexed { i, p ->
-                val relative = dir.relativize(p).toString()
-                if (Files.isDirectory(p)) {
-                    manifest.append("d\t$relative\n")
-                } else {
-                    manifest.append("f$i\t$relative\t${Files.getLastModifiedTime(p).toInstant()}\n")
-                    put("$FILES-$i", Files.readAllBytes(p))
-                }
-            }
+        val custom = dir.resolve(CUSTOM_THEME)
+        if (Files.isRegularFile(custom)) {
+            put(CUSTOM_TIME, Files.getLastModifiedTime(custom).toInstant().toString().encodeToByteArray())
+            put(CUSTOM_BYTES, Files.readAllBytes(custom))
+        } else {
+            put(CUSTOM_TIME, UNSET.encodeToByteArray())
         }
-        put(FILES, manifest.toString().encodeToByteArray())
+        put(OTHERS, othersManifest().encodeToByteArray())
     }
 
     /**
-     * Puts back what [save] saved in the journal, nothing when it has none of it, and keeps doing so until nothing has
-     * changed for 5 s: Windows writes some of it (`Pre-High Contrast Scheme`) a while after Settings has closed.
+     * What the journal saved of Settings' side effects, decoded and checked whole: null when the journal has none of
+     * it (a `shelltheme` run's). Fails for a journal it can't read in full, an unknown or incomplete form, a value or
+     * time it can't parse: the caller then changes nothing, and the journal stays where it is.
      */
-    fun restore() {
-        if (ShellThemeJournal.read(FILES) == null) return
+    fun decode(): Saved? {
+        // A `shelltheme` run's journal holds the shell value alone; anything more is Settings' and must be whole.
+        if ((ShellThemeJournal.names() - SHELL_VALUE - SETTINGS_PROCESS).isEmpty()) return null
+        val kept = "the journal at ${ShellThemeJournal.dir} is kept"
+        val current = ShellThemeJournal.read(CUSTOM_TIME) != null
+        val legacy = !current && ShellThemeJournal.read(OLD_FILES) != null
+        check(current || legacy) {
+            "[shelltheme] the journal holds no $CUSTOM_THEME in a form this version reads: $kept; restore it with the version that wrote it"
+        }
+        val registry = registryValues.mapNotNull { (key, name) ->
+            val bytes = ShellThemeJournal.read(journalName(key, name))
+            // 0.4.0 saved no AppsUseLightTheme.
+            if (bytes == null && legacy && name == APPS_VALUE) return@mapNotNull null
+            val saved = checkNotNull(bytes) { "[shelltheme] the journal lacks ${journalName(key, name)}: $kept" }.decodeToString()
+            val value = runCatching { parseShellValue(saved) }.getOrElse { throw IllegalStateException("[shelltheme] the journal's ${journalName(key, name)} '$saved' isn't a registry value: $kept", it) }
+            Triple(key, name, value)
+        }
+        val (time, bytes) = if (current) savedCustomTheme(kept) else legacyCustomTheme(kept)
+        val fileTime = time?.let {
+            runCatching { FileTime.from(Instant.parse(it)) }.getOrElse { e -> throw IllegalStateException("[shelltheme] the journal's $CUSTOM_THEME time '$time' isn't a time: $kept", e) }
+        }
+        return Saved(registry, fileTime, bytes, ShellThemeJournal.read(OTHERS)?.decodeToString()?.let(::entries))
+    }
+
+    /** A journal's side effects, as [decode] read them: `Custom.theme`'s time and content, both null when it was absent. */
+    class Saved(
+        val registry: List<Triple<String, String, RegistryValue?>>,
+        val customTime: FileTime?,
+        val customBytes: ByteArray?,
+        val others: Map<String, String>?,
+    )
+
+    /**
+     * Puts back [saved], and keeps doing so until nothing has changed for 5 s: Windows writes some of it
+     * (`Pre-High Contrast Scheme`) a while after Settings has closed. Then reports what changed under Themes besides
+     * `Custom.theme`, which it leaves as it is.
+     */
+    fun restore(saved: Saved) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60L)
         var quiet = 0
         var round = 0
         while (quiet < 5) {
             check(System.nanoTime() < deadline) { "[shelltheme] Settings' side effects kept changing for 60 s" }
-            val putBack = putBackOnce()
+            val putBack = putBackOnce(saved)
             if (putBack.isEmpty()) {
                 quiet++
             } else {
@@ -281,49 +335,80 @@ private object SettingsSideEffects {
             round++
             Thread.sleep(1000L)
         }
-        println("[shelltheme] ${registryValues.joinToString(" and ") { "${it.first.substringAfterLast("CurrentVersion\\")}\\${it.second}" }} and $dir are as saved, unchanged for 5 s")
+        println("[shelltheme] ${saved.registry.joinToString { "${it.first.substringAfterLast("CurrentVersion\\")}\\${it.second}" }} and ${dir.resolve(CUSTOM_THEME)} are as saved, unchanged for 5 s")
+        val before = saved.others ?: return
+        val after = entries(othersManifest())
+        val changed = (before.keys + after.keys).filter { before[it] != after[it] }.sorted()
+        if (changed.isNotEmpty()) {
+            println("[shelltheme] changed under $dir during the run, not a known Settings side effect, left as it is: ${changed.joinToString()}")
+        }
+    }
+
+    /** The files under Themes but `Custom.theme`, one `<relative path>\t<size>\t<modification time>` line each. */
+    private fun othersManifest(): String {
+        if (!Files.isDirectory(dir)) return ""
+        return Files.walk(dir).use { paths ->
+            paths.filter { Files.isRegularFile(it) && it != dir.resolve(CUSTOM_THEME) }.sorted().toList()
+        }.joinToString("") { "${dir.relativize(it)}\t${Files.size(it)}\t${Files.getLastModifiedTime(it).toInstant()}\n" }
+    }
+
+    private fun entries(manifest: String): Map<String, String> =
+        manifest.lineSequence().filter { it.isNotEmpty() }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
+
+    /** 0.4.1's `Custom.theme`: its modification time and content, or both null when it was absent. */
+    private fun savedCustomTheme(kept: String): Pair<String?, ByteArray?> {
+        val time = checkNotNull(ShellThemeJournal.read(CUSTOM_TIME)).decodeToString()
+        if (time == UNSET) return null to null
+        return time to checkNotNull(ShellThemeJournal.read(CUSTOM_BYTES)) { "[shelltheme] the journal lacks $CUSTOM_THEME's content: $kept" }
+    }
+
+    /**
+     * 0.4.0's `Custom.theme`, from its manifest of the whole Themes folder ([OLD_FILES]), or both null when it lists
+     * none. The manifest has the name as the folder spelt it; Windows matches file names regardless of case, so
+     * `custom.theme` is the same file. Every line must be one 0.4.0 wrote, and at most one may name `Custom.theme` in
+     * any case: two are a case-sensitive folder's distinct files, which one `Custom.theme` can't put back.
+     */
+    private fun legacyCustomTheme(kept: String): Pair<String?, ByteArray?> {
+        val manifest = checkNotNull(ShellThemeJournal.read(OLD_FILES)).decodeToString()
+        val custom = manifest.lineSequence().filter { it.isNotEmpty() }.map { line ->
+            val f = line.split('\t')
+            val ok = (f.size == 2 && f[0] == "d" && f[1].isNotEmpty()) ||
+                (f.size == 3 && f[0].length > 1 && f[0][0] == 'f' && f[0].substring(1).all(Char::isDigit) && f[1].isNotEmpty() &&
+                    runCatching { Instant.parse(f[2]) }.isSuccess)
+            check(ok) { "[shelltheme] the 0.4.0 journal's manifest has a line it didn't write, '$line': $kept" }
+            f
+        }.filter { it[0] != "d" && it[1].equals(CUSTOM_THEME, ignoreCase = true) }.toList()
+        check(custom.size <= 1) {
+            "[shelltheme] the 0.4.0 journal lists ${custom.joinToString { it[1] }}, distinct files of a case-sensitive folder, which this version doesn't put back: $kept"
+        }
+        val entry = custom.firstOrNull() ?: return null to null
+        val bytes = checkNotNull(ShellThemeJournal.read("$OLD_FILES-${entry[0].removePrefix("f")}")) { "[shelltheme] the 0.4.0 journal lacks ${entry[1]}'s content: $kept" }
+        return entry[2] to bytes
     }
 
     private fun journalName(key: String, name: String) = "${key.substringAfterLast("CurrentVersion\\").replace('\\', '.')}.$name"
 
     /** One pass of [restore]: what it had to put back. */
-    private fun putBackOnce(): List<String> {
+    private fun putBackOnce(saved: Saved): List<String> {
         val putBack = mutableListOf<String>()
-        for ((key, name) in registryValues) {
-            val saved = ShellThemeJournal.read(journalName(key, name))?.decodeToString() ?: continue
-            val value = parseShellValue(saved)
+        for ((key, name, value) in saved.registry) {
             val now = Win32Registry.read(key, name)
             if (now != value) {
                 Win32Registry.set(key, name, value)
                 putBack.add("${key.substringAfterLast("CurrentVersion\\")}\\$name (was ${now ?: UNSET})")
             }
         }
-        val manifest = checkNotNull(ShellThemeJournal.read(FILES)).decodeToString()
-        val files = LinkedHashMap<String, Pair<String, String>>()
-        val dirs = HashSet<String>()
-        for (line in manifest.lineSequence().filter { it.isNotEmpty() }) {
-            val parts = line.split('\t')
-            if (parts[0] == "d") dirs.add(parts[1]) else files[parts[1]] = parts[0].removePrefix("f") to parts[2]
-        }
-        if (Files.isDirectory(dir)) {
-            Files.walk(dir).use { it.filter { p -> p != dir }.sorted(Comparator.reverseOrder()).toList() }.forEach { p ->
-                val relative = dir.relativize(p).toString()
-                if (if (Files.isDirectory(p)) relative !in dirs else relative !in files) {
-                    Files.delete(p)
-                    putBack.add("deleted $p")
-                }
-            }
-        }
-        for ((relative, entry) in files) {
-            val (index, modified) = entry
-            val path = dir.resolve(relative)
-            val bytes = checkNotNull(ShellThemeJournal.read("$FILES-$index")) { "the journal lacks $relative" }
-            val time = FileTime.from(Instant.parse(modified))
+        val path = dir.resolve(CUSTOM_THEME)
+        val bytes = saved.customBytes
+        if (bytes == null) {
+            if (Files.deleteIfExists(path)) putBack.add("deleted $path")
+        } else {
             if (!Files.isRegularFile(path) || !(Files.readAllBytes(path) contentEquals bytes)) {
                 Files.createDirectories(path.parent)
                 Files.write(path, bytes)
                 putBack.add(path.toString())
             }
+            val time = checkNotNull(saved.customTime)
             if (Files.getLastModifiedTime(path) != time) Files.setLastModifiedTime(path, time)
         }
         return putBack
@@ -343,10 +428,41 @@ private fun parseShellValue(saved: String): RegistryValue? = if (saved == UNSET)
  * holds ([SettingsSideEffects]), then deletes the journal.
  */
 private fun putBackShellValue(original: RegistryValue?) {
+    // Nothing is put back while the Settings a run drove may still write, and the whole journal is read and checked
+    // first.
+    checkSettingsGone()
+    val sideEffects = SettingsSideEffects.decode()
     if (Win32Registry.read(PERSONALIZE, SHELL_VALUE) != original) Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
-    SettingsSideEffects.restore()
+    sideEffects?.let(SettingsSideEffects::restore)
     ShellThemeJournal.delete()
     println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}, as it was")
+}
+
+/**
+ * Fails, keeping the journal, while the Settings that settings_windows_mode.ps1 recorded in it ([SETTINGS_PROCESS]) may
+ * still run: the same process (its ID and start time), or for "unknown" any Settings. The script removes the record
+ * once its Settings has ended.
+ */
+private fun checkSettingsGone() {
+    val record = ShellThemeJournal.read(SETTINGS_PROCESS)?.decodeToString()?.trim() ?: return
+    val kept = "the journal at ${ShellThemeJournal.dir} is kept; run shelltheme-restore once it has ended"
+    val live = if (record == "unknown") {
+        ProcessHandle.allProcesses().filter { p ->
+            p.info().command().map { it.substringAfterLast('\\').equals("SystemSettings.exe", ignoreCase = true) }.orElse(false)
+        }.toList()
+    } else {
+        val f = record.split('\t')
+        val pid = f.getOrNull(0)?.toLongOrNull()
+        val start = f.getOrNull(1)?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        check(f.size == 2 && pid != null && start != null) { "[shelltheme] the journal's $SETTINGS_PROCESS '$record' isn't a process: $kept" }
+        // A process whose start time can't be read counts as the same one.
+        listOfNotNull(ProcessHandle.of(pid).orElse(null)?.takeIf { p ->
+            p.isAlive && p.info().startInstant().map { Duration.between(it, start).abs() < Duration.ofSeconds(2) }.orElse(true)
+        })
+    }
+    check(live.isEmpty()) {
+        "[shelltheme] the Settings a run drove ($record) is still running (pid ${live.joinToString { it.pid().toString() }}), and may write what the journal would put back: nothing was put back, $kept"
+    }
 }
 
 /** What Windows sends every top-level window as the colour settings change. */
@@ -373,9 +489,12 @@ private fun runLinuxShellTheme() {
     val account = AccountColourFiles.snapshot()
     val runtime = checkNotNull(System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }) { "XDG_RUNTIME_DIR is unset" }
     val display = checkNotNull(System.getenv("WAYLAND_DISPLAY")?.takeIf { it.isNotBlank() }) { "WAYLAND_DISPLAY is unset" }
-    val session = Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-shelltheme-${System.getProperty("user.name")}")
-    // A killed run's session; its processes died with its PID namespace.
-    deleteTree(session)
+    val root = sessionRoot(runtime)
+    deleteKilledSessions(root)
+    // A directory of the session's own, made new (a name no one can have taken), marked as the suite's at once.
+    val session = Files.createTempDirectory(root, SESSION_PREFIX, PRIVATE)
+    Files.createFile(session.resolve(SESSION_MARKER))
+    println("[shelltheme] the session's directory is $session")
     try {
         val home = session.resolve("home")
         val config = home.resolve(".config")
@@ -419,6 +538,44 @@ private fun runLinuxShellTheme() {
         println("[shelltheme] the account's ${account.size} colour files are byte for byte as before (${account.count { it.value != null }} present, the rest absent)")
     }
     println("[shelltheme] PASSED")
+}
+
+private const val SESSION_PREFIX = "session-"
+private const val SESSION_MARKER = ".compose-dcomp-shelltheme-session"
+private val PRIVATE = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+
+/**
+ * The root of the sessions: `$XDG_RUNTIME_DIR/compose-dcomp-shelltheme`, beside [ShellThemeLock]'s file, so the lock
+ * covers it; a directory of this account's own, private to it, never a link.
+ */
+private fun sessionRoot(runtime: String): Path {
+    val root = Path.of(runtime, "compose-dcomp-shelltheme")
+    if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(root, PRIVATE)
+    val me = root.fileSystem.userPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))
+    check(
+        Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) && Files.getOwner(root, LinkOption.NOFOLLOW_LINKS) == me &&
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(root, LinkOption.NOFOLLOW_LINKS)) == "rwx------",
+    ) { "[shelltheme] refusing to run: $root isn't a private directory of this account; nothing was changed" }
+    return root
+}
+
+/**
+ * Deletes the session directories of runs that were killed (their processes died with their PID namespaces): only
+ * directories under [root] that carry the suite's marker, never through a link. Runs hold [ShellThemeLock], so none
+ * of them is a live run's. Anything else there is left as it is.
+ */
+private fun deleteKilledSessions(root: Path) {
+    val entries = Files.newDirectoryStream(root).use { it.toList() }
+    for (entry in entries) {
+        val ours = entry.fileName.toString().startsWith(SESSION_PREFIX) && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) &&
+            Files.isRegularFile(entry.resolve(SESSION_MARKER), LinkOption.NOFOLLOW_LINKS)
+        if (ours) {
+            println("[shelltheme] deleting a killed run's session directory, $entry")
+            deleteTree(entry)
+        } else {
+            println("[shelltheme] left as it is under $root, not a session of this suite's: ${entry.fileName}")
+        }
+    }
 }
 
 /** `shelltheme-session`: the Linux check proper, in the session [runLinuxShellTheme] made for it. */
@@ -602,6 +759,8 @@ private object ShellThemeJournal {
         Files.move(tmp, dir, StandardCopyOption.ATOMIC_MOVE)
         println("[shelltheme] saved the original to $dir")
     }
+
+    fun names(): Set<String> = Files.list(dir).use { s -> s.map { it.fileName.toString() }.toList().toSet() }
 
     fun read(name: String): ByteArray? = dir.resolve(name).takeIf { Files.isRegularFile(it) }?.let(Files::readAllBytes)
 

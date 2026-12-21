@@ -31,11 +31,19 @@ internal fun runCommand(
     }
 }
 
-/** Kills [process] and its descendants, and waits for it to be gone. */
+/**
+ * Kills [process] and its descendants, and waits, up to 10 s, until each of them is gone: so whatever runs after (a
+ * restore, a session directory's removal) doesn't race a descendant that is still ending.
+ */
 internal fun killAndWait(process: Process) {
-    process.descendants().forEach { it.destroyForcibly() }
-    process.destroyForcibly()
-    check(process.waitFor(10L, TimeUnit.SECONDS)) { "pid ${process.pid()} outlived SIGKILL by 10s" }
+    val tree = process.descendants().toList() + process.toHandle()
+    tree.forEach { it.destroyForcibly() }
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L)
+    val alive = tree.filter { handle ->
+        runCatching { handle.onExit().get((deadline - System.nanoTime()).coerceAtLeast(0L), TimeUnit.NANOSECONDS) }
+        handle.isAlive
+    }
+    check(alive.isEmpty()) { "pid ${alive.joinToString { it.pid().toString() }} of ${process.pid()}'s tree outlived SIGKILL by 10s" }
 }
 
 /**
@@ -68,12 +76,17 @@ internal class LineProcess(command: List<String>, environment: Map<String, Strin
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (true) {
             val left = deadline - System.nanoTime()
-            val line = lines.poll(left.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+            // Checked first: lines that keep coming, none of them the one wanted, can't run it past its deadline.
+            check(left > 0L) { "$name printed no '$prefix' line within ${timeoutMs}ms" }
+            val line = lines.poll(left, TimeUnit.NANOSECONDS)
                 ?: error("$name printed no '$prefix' line within ${timeoutMs}ms")
-            check(line != EOF) { "$name ended (exit ${process.waitFor()}) before printing '$prefix'" }
+            check(line != EOF) { "$name closed its output (${exitOf()}) before printing '$prefix'" }
             if (line.startsWith(prefix)) return line
         }
     }
+
+    /** How the process ended, waiting a second for it: a child can close its stdout and run on. */
+    private fun exitOf(): String = if (process.waitFor(1L, TimeUnit.SECONDS)) "exit ${process.exitValue()}" else "still running"
 
     /** Sends [line] and returns the reply line starting with [replyPrefix]. */
     fun command(line: String, replyPrefix: String, timeoutMs: Long = 10_000L): String {

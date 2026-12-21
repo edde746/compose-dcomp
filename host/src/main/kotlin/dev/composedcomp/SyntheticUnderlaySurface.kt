@@ -19,9 +19,14 @@ internal interface SyntheticUnderlayNative {
  * swapchain) for demonstrating and verifying atomic multi-plane compositing without external
  * video decoders.
  *
- * Neither [renderFrame] nor [resize] waits for the compositor, whose giving back a buffer may wait for the window to show
- * (WARP): [renderFrame] then presents nothing (true, [presentCount] unchanged), and [resize] waits 100 ms at most for
- * the surface's frames in flight, then leaves the new size to a later [renderFrame] (Windows).
+ * On Windows the surface's GPU work runs on a thread of its own, so no call waits for the GPU or the compositor (which,
+ * on WARP, may give no buffer back until the window shows):
+ * - [renderFrame] asks for a frame and returns at once. True means the request was taken, not that a frame was
+ *   presented: a frame the surface can't present yet is replaced by the next one asked for, and the latest is
+ *   presented once the compositor gives a buffer back. [presentCount] counts the frames actually presented.
+ * - [resize] waits 100 ms at most for the new size. Past that the surface applies the latest size itself, as soon as
+ *   its earlier frames have run, and presents its latest frame at that size, with no further call.
+ * - [close] returns at once; the surface releases its GPU objects once the frames it submitted have run.
  *
  * [renderFrame] and [presentCount] run on any thread under the surface's own lock. [resize] (which may move the
  * plane the surface is attached to) and the native destruction run on the window's UI thread, ordered with the

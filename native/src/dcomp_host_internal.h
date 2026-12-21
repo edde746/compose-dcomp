@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -238,10 +239,31 @@ struct DcompWindow {
     std::vector<DcompPlane*> overlay_planes;
 };
 
+// A synthetic underlay's GPU and DXGI work (recording, Present, ResizeBuffers, waiting for its queue, releasing its
+// objects) runs on its own thread, which no caller waits for without a bound: Present may wait for the window's
+// message thread, and its queue for DWM, which on WARP may give no buffer back until the window shows. Callers only
+// post requests under mutex.
 struct DcompSyntheticUnderlay {
+    // Shared with callers, under mutex.
     std::mutex mutex;
+    std::condition_variable resized_cv;
+    HANDLE wake_event{nullptr};     // set under mutex for each request
+    bool closed{false};             // destroy: no more work; the thread releases everything once the queue ran
+    bool frame_requested{false};
+    float phase_seconds{0.0f};      // the latest frame's phase, drawn again after a resize
+    uint32_t want_width{1};         // the latest size asked for
+    uint32_t want_height{1};
+    uint32_t have_width{1};         // the buffers' size
+    uint32_t have_height{1};
+    uint64_t resize_requested{0};   // resize calls so far
+    uint64_t resize_done{0};        // the resize calls applied (or given up) so far
+    DcompResult resize_result{DCOMP_OK};
+    DcompResult failed{DCOMP_OK};   // the surface can't render any more (device lost, buffers lost): every call
+    DcompResult reported{DCOMP_OK}; // an error the thread hit that no caller saw yet: the next call returns it once
+    std::atomic<uint64_t> present_count{0};
+
+    // The surface's thread's own (create's before the thread starts).
     ComPtr<ID3D12Device> device;
-    ComPtr<IDXGIFactory6> dxgi_factory;
     ComPtr<ID3D12CommandQueue> command_queue;
     ComPtr<ID3D12CommandAllocator> allocators[kSwapChainBufferCount];
     ComPtr<ID3D12GraphicsCommandList> cmd_list;
@@ -251,16 +273,22 @@ struct DcompSyntheticUnderlay {
     ComPtr<ID3D12Resource> backbuffers[kSwapChainBufferCount];
     ComPtr<ID3D12Fence> fence;
     HANDLE fence_event{nullptr};
-    uint64_t fence_value{0};
+    uint64_t fence_value{0};        // the last value the queue was asked to signal
     uint64_t backbuffer_fence_values[kSwapChainBufferCount]{};
+    bool untracked{false};          // work was submitted whose Signal failed: no fence value covers it yet
     uint32_t width{1};
     uint32_t height{1};
-    // A resize that waits for the queue to go idle (0 = none): applied by resize or a later render_frame.
-    uint32_t pending_width{0};
-    uint32_t pending_height{0};
-    float last_phase_seconds{0.0f};
-    std::atomic<uint64_t> present_count{0};
 };
+
+// Test seams for the synthetic underlay (native tests only; null in the library, where the real calls run).
+struct DcompSynthTestHooks {
+    std::atomic<HRESULT (*)(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value)> signal{nullptr};
+    std::atomic<HRESULT (*)(IDXGISwapChain3* swap_chain)> present{nullptr};
+};
+extern DcompSynthTestHooks g_synth_test_hooks;
+
+// Waits up to timeout_ms for every destroyed synthetic underlay to have released its objects; false on timeout.
+bool dcomp_synth_underlays_wait_released(uint32_t timeout_ms);
 
 // Internal graphics helpers (dcomp_graphics.cpp / dcomp_skia_device_proxy.cpp)
 ID3D12Device* dcomp_create_skia_device_proxy(ID3D12Device* real_device);

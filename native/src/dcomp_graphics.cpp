@@ -725,6 +725,9 @@ DCOMP_API DcompResult dcomp_report_live_objects(uint32_t* out_live_count) {
     if (FAILED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(&dxgi_debug)))) {
         return DCOMP_OK;
     }
+    // A destroyed synthetic underlay releases its objects on its own thread once its queue ran; one still waiting
+    // after this is reported.
+    dcomp_synth_underlays_wait_released(2000);
 
     ComPtr<IDXGIInfoQueue> dxgi_info_queue;
     const bool has_queue = SUCCEEDED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(&dxgi_info_queue)));

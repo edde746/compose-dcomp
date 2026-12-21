@@ -139,6 +139,8 @@ internal fun runM3DesktopFeaturesHardening() {
     val cursorResizeExactOk = AtomicBoolean(false)
     val titleWin32Ok = AtomicBoolean(false)
     val iconWin32Ok = AtomicBoolean(false)
+    val iconChurnGrowth = AtomicReference<Pair<Int, Int>?>(null)
+    val lastIcons = AtomicReference<Pair<Long, Long>?>(null)
     val darkTitleBarWin32Ok = AtomicBoolean(false)
     val dpiChangedOk = AtomicBoolean(false)
 
@@ -281,6 +283,25 @@ internal fun runM3DesktopFeaturesHardening() {
                         smallOnlySmall != 0L && smallOnlySmall != bothSmall && smallOnlyBig == bothBig &&
                         bigOnlyBig != 0L && bigOnlyBig != bothBig && bigOnlySmall == smallOnlySmall,
                 )
+                // Replacing the icons frees the ones replaced: 40 rounds of Both, Small and Big leave the process's
+                // USER objects (the HICONs) and GDI objects (their bitmaps) where they were.
+                val userBeforeChurn = Win32TestBridge.guiObjects(user = true)
+                val gdiBeforeChurn = Win32TestBridge.guiObjects(user = false)
+                val smallBytes = ByteArray(16 * 16 * 4) { if (it % 4 == 3) 0xFF.toByte() else 0x80.toByte() }
+                repeat(40) {
+                    windowState.setIconBgra(iconBytes, 32, 32)
+                    windowState.setIconBgra(smallBytes, 16, 16, WindowIconSize.Small)
+                    windowState.setIconBgra(iconBytes, 32, 32, WindowIconSize.Big)
+                    delay(5L)
+                }
+                delay(80L)
+                iconChurnGrowth.set(
+                    (Win32TestBridge.guiObjects(user = true) - userBeforeChurn) to (Win32TestBridge.guiObjects(user = false) - gdiBeforeChurn),
+                )
+                // The window's last two icons, which its teardown destroys.
+                val lastBig = Win32TestBridge.getWindowIcon(hwnd, big = true)
+                val lastSmall = Win32TestBridge.getWindowIcon(hwnd, big = false)
+                if (Win32TestBridge.isIconAlive(lastBig) && Win32TestBridge.isIconAlive(lastSmall)) lastIcons.set(lastBig to lastSmall)
                 titleWin32Ok.set(Win32TestBridge.getWindowText(hwnd) == "compose-dcomp M3 Updated Title")
                 darkTitleBarWin32Ok.set(Win32TestBridge.isDarkTitleBarEnabled(hwnd))
 
@@ -438,6 +459,11 @@ internal fun runM3DesktopFeaturesHardening() {
         }
     }
 
+    val iconsAfterTeardown = lastIcons.get()?.let { (big, small) -> Win32TestBridge.isIconAlive(big) to Win32TestBridge.isIconAlive(small) }
+    println(
+        "  iconChurn(120 replacements) userObjects=+${iconChurnGrowth.get()?.first} gdiObjects=+${iconChurnGrowth.get()?.second}; " +
+            "last icons alive after the window's teardown (big, small)=$iconsAfterTeardown",
+    )
     println(
         "  dispatchersMain=${dispatchersMainOk.get()} clipboard=${clipboardRoundTripOk.get()} " +
             "typed=\"${typedResultRef.get()}\" ctrlC=\"${copiedClipboardRef.get()}\" ctrlV=\"${pastedResultRef.get()}\" " +
@@ -458,6 +484,14 @@ internal fun runM3DesktopFeaturesHardening() {
     check(cursorResizeExactOk.get()) { "M3-1 failed: HCURSOR did not match exact IDC_SIZEWE handle!" }
     check(titleWin32Ok.get()) { "M3-1 failed: GetWindowTextW did not match updated title!" }
     check(iconWin32Ok.get()) { "M3-1 failed: WM_GETICON's small and big icons don't follow setIconBgra's Both, Small and Big!" }
+    val churn = checkNotNull(iconChurnGrowth.get()) { "M3-1 failed: the icon replacement rounds didn't run" }
+    check(churn.first <= 2 && churn.second <= 2) {
+        "M3-1 failed: 120 icon replacements grew the process's USER objects by ${churn.first} and GDI objects by ${churn.second}: replaced icons leak"
+    }
+    checkNotNull(iconsAfterTeardown) { "M3-1 failed: the window's last icons weren't live HICONs before its teardown" }
+    check(iconsAfterTeardown == (false to false)) {
+        "M3-1 failed: the window's teardown left its last icons alive (big, small)=$iconsAfterTeardown"
+    }
     check(darkTitleBarWin32Ok.get()) { "M3-1 failed: DwmGetWindowAttribute dark titlebar not enabled!" }
     check(topmostOk.get()) { "M3-1 failed: alwaysOnTop WS_EX_TOPMOST toggle failed" }
     check(minMaxClampOk.get()) { "M3-1 failed: min/max size clamping failed!" }

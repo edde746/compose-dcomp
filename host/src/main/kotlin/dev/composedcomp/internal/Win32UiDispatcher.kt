@@ -206,6 +206,22 @@ internal class Win32UiDispatcher(
         }
     }
 
+    /** How long the UI thread may wait for work: 0 when work is ready, -1 with nothing due (until a post's wake). */
+    fun nextWaitNanos(): Long {
+        if (!immediateQueue.isEmpty()) return 0L
+        synchronized(delayedLock) {
+            while (delayedSet.isNotEmpty()) {
+                val head = delayedSet.first()
+                if (head.cancelled) {
+                    delayedSet.pollFirst()
+                    continue
+                }
+                return (head.deadlineNanos - System.nanoTime()).coerceAtLeast(0L)
+            }
+            return -1L
+        }
+    }
+
     fun nextTimeoutMillis(maxWaitMs: Long = 1000L): Int {
         if (!immediateQueue.isEmpty()) return 0
         val now = System.nanoTime()

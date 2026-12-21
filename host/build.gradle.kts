@@ -37,6 +37,18 @@ val shimsOnly = configurations.create("shimsOnly") {
     isTransitive = false
 }
 
+// The last ABI-4 release's host jar, whose native library nativeSmokeTest loads to see the ABI mismatch.
+val abi4Host = configurations.create("abi4Host") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+    attributes {
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    }
+}
+
 dependencies {
     // Shims MUST come before ui-desktop and foundation-desktop on the runtime classpath.
     api(project(":shims"))
@@ -54,6 +66,7 @@ dependencies {
 
     testImplementation(kotlin("test"))
     testImplementation(skikoRuntimeArtifact)
+    abi4Host("dev.edde746:compose-dcomp-host:0.3.0")
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
@@ -90,12 +103,40 @@ tasks.named<Jar>("jar") {
 
 tasks.test {
     useJUnitPlatform()
+    filter { excludeTestsMatching("dev.composedcomp.internal.NativeAbiSmokeTest") }
     inputs.files(shimsOnly)
     doFirst {
         val shimsFiles = shimsOnly.files
         val shimsPaths = shimsFiles.map { it.absolutePath }.toSet()
         val rest = classpath.files.filter { it.absolutePath !in shimsPaths }
         classpath = files(shimsFiles) + files(rest)
+    }
+}
+
+val abi4Native = tasks.register<Sync>("abi4Native") {
+    from({ zipTree(abi4Host.singleFile) }) {
+        include("natives/$hostArchTag/$nativeLibFileName")
+        eachFile { path = name }
+    }
+    includeEmptyDirs = false
+    into(layout.buildDirectory.dir("abi4-native"))
+}
+
+// The staged host/native pair without a window, after the native library is built: the host jar with it bundled loads,
+// answers ABI 5 and its ABI-5 exports, and the 0.3.0 release's library (ABI 4) fails with the explicit version mismatch.
+tasks.register<Test>("nativeSmokeTest") {
+    description = "Loads the host jar's bundled native library (built first) and an ABI-4 one, without a window."
+    group = "verification"
+    useJUnitPlatform()
+    filter { includeTestsMatching("dev.composedcomp.internal.NativeAbiSmokeTest") }
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    val jar = tasks.named<Jar>("jar")
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = files(shimsOnly) + sourceSets.test.get().output + files(jar) + configurations.testRuntimeClasspath.get()
+    inputs.files(abi4Native)
+    doFirst {
+        systemProperty("compose.dcomp.smoke.abi4Native", abi4Native.get().destinationDir.resolve(nativeLibFileName).absolutePath)
+        systemProperty("compose.dcomp.smoke.classpath", classpath.asPath)
     }
 }
 

@@ -1,10 +1,11 @@
 name: ci
 
 # Every push and pull request: builds and tests all 4 native hosts (Windows x64/arm64 dcomp_host.dll, Linux Wayland
-# x64/arm64 libdcomp_host.so with zero X11/GLX linkage), runs unit tests on every platform/arch, stages
-# dev.edde746:compose-dcomp-{shims,host} with all 4 native binaries and ProGuard rules bundled, checks archives, and
-# runs consumer-check under --limit-modules without java.desktop. A release (publish.yml) requires a push run of this
-# workflow on main to have passed for the tagged commit.
+# x64/arm64 libdcomp_host.so with zero X11/GLX linkage), runs unit tests and the native ABI smoke test (the host jar's
+# bundled library loads and answers ABI 5; 0.3.0's ABI-4 library fails with the version mismatch) on every
+# platform/arch, stages dev.edde746:compose-dcomp-{shims,host} with all 4 native binaries and ProGuard rules bundled,
+# checks archives, and runs consumer-check under --limit-modules without java.desktop. A release (publish.yml) requires
+# a push run of this workflow on main to have passed for the tagged commit.
 on:
   push:
     branches: ["**"]
@@ -61,8 +62,8 @@ jobs:
               throw "Expected PE machine 0x${{ matrix.expected_pe_machine }}, got 0x$hex"
             }
           '
-      - name: Run Windows unit tests (${{ matrix.arch }})
-        run: ./gradlew :shims:test :host:test
+      - name: Run Windows unit tests and the native ABI smoke test (${{ matrix.arch }})
+        run: ./gradlew :shims:test :host:test :host:nativeSmokeTest
       - name: Upload dcomp_host.dll (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -112,8 +113,8 @@ jobs:
             echo "::error::libdcomp_host.so must not link X11/GLX/XCB!"
             exit 1
           fi
-      - name: Run Linux unit tests (${{ matrix.arch }})
-        run: ./gradlew :shims:test :host:test
+      - name: Run Linux unit tests and the native ABI smoke test (${{ matrix.arch }})
+        run: ./gradlew :shims:test :host:test :host:nativeSmokeTest
       - name: Upload libdcomp_host.so (${{ matrix.arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -20,7 +20,7 @@ import java.security.MessageDigest
 import java.util.Locale
 
 internal object DcompAbi {
-    const val ABI_VERSION: Int = 4
+    const val ABI_VERSION: Int = 5
 
     const val OK: Int = 0
     const val ERR_INVALID_ARG: Int = 1
@@ -92,6 +92,10 @@ internal object DcompAbi {
     const val SYSTEM_THEME_UNKNOWN: Int = 0
     const val SYSTEM_THEME_LIGHT: Int = 1
     const val SYSTEM_THEME_DARK: Int = 2
+
+    const val ICON_SIZE_BOTH: Int = 0
+    const val ICON_SIZE_SMALL: Int = 1
+    const val ICON_SIZE_BIG: Int = 2
 
     const val IME_PURPOSE_NORMAL: Int = 0
     const val IME_PURPOSE_PASSWORD: Int = 1
@@ -408,7 +412,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private val mhSetAlwaysOnTop by lazyDowncall("dcomp_window_set_always_on_top", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhSetMinMaxSize by lazyDowncall("dcomp_window_set_min_max_size", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhSetDarkTitlebar by lazyDowncall("dcomp_window_set_dark_titlebar", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
-    private val mhSetIconBgra by lazyDowncall("dcomp_window_set_icon_bgra", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhSetIconBgraSized by lazyDowncall("dcomp_window_set_icon_bgra_sized", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhGetPlacement by lazyDowncall("dcomp_window_get_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhSetPlacement by lazyDowncall("dcomp_window_set_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhSetBoundsPx by lazyDowncall("dcomp_window_set_bounds_px", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
@@ -426,6 +430,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     private val mhBeginResize by lazyDowncall("dcomp_window_begin_resize", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhShowWindowMenu by lazyDowncall("dcomp_window_show_window_menu", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhGetSystemTheme by lazyDowncall("dcomp_get_system_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhGetShellTheme by lazyDowncall("dcomp_get_shell_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     private val mhGetDoubleClickTimeMs by lazyDowncall("dcomp_get_double_click_time_ms", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     private val mhGetDoubleClickSizePx by lazyDowncall(
         "dcomp_window_get_double_click_size_px",
@@ -746,14 +751,15 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     fun setMinMaxSize(win: MemorySegment, minW: Int, minH: Int, maxW: Int, maxH: Int) { mhSetMinMaxSize.invokeExact(win, minW, minH, maxW, maxH) }
     fun setDarkTitlebar(win: MemorySegment, enabled: Boolean) { mhSetDarkTitlebar.invokeExact(win, if (enabled) 1 else 0) }
 
-    fun setIconBgra(win: MemorySegment, bgra: ByteArray, width: Int, height: Int): Int {
+    /** [size] is one of [DcompAbi]'s `ICON_SIZE_*`. */
+    fun setIconBgra(win: MemorySegment, size: Int, bgra: ByteArray, width: Int, height: Int): Int {
         if (width !in 1..4096 || height !in 1..4096) return DcompAbi.ERR_INVALID_ARG
         val requiredBytes = width.toLong() * height.toLong() * 4L
         if (bgra.size.toLong() < requiredBytes) return DcompAbi.ERR_INVALID_ARG
         return Arena.ofConfined().use { arena ->
             val seg = arena.allocate(requiredBytes)
             MemorySegment.copy(bgra, 0, seg, ValueLayout.JAVA_BYTE, 0L, requiredBytes.toInt())
-            mhSetIconBgra.invokeExact(win, seg, width, height) as Int
+            mhSetIconBgraSized.invokeExact(win, size, seg, width, height) as Int
         }
     }
 
@@ -850,6 +856,7 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     fun beginResize(win: MemorySegment, edge: Int) { mhBeginResize.invokeExact(win, edge) }
     fun showWindowMenu(win: MemorySegment, xPx: Int, yPx: Int) { mhShowWindowMenu.invokeExact(win, xPx, yPx) }
     fun getSystemTheme(): Int = mhGetSystemTheme.invokeExact() as Int
+    fun getShellTheme(): Int = mhGetShellTheme.invokeExact() as Int
     fun getDoubleClickTimeMs(): Long = (mhGetDoubleClickTimeMs.invokeExact() as Int).toLong().coerceIn(100L, 2000L)
     fun getDoubleClickSizePx(win: MemorySegment): Pair<Int, Int> = Arena.ofConfined().use { arena ->
         val outW = arena.allocate(ValueLayout.JAVA_INT)

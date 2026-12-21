@@ -445,7 +445,7 @@ internal object Win32TestBridge {
         String(bytes, StandardCharsets.UTF_16LE)
     }
 
-    fun getWindowIcon(hwnd: Long): Long = sendMessage(hwnd, WM_GETICON, 1L /* ICON_BIG */, 0L)
+    fun getWindowIcon(hwnd: Long, big: Boolean = true): Long = sendMessage(hwnd, WM_GETICON, if (big) 1L /* ICON_BIG */ else 0L /* ICON_SMALL */, 0L)
 
     fun isDarkTitleBarEnabled(hwnd: Long): Boolean = Arena.ofConfined().use { arena ->
         val out = arena.allocate(ValueLayout.JAVA_INT)

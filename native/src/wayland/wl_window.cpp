@@ -2030,10 +2030,23 @@ DCOMP_API DcompResult dcomp_window_set_icon_bgra(
     uint32_t width,
     uint32_t height
 ) {
+    return dcomp_window_set_icon_bgra_sized(win, DCOMP_ICON_SIZE_BOTH, bgra_pixels, width, height);
+}
+
+DCOMP_API DcompResult dcomp_window_set_icon_bgra_sized(
+    DcompWindow* win,
+    int32_t size,
+    const uint8_t* bgra_pixels,
+    uint32_t width,
+    uint32_t height
+) {
     if (!win || !bgra_pixels || width == 0 || height == 0 ||
-        width > kWlMaxIconDimension || height > kWlMaxIconDimension) {
+        width > kWlMaxIconDimension || height > kWlMaxIconDimension ||
+        size < DCOMP_ICON_SIZE_BOTH || size > DCOMP_ICON_SIZE_BIG) {
         return DCOMP_ERR_INVALID_ARG;
     }
+    // A toplevel has one icon: the small one is the title bar's on Windows alone.
+    if (size == DCOMP_ICON_SIZE_SMALL) return DCOMP_OK;
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     if (win->icon_mgr && win->toplevel && win->shm) {
         if (win->current_icon) {

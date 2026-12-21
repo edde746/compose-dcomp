@@ -23,10 +23,13 @@ internal interface SyntheticUnderlayNative {
  * on WARP, may give no buffer back until the window shows):
  * - [renderFrame] asks for a frame and returns at once. True means the request was taken, not that a frame was
  *   presented: a frame the surface can't present yet is replaced by the next one asked for, and the latest is
- *   presented once the compositor gives a buffer back. [presentCount] counts the frames actually presented.
+ *   presented once the compositor gives a buffer back (on WARP, once the window is visible). [presentCount] counts
+ *   successful DXGI present submissions, not frames known to have reached the screen.
  * - [resize] waits 100 ms at most for the new size. Past that the surface applies the latest size itself, as soon as
  *   its earlier frames have run, and presents its latest frame at that size, with no further call.
- * - [close] returns at once; the surface releases its GPU objects once the frames it submitted have run.
+ * - [close] returns at once; the surface releases its GPU objects once the frames it submitted have run. A surface
+ *   whose frames can't run (a stalled GPU queue) keeps its objects until they do or the device is lost; while 4 such
+ *   surfaces wait, [DirectCompositionWindowScope.createSyntheticUnderlay] fails.
  *
  * [renderFrame] and [presentCount] run on any thread under the surface's own lock. [resize] (which may move the
  * plane the surface is attached to) and the native destruction run on the window's UI thread, ordered with the

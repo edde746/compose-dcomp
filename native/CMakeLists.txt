@@ -6,12 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(WIN32)
-    # The library's objects, shared by the DLL and the native tests that use its internals.
+    # The library's objects but the synthetic underlay's, shared by the DLL and the native test that uses its
+    # internals; each compiles the underlay itself (the test with its fault-injection seams).
     add_library(dcomp_host_objects OBJECT
         src/dcomp_graphics.cpp
         src/dcomp_window.cpp
         src/dcomp_planes.cpp
-        src/dcomp_synth_underlay.cpp
         src/dcomp_skia_device_proxy.cpp
     )
 
@@ -57,7 +57,7 @@ if(WIN32)
             imm32
     )
 
-    add_library(dcomp_host SHARED)
+    add_library(dcomp_host SHARED src/dcomp_synth_underlay.cpp)
     target_link_libraries(dcomp_host PRIVATE dcomp_host_objects)
 
     set_target_properties(dcomp_host PROPERTIES
@@ -76,9 +76,14 @@ if(WIN32)
     endif()
     add_test(NAME win_ime_test COMMAND win_ime_test)
 
-    add_executable(win_synth_underlay_test tests/win_synth_underlay_test.cpp)
+    add_executable(win_synth_underlay_test tests/win_synth_underlay_test.cpp src/dcomp_synth_underlay.cpp)
+    target_compile_definitions(win_synth_underlay_test PRIVATE DCOMP_SYNTH_TEST_HOOKS=1)
     target_link_libraries(win_synth_underlay_test PRIVATE dcomp_host_objects)
+    # It loads the DLL next to it (the unload check).
+    add_dependencies(win_synth_underlay_test dcomp_host)
     add_test(NAME win_synth_underlay_test COMMAND win_synth_underlay_test)
+    # 77: no desktop session with DWM (a service's session), where no composition swap chain can be made.
+    set_tests_properties(win_synth_underlay_test PROPERTIES SKIP_RETURN_CODE 77)
 elseif(UNIX AND NOT APPLE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WAYLAND_DEPS REQUIRED IMPORTED_TARGET

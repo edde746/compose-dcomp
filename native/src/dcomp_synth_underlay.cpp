@@ -4,16 +4,18 @@
 #include <chrono>
 #include <cmath>
 #include <new>
-#include <system_error>
 
+#ifdef DCOMP_SYNTH_TEST_HOOKS
 DcompSynthTestHooks g_synth_test_hooks;
+#endif
 
 namespace {
 
-// Surfaces destroyed (or still live) whose thread hasn't released their objects yet.
+// Surfaces whose thread hasn't released their objects yet (live or destroyed), and those destroyed among them.
 std::mutex g_unreleased_mutex;
 std::condition_variable g_unreleased_cv;
 uint32_t g_unreleased = 0;
+uint32_t g_retaining = 0;
 
 // How long resize waits for the surface's thread to apply the new size before leaving it to that thread.
 constexpr auto kResizeWait = std::chrono::milliseconds(100);
@@ -22,19 +24,44 @@ constexpr DWORD kPollMs = 10;
 constexpr DWORD kSignalRetryMs = 100;
 // How often a destroyed surface whose queue hasn't run checks whether its device was removed.
 constexpr DWORD kRetireCheckMs = 1000;
+// How often a frame waiting for its window to show checks it.
+constexpr DWORD kHiddenPollMs = 16;
 
 DcompResult hr_result(HRESULT hr, DcompResult otherwise) {
     return dcomp_is_device_lost_hr(hr) ? DCOMP_ERR_DEVICE_LOST : otherwise;
 }
 
 HRESULT queue_signal(DcompSyntheticUnderlay* s, uint64_t value) {
-    const auto hook = g_synth_test_hooks.signal.load(std::memory_order_acquire);
-    return hook ? hook(s->command_queue.Get(), s->fence.Get(), value) : s->command_queue->Signal(s->fence.Get(), value);
+#ifdef DCOMP_SYNTH_TEST_HOOKS
+    if (const auto hook = g_synth_test_hooks.signal.load()) return hook(s->command_queue.Get(), s->fence.Get(), value);
+#endif
+    return s->command_queue->Signal(s->fence.Get(), value);
 }
 
 HRESULT swap_chain_present(DcompSyntheticUnderlay* s) {
-    const auto hook = g_synth_test_hooks.present.load(std::memory_order_acquire);
-    return hook ? hook(s->swap_chain.Get()) : s->swap_chain->Present(0, 0);
+#ifdef DCOMP_SYNTH_TEST_HOOKS
+    if (const auto hook = g_synth_test_hooks.present.load()) return hook(s->swap_chain.Get());
+#endif
+    return s->swap_chain->Present(0, 0);
+}
+
+HRESULT swap_chain_resize(DcompSyntheticUnderlay* s, uint32_t w, uint32_t h) {
+#ifdef DCOMP_SYNTH_TEST_HOOKS
+    if (const auto hook = g_synth_test_hooks.resize.load()) return hook(s->swap_chain.Get(), w, h);
+#endif
+    return s->swap_chain->ResizeBuffers(kSwapChainBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+}
+
+// Registers fence_event for target unless a registration for it is still pending (each one stays with the fence until
+// it completes). False when registration failed: the caller polls.
+bool arm_fence_event(DcompSyntheticUnderlay* s, uint64_t target) {
+    if (s->armed == target && s->fence->GetCompletedValue() < target) return true;
+    if (FAILED(s->fence->SetEventOnCompletion(target, s->fence_event))) {
+        s->armed = 0;
+        return false;
+    }
+    s->armed = target;
+    return true;
 }
 
 DcompResult acquire_buffers(DcompSyntheticUnderlay* s) {
@@ -83,7 +110,7 @@ DcompResult cover_untracked(DcompSyntheticUnderlay* s) {
 // ones again); otherwise the surface has failed.
 DcompResult resize_buffers(DcompSyntheticUnderlay* s, uint32_t w, uint32_t h, bool* usable) {
     for (auto& b : s->backbuffers) b.Reset();
-    const HRESULT hr = s->swap_chain->ResizeBuffers(kSwapChainBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    const HRESULT hr = swap_chain_resize(s, w, h);
     if (SUCCEEDED(hr)) {
         s->width = w;
         s->height = h;
@@ -205,16 +232,25 @@ DcompResult take_error(DcompSyntheticUnderlay* s) {
 
 // Once destroyed: releases the objects after the queue ran everything submitted, or once the device is lost.
 void retire(DcompSyntheticUnderlay* s) {
+    bool retaining = false;  // counted in g_retaining: waiting for its queue
+    auto count_retaining = [&retaining] {
+        if (retaining) return;
+        std::lock_guard<std::mutex> lock(g_unreleased_mutex);
+        ++g_retaining;
+        retaining = true;
+    };
     for (;;) {
         if (s->device->GetDeviceRemovedReason() != S_OK) break;
         const DcompResult covered = cover_untracked(s);
         if (covered == DCOMP_ERR_DEVICE_LOST) break;
         if (covered != DCOMP_OK) {
+            count_retaining();
             Sleep(kSignalRetryMs);
             continue;
         }
         if (s->fence->GetCompletedValue() >= s->fence_value) break;  // UINT64_MAX: lost
-        if (SUCCEEDED(s->fence->SetEventOnCompletion(s->fence_value, s->fence_event))) {
+        count_retaining();
+        if (arm_fence_event(s, s->fence_value)) {
             WaitForSingleObject(s->fence_event, kRetireCheckMs);
         } else {
             Sleep(kPollMs);
@@ -225,11 +261,16 @@ void retire(DcompSyntheticUnderlay* s) {
     {
         std::lock_guard<std::mutex> lock(g_unreleased_mutex);
         --g_unreleased;
+        if (retaining) --g_retaining;
     }
     g_unreleased_cv.notify_all();
 }
 
-void run(DcompSyntheticUnderlay* s) {
+// The surface's thread. It holds a reference to this library, released as it exits, so a caller unloading the
+// library (after destroy) doesn't unload code the thread still runs.
+DWORD WINAPI run(void* param) {
+    auto* s = static_cast<DcompSyntheticUnderlay*>(param);
+    const HMODULE module = s->module;
     SetThreadDescription(GetCurrentThread(), L"dcomp synthetic underlay");
     for (;;) {
         bool frame = false;
@@ -278,8 +319,9 @@ void run(DcompSyntheticUnderlay* s) {
                         std::lock_guard<std::mutex> lock(s->mutex);
                         s->have_width = s->width;
                         s->have_height = s->height;
-                        if (r != DCOMP_OK && usable) {
-                            // Keep the old size: a resize back to it is a no-op, another size tries again.
+                        if (r != DCOMP_OK && usable && s->resize_requested == resize_seq) {
+                            // Keep the old size: a resize back to it is a no-op, another size tries again. A newer
+                            // request is kept: the next step applies it.
                             s->want_width = s->width;
                             s->want_height = s->height;
                         }
@@ -292,6 +334,8 @@ void run(DcompSyntheticUnderlay* s) {
                     s->resized_cv.notify_all();
                     continue;
                 }
+            } else if (frame && s->hold_until_visible && !IsWindowVisible(s->hold_until_visible)) {
+                timeout = kHiddenPollMs;
             } else if (frame) {
                 const uint32_t idx = s->swap_chain->GetCurrentBackBufferIndex();
                 if (idx >= kSwapChainBufferCount) {
@@ -327,7 +371,7 @@ void run(DcompSyntheticUnderlay* s) {
         HANDLE handles[2] = { s->wake_event, s->fence_event };
         DWORD count = 1;
         if (wait_for != 0) {
-            if (SUCCEEDED(s->fence->SetEventOnCompletion(wait_for, s->fence_event))) {
+            if (arm_fence_event(s, wait_for)) {
                 count = 2;
             } else {
                 timeout = kPollMs;
@@ -336,6 +380,7 @@ void run(DcompSyntheticUnderlay* s) {
         WaitForMultipleObjects(count, handles, FALSE, timeout);
     }
     retire(s);
+    FreeLibraryAndExitThread(module, 0);
 }
 
 }  // namespace
@@ -353,6 +398,10 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t wid
     }
     *out_synth = nullptr;
 
+    {
+        std::lock_guard<std::mutex> lock(g_unreleased_mutex);
+        if (g_retaining >= kSynthMaxRetaining) return DCOMP_ERR_OUT_OF_MEMORY;
+    }
     auto* s = new (std::nothrow) DcompSyntheticUnderlay();
     if (!s) return DCOMP_ERR_OUT_OF_MEMORY;
     auto fail = [s](DcompResult r) {
@@ -362,6 +411,7 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t wid
     };
 
     s->device = win->device;
+    if (win->is_warp) s->hold_until_visible = win->hwnd;
     s->width = std::max<uint32_t>(1u, width);
     s->height = std::max<uint32_t>(1u, height);
 
@@ -413,19 +463,23 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t wid
 
     s->want_width = s->have_width = s->width;
     s->want_height = s->have_height = s->height;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&run), &s->module)) {
+        return fail(DCOMP_ERR_WIN32);
+    }
     {
         std::lock_guard<std::mutex> lock(g_unreleased_mutex);
         ++g_unreleased;
     }
-    try {
-        std::thread(run, s).detach();
-    } catch (const std::system_error&) {
+    const HANDLE thread = CreateThread(nullptr, 0, run, s, 0, nullptr);
+    if (!thread) {
         {
             std::lock_guard<std::mutex> lock(g_unreleased_mutex);
             --g_unreleased;
         }
+        FreeLibrary(s->module);
         return fail(DCOMP_ERR_WIN32);
     }
+    CloseHandle(thread);
     *out_synth = s;
     return DCOMP_OK;
 }

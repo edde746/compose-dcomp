@@ -1850,6 +1850,9 @@ DCOMP_API int32_t dcomp_window_is_configured(DcompWindow* win) {
     return (win && win->hwnd) ? 1 : 0;
 }
 
+// Windows starts moves and resizes from the window (WM_NCLBUTTONDOWN), not from an input serial.
+DCOMP_API void dcomp_window_set_active_gesture(DcompWindow*, int32_t, int32_t) {}
+
 DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {
     if (!win || !win->hwnd || win->fullscreen) return;
     win->active_mouse_buttons = 0;

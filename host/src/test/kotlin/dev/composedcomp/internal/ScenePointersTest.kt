@@ -2,6 +2,9 @@ package dev.composedcomp.internal
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeCanvas
@@ -42,6 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import org.jetbrains.skia.Surface
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ScenePointersTest {
@@ -97,10 +102,9 @@ class ScenePointersTest {
             scene.draw(surface.canvas.asComposeCanvas())
         }
 
-        fun touch(phase: Int, x: Float, y: Float = 50f, id: Int = 0) {
+        fun touch(phase: Int, x: Float, y: Float = 50f, id: Int = 0): Boolean {
             time += 16
-            pointers.sendTouch(scene, id, phase, Offset(x, y), 1f, mods, time)
-            frames()
+            return pointers.sendTouch(scene, id, phase, Offset(x, y), 1f, mods, time).also { frames() }
         }
 
         fun mouse(
@@ -110,11 +114,11 @@ class ScenePointersTest {
             held: Boolean = false,
             button: PointerButton? = null,
             wheel: Offset = Offset.Zero,
-        ) {
+        ): Boolean {
             time += 16
             val buttons = if (held) PointerButtons(isPrimaryPressed = true) else PointerButtons()
-            pointers.sendMouse(scene, type, Offset(x, y), buttons, mods, time, scrollDelta = wheel, button = button)
-            frames()
+            return pointers.sendMouse(scene, type, Offset(x, y), buttons, mods, time, scrollDelta = wheel, button = button)
+                .also { frames() }
         }
 
         fun click(x: Float, y: Float = 50f) {
@@ -137,10 +141,15 @@ class ScenePointersTest {
     /** A 400×100 px horizontally scrolling row of 100×100 px cells; cell i spans x 100i..100i+100. */
     private class Posters {
         val clicks = IntArray(10)
+        val hovered = BooleanArray(10)
         val scroll = ScrollState(0)
         val content: @Composable Harness.() -> Unit = {
             Row(Modifier.horizontalScroll(scroll)) {
-                repeat(10) { i -> Box(Modifier.size(100.dp).clickable { clicks[i]++ }) }
+                repeat(10) { i ->
+                    val source = remember { MutableInteractionSource() }
+                    hovered[i] = source.collectIsHoveredAsState().value
+                    Box(Modifier.size(100.dp).hoverable(source).clickable { clicks[i]++ })
+                }
             }
         }
     }
@@ -165,7 +174,7 @@ class ScenePointersTest {
         val p = Posters()
         Harness(content = p.content).use { h ->
             h.touch(1, 50f)
-            h.mouse(PointerEventType.Press, 250f, held = true, button = PointerButton.Primary)
+            assertFalse(h.mouse(PointerEventType.Press, 250f, held = true, button = PointerButton.Primary), "dropped: no gesture")
             h.touch(3, 50f)
             assertEquals(1, p.clicks[0], "the finger's tap")
             h.mouse(PointerEventType.Move, 260f, held = true) // button still down after the finger lifted
@@ -182,8 +191,8 @@ class ScenePointersTest {
         val p = Posters()
         Harness(content = p.content).use { h ->
             h.mouse(PointerEventType.Enter, 50f)
-            h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary)
-            h.touch(1, 250f, id = 3)
+            assertTrue(h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary))
+            assertFalse(h.touch(1, 250f, id = 3), "dropped: no gesture")
             h.touch(3, 250f, id = 3)
             assertEquals(true, h.pressed[PointerType.Mouse], "the mouse button is still down after the touch")
             assertEquals(0, p.clicks[2], "the touch was dropped")
@@ -213,6 +222,51 @@ class ScenePointersTest {
             h.touch(2, 350f, id = 7)
             h.touch(3, 350f, id = 7)
             assertEquals(0, p.clicks[3], "a contact's move and up after a cancel without a new down are dropped")
+        }
+    }
+
+    @Test
+    fun `a mouse click dropped during a touch does not swallow the next stationary click in either release order`() {
+        for (releaseDuringTouch in listOf(true, false)) {
+            val p = Posters()
+            Harness(content = p.content).use { h ->
+                h.mouse(PointerEventType.Move, 250f)
+                h.touch(1, 50f)
+                h.mouse(PointerEventType.Press, 250f, held = true, button = PointerButton.Primary)
+                if (releaseDuringTouch) h.mouse(PointerEventType.Release, 250f, button = PointerButton.Primary)
+                h.touch(3, 50f)
+                if (!releaseDuringTouch) h.mouse(PointerEventType.Release, 250f, button = PointerButton.Primary)
+                assertEquals(0, p.clicks[2], "the dropped click does nothing (releaseDuringTouch=$releaseDuringTouch)")
+                assertTrue(h.mouse(PointerEventType.Press, 250f, held = true, button = PointerButton.Primary), "the next press reaches the scene (releaseDuringTouch=$releaseDuringTouch)")
+                h.mouse(PointerEventType.Release, 250f, button = PointerButton.Primary)
+                assertEquals(1, p.clicks[2], "the next click without moving clicks (releaseDuringTouch=$releaseDuringTouch)")
+            }
+        }
+    }
+
+    @Test
+    fun `hover leaves when a finger goes down and comes back where the mouse is when the last finger lifts`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.mouse(PointerEventType.Enter, 50f)
+            assertTrue(p.hovered[0])
+            h.touch(1, 350f)
+            assertFalse(p.hovered[0], "the touch ends the mouse's hover")
+            h.mouse(PointerEventType.Move, 150f) // dropped while the finger is down
+            h.touch(3, 350f)
+            assertFalse(p.hovered[0])
+            assertTrue(p.hovered[1], "hover is restored at the mouse's current position")
+
+            h.touch(1, 350f)
+            h.mouse(PointerEventType.Exit, 150f)
+            h.touch(3, 350f)
+            assertEquals(0, p.hovered.count { it }, "a mouse that left during the touch hovers nothing")
+            h.mouse(PointerEventType.Enter, 250f)
+            assertTrue(p.hovered[2])
+
+            h.touch(1, 350f)
+            h.cancel()
+            assertTrue(p.hovered[2], "a cancelled touch hands hover back too")
         }
     }
 

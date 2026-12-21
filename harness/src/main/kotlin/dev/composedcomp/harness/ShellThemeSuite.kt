@@ -254,6 +254,9 @@ private object SettingsSideEffects {
     private const val CUSTOM_BYTES = "themes-custom"
     // The other files under Themes, for the report: "<relative path>\t<size>\t<modification time>" lines.
     private const val OTHERS = "themes-others"
+    // 0.4.0's journal: the whole Themes folder, a "f<i>\t<relative path>\t<modification time>" line per file (and
+    // "d\t<relative path>" per directory), each file's content in "themes-files-<i>".
+    private const val OLD_FILES = "themes-files"
 
     fun save(): Map<String, ByteArray> = buildMap {
         for ((key, name) in registryValues) put(journalName(key, name), (Win32Registry.read(key, name)?.serialize() ?: UNSET).encodeToByteArray())
@@ -274,6 +277,9 @@ private object SettingsSideEffects {
      */
     fun restore() {
         if (ShellThemeJournal.read(journalName(THEMES, "CurrentTheme")) == null) return
+        // Fails, before anything is put back, for a journal that holds no Custom.theme this version can read: the
+        // journal then stays where it is.
+        savedCustomTheme()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60L)
         var quiet = 0
         var round = 0
@@ -309,6 +315,27 @@ private object SettingsSideEffects {
     private fun entries(manifest: String): Map<String, String> =
         manifest.lineSequence().filter { it.isNotEmpty() }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
 
+    /**
+     * What the journal saved of `Custom.theme`: its modification time and content, or [UNSET] and null when it was
+     * absent. A journal from 0.4.0 holds it in its manifest of the whole Themes folder ([OLD_FILES]); only
+     * `Custom.theme` is taken from it. A journal that holds it in neither form, or without its content, fails the
+     * restore and is kept.
+     */
+    private fun savedCustomTheme(): Pair<String, ByteArray?> {
+        val kept = "the journal at ${ShellThemeJournal.dir} is kept"
+        ShellThemeJournal.read(CUSTOM_TIME)?.decodeToString()?.let { time ->
+            if (time == UNSET) return UNSET to null
+            return time to checkNotNull(ShellThemeJournal.read(CUSTOM_BYTES)) { "[shelltheme] the journal lacks $CUSTOM_THEME's content: $kept" }
+        }
+        val manifest = checkNotNull(ShellThemeJournal.read(OLD_FILES)?.decodeToString()) {
+            "[shelltheme] the journal holds no $CUSTOM_THEME in a form this version reads: $kept; restore it with the version that wrote it"
+        }
+        val entry = manifest.lineSequence().map { it.split('\t') }.firstOrNull { it.size == 3 && it[0].startsWith("f") && it[1] == CUSTOM_THEME }
+            ?: return UNSET to null
+        val bytes = checkNotNull(ShellThemeJournal.read("$OLD_FILES-${entry[0].removePrefix("f")}")) { "[shelltheme] the 0.4.0 journal lacks $CUSTOM_THEME's content: $kept" }
+        return entry[2] to bytes
+    }
+
     private fun journalName(key: String, name: String) = "${key.substringAfterLast("CurrentVersion\\").replace('\\', '.')}.$name"
 
     /** One pass of [restore]: what it had to put back. */
@@ -323,12 +350,11 @@ private object SettingsSideEffects {
                 putBack.add("${key.substringAfterLast("CurrentVersion\\")}\\$name (was ${now ?: UNSET})")
             }
         }
-        val saved = ShellThemeJournal.read(CUSTOM_TIME)?.decodeToString() ?: return putBack
+        val (saved, bytes) = savedCustomTheme()
         val path = dir.resolve(CUSTOM_THEME)
-        if (saved == UNSET) {
+        if (bytes == null) {
             if (Files.deleteIfExists(path)) putBack.add("deleted $path")
         } else {
-            val bytes = checkNotNull(ShellThemeJournal.read(CUSTOM_BYTES)) { "the journal lacks $CUSTOM_THEME's content" }
             if (!Files.isRegularFile(path) || !(Files.readAllBytes(path) contentEquals bytes)) {
                 Files.createDirectories(path.parent)
                 Files.write(path, bytes)

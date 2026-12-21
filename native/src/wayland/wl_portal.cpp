@@ -1,6 +1,7 @@
 #include "wl_host_internal.h"
 
 #include <dbus/dbus.h>
+#include <poll.h>
 
 #include <algorithm>
 #include <atomic>
@@ -86,14 +87,50 @@ uint32_t clamp_drag_threshold_dp(int64_t val) {
 
 } // namespace
 
+struct WlPortalTimeout {
+    DBusTimeout* timeout{nullptr};
+    uint64_t due_ms{0};
+};
+
 struct WlPortalMonitor {
     DcompWindow* owner{nullptr};
     DBusConnection* conn{nullptr};
     int fd{-1};
     bool disconnected{false};
     bool dirty_notify{false};
+    // One colour-scheme read at a time: a change while it is in flight marks it stale, and its reply is dropped for
+    // a new read, so a burst of changes costs two reads and an older answer never lands after a newer one.
+    bool color_read_in_flight{false};
+    bool color_read_stale{false};
     std::vector<WlPortalPending*> pending_calls;
+    // The connection's timeouts (reply deadlines), run by the window's wait loop: libdbus fires none on its own.
+    std::vector<WlPortalTimeout> timeouts;
 };
+
+static void arm_portal_timeout(WlPortalTimeout& t) {
+    t.due_ms = wl_now_ms() + static_cast<uint64_t>(std::max(0, dbus_timeout_get_interval(t.timeout)));
+}
+
+static dbus_bool_t portal_add_timeout(DBusTimeout* timeout, void* data) {
+    auto* mon = static_cast<WlPortalMonitor*>(data);
+    WlPortalTimeout t{timeout, 0};
+    arm_portal_timeout(t);
+    mon->timeouts.push_back(t);
+    return TRUE;
+}
+
+static void portal_remove_timeout(DBusTimeout* timeout, void* data) {
+    auto& v = static_cast<WlPortalMonitor*>(data)->timeouts;
+    v.erase(std::remove_if(v.begin(), v.end(), [timeout](const WlPortalTimeout& t) { return t.timeout == timeout; }), v.end());
+}
+
+static void portal_toggle_timeout(DBusTimeout* timeout, void* data) {
+    for (WlPortalTimeout& t : static_cast<WlPortalMonitor*>(data)->timeouts) {
+        if (t.timeout == timeout) arm_portal_timeout(t);
+    }
+}
+
+static void request_color_scheme(WlPortalMonitor* mon);
 
 static void apply_portal_setting(WlPortalMonitor* mon, PortalQueryKind kind, int64_t val) {
     if (!mon) return;
@@ -129,8 +166,14 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
     WlPortalMonitor* mon = req->monitor;
 
     DBusMessage* reply = dbus_pending_call_steal_reply(pending);
+    bool stale = false;
+    if (req->kind == PortalQueryKind::ColorScheme && mon) {
+        mon->color_read_in_flight = false;
+        stale = mon->color_read_stale;
+        mon->color_read_stale = false;
+    }
     if (reply) {
-        if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+        if (!stale && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
             DBusMessageIter iter{};
             int64_t val = 0;
             if (dbus_message_iter_init(reply, &iter) && extract_int_from_variant_iter(&iter, val)) {
@@ -143,12 +186,23 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
     if (mon) {
         auto& vec = mon->pending_calls;
         vec.erase(std::remove(vec.begin(), vec.end(), req), vec.end());
+        // The scheme changed again while this read was out: ask for the value now.
+        if (stale) request_color_scheme(mon);
     }
     dbus_pending_call_unref(pending);
     delete req;
 }
 
-static void send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind);
+static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind);
+
+static void request_color_scheme(WlPortalMonitor* mon) {
+    if (mon->color_read_in_flight) {
+        mon->color_read_stale = true;
+        return;
+    }
+    mon->color_read_in_flight =
+        send_async_portal_read(mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme);
+}
 
 static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg, void* user_data) {
     auto* mon = static_cast<WlPortalMonitor*>(user_data);
@@ -171,17 +225,15 @@ static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg
                 dbus_message_iter_get_basic(&iter, &key);
                 if (ns && key && dbus_message_iter_next(&iter)) {
                     int64_t val = 0;
-                    if (extract_int_from_variant_iter(&iter, val)) {
-                        if (std::strcmp(ns, "org.freedesktop.appearance") == 0 &&
-                            std::strcmp(key, "color-scheme") == 0) {
-                            // xdg-desktop-portal passes on every Settings backend's signal (Plasma's portals.conf:
-                            // Settings=kde;gtk), so a switch to light can end with the gtk backend's 0 (GNOME's
-                            // "default") after KDE's 2. Read answers in the backends' preference order.
-                            send_async_portal_read(
-                                mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme
-                            );
-                        } else if (std::strcmp(ns, "org.gnome.desktop.peripherals.mouse") == 0 &&
-                                   std::strcmp(key, "double-click") == 0) {
+                    if (std::strcmp(ns, "org.freedesktop.appearance") == 0 && std::strcmp(key, "color-scheme") == 0) {
+                        // xdg-desktop-portal passes on every Settings backend's signal (Plasma's portals.conf:
+                        // Settings=kde;gtk), so a switch to light can end with the gtk backend's 0 (GNOME's
+                        // "default") after KDE's 2: the signal's value is one backend's, and a read answers in the
+                        // backends' preference order.
+                        request_color_scheme(mon);
+                    } else if (extract_int_from_variant_iter(&iter, val)) {
+                        if (std::strcmp(ns, "org.gnome.desktop.peripherals.mouse") == 0 &&
+                            std::strcmp(key, "double-click") == 0) {
                             apply_portal_setting(mon, PortalQueryKind::GnomeDoubleClick, val);
                         } else if (std::strcmp(ns, "org.kde.kdeglobals.KDE") == 0 &&
                                    std::strcmp(key, "DoubleClickInterval") == 0) {
@@ -200,22 +252,23 @@ static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg
 }
 
 // Sends Settings.Read, which every version of the portal has (version 1, e.g. xdg-desktop-portal 1.14, has no
-// ReadOne); its value comes wrapped in one more variant, which extract_int_from_variant_iter unwraps.
-static void send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind) {
-    if (!mon || !mon->conn) return;
+// ReadOne); its value comes wrapped in one more variant, which extract_int_from_variant_iter unwraps. Queued without
+// blocking: libdbus writes what the socket takes, and the wait loop's POLLOUT sends the rest.
+static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind) {
+    if (!mon || !mon->conn) return false;
     DBusMessage* msg = dbus_message_new_method_call(
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings",
         "Read"
     );
-    if (!msg) return;
+    if (!msg) return false;
     dbus_message_append_args(msg, DBUS_TYPE_STRING, &ns, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID);
 
     DBusPendingCall* pending = nullptr;
-    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, 2000) || !pending) {
+    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, DBUS_TIMEOUT_USE_DEFAULT) || !pending) {
         dbus_message_unref(msg);
-        return;
+        return false;
     }
     dbus_message_unref(msg);
 
@@ -223,15 +276,16 @@ static void send_async_portal_read(WlPortalMonitor* mon, const char* ns, const c
     if (!req) {
         dbus_pending_call_cancel(pending);
         dbus_pending_call_unref(pending);
-        return;
+        return false;
     }
     if (!dbus_pending_call_set_notify(pending, portal_pending_notify, req, nullptr)) {
         dbus_pending_call_cancel(pending);
         dbus_pending_call_unref(pending);
         delete req;
-        return;
+        return false;
     }
     mon->pending_calls.push_back(req);
+    return true;
 }
 
 void wl_portal_init(DcompWindow* win) {
@@ -266,6 +320,15 @@ void wl_portal_init(DcompWindow* win) {
         delete mon;
         return;
     }
+    if (!dbus_connection_set_timeout_functions(
+            conn, portal_add_timeout, portal_remove_timeout, portal_toggle_timeout, mon, nullptr
+        )) {
+        dbus_connection_remove_filter(conn, portal_message_filter, mon);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
+        delete mon;
+        return;
+    }
 
     // Subscribe BEFORE issuing asynchronous initial reads so no SettingChanged signal can be missed.
     // Passing nullptr for DBusError sends AddMatch asynchronously without blocking startup.
@@ -275,12 +338,10 @@ void wl_portal_init(DcompWindow* win) {
         nullptr
     );
 
-    send_async_portal_read(mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme);
+    request_color_scheme(mon);
     send_async_portal_read(mon, "org.gnome.desktop.peripherals.mouse", "double-click", PortalQueryKind::GnomeDoubleClick);
     send_async_portal_read(mon, "org.kde.kdeglobals.KDE", "DoubleClickInterval", PortalQueryKind::KdeDoubleClick);
     send_async_portal_read(mon, "org.gnome.desktop.peripherals.mouse", "drag-threshold", PortalQueryKind::GnomeDragThreshold);
-
-    dbus_connection_flush(conn);
 
     win->portal = mon;
     int unix_fd = -1;
@@ -311,6 +372,7 @@ void wl_portal_retire(DcompWindow* win) {
 
     if (mon->conn) {
         dbus_connection_remove_filter(mon->conn, portal_message_filter, mon);
+        dbus_connection_set_timeout_functions(mon->conn, nullptr, nullptr, nullptr, nullptr, nullptr);
         dbus_connection_close(mon->conn);
         dbus_connection_unref(mon->conn);
         mon->conn = nullptr;
@@ -323,9 +385,23 @@ void wl_portal_destroy(DcompWindow* win) {
     wl_portal_retire(win);
 }
 
-int wl_portal_get_fd(DcompWindow* win) {
+int wl_portal_get_fd(DcompWindow* win, short* out_events) {
     if (!win || !win->portal || win->portal->disconnected) return -1;
-    return win->portal->fd;
+    WlPortalMonitor* mon = win->portal;
+    if (out_events) *out_events = POLLIN | (dbus_connection_has_messages_to_send(mon->conn) ? POLLOUT : 0);
+    return mon->fd;
+}
+
+int wl_portal_timeout_ms(DcompWindow* win) {
+    if (!win || !win->portal) return -1;
+    const uint64_t now = wl_now_ms();
+    int64_t next = -1;
+    for (const WlPortalTimeout& t : win->portal->timeouts) {
+        if (!dbus_timeout_get_enabled(t.timeout)) continue;
+        const int64_t left = t.due_ms > now ? static_cast<int64_t>(t.due_ms - now) : 0;
+        if (next < 0 || left < next) next = left;
+    }
+    return static_cast<int>(std::min<int64_t>(next, 60000));
 }
 
 void wl_portal_dispatch(DcompWindow* win) {
@@ -333,14 +409,27 @@ void wl_portal_dispatch(DcompWindow* win) {
     WlPortalMonitor* mon = win->portal;
     mon->dirty_notify = false;
 
-    // Called ONLY when poll() signaled POLLIN on mon->fd; never polls unconditionally.
+    // Never blocks: with a zero timeout libdbus reads what has arrived and writes what the socket takes now (its
+    // socket is non-blocking); what is left to send waits for the next POLLOUT. A stalled or backpressured bus
+    // can't hold the window's thread.
     if (!dbus_connection_read_write(mon->conn, 0)) {
         wl_portal_retire(win);
         return;
     }
+    // Due reply deadlines: libdbus answers the pending call with a NoReply error, delivered by the dispatch below.
+    const uint64_t now = wl_now_ms();
+    std::vector<DBusTimeout*> due;
+    for (const WlPortalTimeout& t : mon->timeouts) {
+        if (dbus_timeout_get_enabled(t.timeout) && t.due_ms <= now) due.push_back(t.timeout);
+    }
+    for (DBusTimeout* timeout : due) {
+        // A timeout handled earlier in this loop may have removed this one.
+        auto it = std::find_if(mon->timeouts.begin(), mon->timeouts.end(), [timeout](const WlPortalTimeout& t) { return t.timeout == timeout; });
+        if (it == mon->timeouts.end()) continue;
+        arm_portal_timeout(*it);
+        dbus_timeout_handle(timeout);
+    }
     while (dbus_connection_dispatch(mon->conn) == DBUS_DISPATCH_DATA_REMAINS) {}
-    // Sends the reads a SettingChanged queued now, rather than at the connection's next wake.
-    if (!mon->disconnected && dbus_connection_get_is_connected(mon->conn)) dbus_connection_flush(mon->conn);
 
     const bool should_notify = mon->dirty_notify;
     const bool dead = mon->disconnected || !dbus_connection_get_is_connected(mon->conn);

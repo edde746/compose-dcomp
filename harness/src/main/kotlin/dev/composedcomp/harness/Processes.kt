@@ -1,7 +1,35 @@
 package dev.composedcomp.harness
 
+import java.nio.file.Files
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+
+internal class CommandResult(val exitCode: Int, val output: String)
+
+/**
+ * Runs [command] to its end within [timeoutSeconds]: its output (stdout and stderr) goes to a file, so a child that
+ * keeps its output open can't hold the wait, and one still running at the deadline is killed, and waited for, before
+ * this throws.
+ */
+internal fun runCommand(
+    command: List<String>,
+    timeoutSeconds: Long,
+    environment: Map<String, String> = emptyMap(),
+): CommandResult {
+    val log = Files.createTempFile("compose-dcomp-command", ".log")
+    try {
+        val pb = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile())
+        pb.environment().putAll(environment)
+        val process = pb.start()
+        if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+            killAndWait(process)
+            error("${command.first()} didn't end within ${timeoutSeconds}s and was killed; its output:\n${Files.readString(log).takeLast(2000)}")
+        }
+        return CommandResult(process.exitValue(), Files.readString(log))
+    } finally {
+        Files.deleteIfExists(log)
+    }
+}
 
 /** Kills [process] and its descendants, and waits for it to be gone. */
 internal fun killAndWait(process: Process) {

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import dev.composedcomp.DirectCompositionConfig
@@ -15,10 +17,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 private const val FAKE_PORTAL_PROPERTY = "compose.dcomp.portal.fake"
+private const val BUS_PID_PROPERTY = "compose.dcomp.portal.busPid"
 
 /**
  * L3-5: the Settings portal, against a stand-in on a private session bus: a child JVM runs [runWaylandPortalProbe]
@@ -27,32 +32,45 @@ private const val FAKE_PORTAL_PROPERTY = "compose.dcomp.portal.fake"
  * xdg-desktop-portal 1.14 and earlier have, so `ReadOne` answers UnknownMethod.
  */
 internal fun runL3Portal() {
-    println("[L3-5] Checking the colour scheme against a version-1 Settings portal (Read only)...")
+    println("[L3-5] Checking the colour scheme against a version-1 Settings portal (Read only), and the window's thread while the bus stalls...")
     val native = Path.of(checkNotNull(System.getProperty("compose.dcomp.native.path")) { "compose.dcomp.native.path is unset" })
     val fake = native.resolveSibling("wl_fake_portal")
     check(Files.isExecutable(fake)) { "L3-5 failed: $fake is missing; scripts/build_native_linux.sh builds it" }
     LineProcess(listOf("dbus-daemon", "--session", "--nofork", "--print-address=1")).use { bus ->
         val address = bus.expect("unix:")
-        val r = runSubprocess(
-            mainClass = "dev.composedcomp.harness.HarnessMainKt",
-            extraJvmArgs = listOf("-D$FAKE_PORTAL_PROPERTY=$fake"),
-            appArgs = listOf("wayland-portal-probe"),
-            timeoutSeconds = 120L,
-            stripDisplayEnv = true,
-            extraEnv = mapOf("DBUS_SESSION_BUS_ADDRESS" to address),
-        )
-        r.output.lineSequence().filter { it.startsWith("[L3-5]") }.forEach { println("  $it") }
-        check(r.exitCode == 0) { "L3-5 failed: the probe exited ${r.exitCode}\n${r.output.takeLast(3000)}" }
+        try {
+            val r = runSubprocess(
+                mainClass = "dev.composedcomp.harness.HarnessMainKt",
+                extraJvmArgs = listOf("-D$FAKE_PORTAL_PROPERTY=$fake", "-D$BUS_PID_PROPERTY=${bus.pid}"),
+                appArgs = listOf("wayland-portal-probe"),
+                timeoutSeconds = 120L,
+                stripDisplayEnv = true,
+                extraEnv = mapOf("DBUS_SESSION_BUS_ADDRESS" to address),
+            )
+            r.output.lineSequence().filter { it.startsWith("[L3-5]") }.forEach { println("  $it") }
+            check(r.exitCode == 0) { "L3-5 failed: the probe exited ${r.exitCode}\n${r.output.takeLast(3000)}" }
+        } finally {
+            // A probe that died mid-stall leaves the bus stopped: let it run so it can be ended.
+            signalBus(bus.pid, "CONT")
+        }
     }
-    println("  PASS: a v1 portal's Read gave the initial scheme and each live change")
+    println("  PASS: a v1 portal's Read gave the initial scheme and each live change; changes while a read was out cost one more read, never an older answer; frames and the UI thread ran on while the bus was stopped")
+}
+
+private fun signalBus(pid: Long, signal: String) {
+    val r = runCommand(listOf("kill", "-$signal", pid.toString()), timeoutSeconds = 10L)
+    check(r.exitCode == 0) { "kill -$signal $pid failed: ${r.output}" }
 }
 
 /** `wayland-portal-probe`: [runL3Portal]'s child, on the private bus, driving `wl_fake_portal`. */
 internal fun runWaylandPortalProbe() {
+    val busPid = checkNotNull(System.getProperty(BUS_PID_PROPERTY)).toLong()
     val failure = AtomicReference<String?>("the probe didn't run")
     LineProcess(listOf(checkNotNull(System.getProperty(FAKE_PORTAL_PROPERTY)), "1")).use { portal ->
         portal.expect("ready")
         val state = DirectCompositionWindowState(initialTitle = "compose-dcomp portal v1")
+        val frames = AtomicLong()
+        val seen = Collections.synchronizedList(mutableListOf<WindowSystemTheme>())
         suspend fun fake(command: String): String = withContext(Dispatchers.IO) { portal.command(command, if (command == "count") "reads" else "ok") }
         suspend fun counts(): Pair<Int, Int> = fake("count").split(' ').let { it[1].toInt() to it[3].toInt() }
         suspend fun until(what: String, timeoutMs: Long = 10_000L, condition: suspend () -> Boolean) {
@@ -69,6 +87,8 @@ internal fun runWaylandPortalProbe() {
             onCloseRequest = { state.close() },
         ) {
             Box(Modifier.fillMaxSize().background(Color(0xFF304050)))
+            LaunchedEffect(Unit) { while (true) withFrameNanos { frames.incrementAndGet() } }
+            LaunchedEffect(Unit) { snapshotFlow { state.systemTheme }.collect { seen.add(it) } }
             LaunchedEffect(Unit) {
                 // Each part runs whatever the one before found, so a run shows every part that fails.
                 val failures = mutableListOf<String>()
@@ -90,6 +110,62 @@ internal fun runWaylandPortalProbe() {
                             until("SettingChanged to $value") { themes(want) }
                             println("[L3-5] live: SettingChanged $value -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}")
                         }
+                    }
+
+                    part("coalescing") {
+                        // Changes while a read is out: no second read until it answers, and its (older) answer is dropped.
+                        fake("release")
+                        fake("set 1")
+                        delay(500L)
+                        val (base, _) = counts()
+                        fake("hold")
+                        seen.clear()
+                        fake("set 2")
+                        until("the read for SettingChanged 2") { counts().first == base + 1 }
+                        for (value in listOf(1, 2, 1)) fake("set $value")
+                        delay(500L)
+                        val (outReads, held) = counts()
+                        check(outReads == base + 1 && held == 1) { "changes while a read was out sent ${outReads - base} reads, $held unanswered; want 1, 1" }
+                        fake("release")
+                        until("the read after the stale one") { counts() == (base + 2 to 0) }
+                        delay(300L)
+                        check(themes(WindowSystemTheme.Dark) && WindowSystemTheme.Light !in seen) {
+                            "after 2, 1, 2, 1 with the first read answered last: systemTheme ${state.systemTheme}, seen $seen; want Dark throughout"
+                    }
+                    println("[L3-5] coalesced: SettingChanged 2, 1, 2, 1 with the first read held -> 2 reads, the held one's 2 dropped, systemTheme=${state.systemTheme} throughout")
+                    }
+
+                    part("stalled bus") {
+                        // The bus stops: a burst of changes, then the daemon SIGSTOPped while the portal holds the read.
+                        fake("release")
+                        delay(500L)
+                        val base = counts().first
+                        fake("hold")
+                        withContext(Dispatchers.IO) { portal.command("burst 20000 2", "ok", timeoutMs = 60_000L) }
+                        signalBus(busPid, "STOP")
+                        val stallEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L)
+                        // Resumed from a thread of its own, so a window thread the stall holds can't keep it stopped.
+                        val resume = Thread {
+                            Thread.sleep(2000L)
+                            signalBus(busPid, "CONT")
+                        }.apply { start() }
+                        val framesBefore = frames.get()
+                        var maxGapMs = 0L
+                        while (System.nanoTime() < stallEnd) {
+                            val t = System.nanoTime()
+                            delay(10L)
+                            maxGapMs = maxOf(maxGapMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t))
+                        }
+                        withContext(Dispatchers.IO) { resume.join() }
+                        val stallFrames = frames.get() - framesBefore
+                        println("[L3-5] stalled: 20000 SettingChanged, the bus stopped 2 s with the read unanswered -> $stallFrames frames, the UI thread's longest wait ${maxGapMs}ms")
+                        check(stallFrames >= 30L) { "only $stallFrames frames in the 2 s the bus was stopped" }
+                        check(maxGapMs < 250L) { "the UI thread was held ${maxGapMs}ms while the bus was stopped" }
+                        fake("release")
+                        until("the scheme after the burst (2)") { themes(WindowSystemTheme.Light) }
+                        val reads = counts().first - base
+                        check(reads in 1..2) { "20000 changes sent $reads reads; want at most 2" }
+                        println("[L3-5] after the stall: $reads reads for 20000 changes -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}")
                     }
                     failure.set(failures.joinToString("; ").ifEmpty { null })
                 } catch (e: Throwable) {

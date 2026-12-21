@@ -12,20 +12,24 @@ import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
 
 /**
- * The window's pointers as Compose's multi-pointer model expects them: every event carries every
- * pointer that is currently down, unchanged except the one that changed. Compose (its
- * `SyntheticEventSender`) reads a pressed pointer missing from an event as released, so a mouse
- * event carries the active touch contacts, and a touch event carries the mouse while one of its
- * buttons is held. Same for both platforms.
+ * The window's pointer input, one source at a time, the same for both platforms. Compose reads a
+ * pressed pointer missing from an event as released, so a mouse event while a finger is down would
+ * end the touch as a tap. Instead of mixing sources in one event, the source that went down first
+ * owns the scene until it is fully up:
+ * - while any touch contact is down, mouse events (move, enter/exit, buttons, wheel) are dropped;
+ *   a mouse button pressed meanwhile keeps the mouse dropped until all its buttons are up, so the
+ *   scene never sees a press it didn't get;
+ * - while a mouse button is held, new touch contacts are dropped, with their moves and ups.
+ * Every scene event therefore carries one source only: the mouse through CMP's single-pointer
+ * `sendPointerEvent`, exactly as before, and the touch contacts together.
  *
- * The mouse is [PointerId] 0, as in CMP's single-pointer `sendPointerEvent` (a mouse-only event is
- * identical to it); a native touch contact id `n` is `n + 1`, so Wayland's touch id 0 never
- * collides with the mouse.
+ * Native touch id `n` is [PointerId] `n + 1`: the mouse is id 0, and Wayland numbers contacts from
+ * 0, so a finger never takes over the hovering mouse's pointer id.
  */
 internal class ScenePointers {
     private val touches = LinkedHashMap<Int, ComposeScenePointer>()
-    private var mouse: ComposeScenePointer? = null
-    private var mouseButtons = PointerButtons()
+    private var mouseHeld = false
+    private var mouseBlocked = false
 
     fun sendMouse(
         scene: ComposeScene,
@@ -37,22 +41,29 @@ internal class ScenePointers {
         scrollDelta: Offset = Offset.Zero,
         button: PointerButton? = null,
     ) {
-        val pointer = ComposeScenePointer(MousePointerId, position, buttons.areAnyPressed, PointerType.Mouse)
-        mouse = pointer
-        mouseButtons = buttons
-        val pointers = if (touches.isEmpty()) listOf(pointer) else listOf(pointer) + touches.values
+        val anyPressed = buttons.areAnyPressed
+        if (touches.isNotEmpty()) {
+            if (anyPressed) mouseBlocked = true
+            return
+        }
+        if (mouseBlocked) {
+            if (anyPressed) return
+            mouseBlocked = false
+        }
+        mouseHeld = anyPressed
         scene.sendPointerEvent(
             eventType = eventType,
-            pointers = pointers,
-            buttons = buttons,
-            keyboardModifiers = keyboardModifiers,
+            position = position,
             scrollDelta = scrollDelta,
             timeMillis = timeMillis,
+            type = PointerType.Mouse,
+            buttons = buttons,
+            keyboardModifiers = keyboardModifiers,
             button = button,
         )
     }
 
-    /** [phase] is the native one: 1 down, 2 move, 3 up, 4 cancel. */
+    /** [phase] is the native one: 1 down, 2 move, 3 up, 4 cancel (which cancels everything, as [cancel]). */
     fun sendTouch(
         scene: ComposeScene,
         rawId: Int,
@@ -62,10 +73,11 @@ internal class ScenePointers {
         keyboardModifiers: PointerKeyboardModifiers,
         timeMillis: Long,
     ) {
-        if (phase == 4) {
-            touches.remove(rawId)
-            scene.cancelPointerInput()
-            return
+        when (phase) {
+            4 -> return cancel(scene)
+            1 -> if (mouseHeld) return
+            // A contact the scene never got down (dropped, or forgotten by a cancel) stays dropped.
+            else -> if (rawId !in touches) return
         }
         touches[rawId] = ComposeScenePointer(
             id = PointerId(rawId.toUInt().toLong() + 1),
@@ -74,29 +86,27 @@ internal class ScenePointers {
             type = PointerType.Touch,
             pressure = pressure,
         )
-        val heldMouse = mouse?.takeIf { it.pressed }
         scene.sendPointerEvent(
             eventType = when (phase) {
                 1 -> PointerEventType.Press
                 3 -> PointerEventType.Release
                 else -> PointerEventType.Move
             },
-            pointers = if (heldMouse == null) touches.values.toList() else listOf(heldMouse) + touches.values,
-            buttons = if (heldMouse == null) PointerButtons() else mouseButtons,
+            pointers = touches.values.toList(),
             keyboardModifiers = keyboardModifiers,
             timeMillis = timeMillis,
         )
-        if (phase == 3) {
-            touches.remove(rawId)
-        }
+        if (phase == 3) touches.remove(rawId)
     }
 
-    /** Forgets one touch contact ([rawId]) or all of them (null); the caller cancels the scene's input. */
-    fun forgetTouches(rawId: Int? = null) {
-        if (rawId == null) touches.clear() else touches.remove(rawId)
-    }
-
-    private companion object {
-        val MousePointerId = PointerId(0)
+    /**
+     * Cancels the scene's pointer input (focus or capture loss, a touch cancel) and forgets every
+     * pointer with it: the contacts and the held mouse. A held mouse button stays dropped until it is up.
+     */
+    fun cancel(scene: ComposeScene) {
+        touches.clear()
+        if (mouseHeld) mouseBlocked = true
+        mouseHeld = false
+        scene.cancelPointerInput()
     }
 }

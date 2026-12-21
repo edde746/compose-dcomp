@@ -1081,8 +1081,7 @@ public fun runDirectCompositionWindow(
                             dirtyCompose.set(true)
                         }
                         if (!focused) {
-                            scenePointers.forgetTouches()
-                            composeScene.cancelPointerInput()
+                            scenePointers.cancel(composeScene)
                         }
                     }
                     DcompAbi.EVENT_STATE_CHANGED -> {
@@ -1227,8 +1226,8 @@ public fun runDirectCompositionWindow(
                         )
                     }
                     DcompAbi.EVENT_POINTER_CANCEL -> {
-                        scenePointers.forgetTouches(if ((ev.flags and 0x1) != 0) ev.i0 else null)
-                        composeScene.cancelPointerInput()
+                        // One contact or all: cancelling is scene-wide, so every pointer is forgotten with it.
+                        scenePointers.cancel(composeScene)
                     }
                     DcompAbi.EVENT_ENTER_SIZE_MOVE -> {
                         inModalSizeMove = true
@@ -1501,7 +1500,7 @@ public fun runDirectCompositionWindow(
                 runWindowMutationSafe(deferIfInFrame = true) {
                     sceneDispatchDepth++
                     try {
-                        composeScene.cancelPointerInput()
+                        scenePointers.cancel(composeScene)
                     } finally {
                         sceneDispatchDepth--
                     }
@@ -1525,7 +1524,7 @@ public fun runDirectCompositionWindow(
                 runWindowMutationSafe(deferIfInFrame = true) {
                     sceneDispatchDepth++
                     try {
-                        composeScene.cancelPointerInput()
+                        scenePointers.cancel(composeScene)
                     } finally {
                         sceneDispatchDepth--
                     }
@@ -1539,7 +1538,7 @@ public fun runDirectCompositionWindow(
                 runWindowMutationSafe(deferIfInFrame = true) {
                     sceneDispatchDepth++
                     try {
-                        composeScene.cancelPointerInput()
+                        scenePointers.cancel(composeScene)
                     } finally {
                         sceneDispatchDepth--
                     }

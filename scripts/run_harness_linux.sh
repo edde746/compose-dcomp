@@ -29,9 +29,19 @@ JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
 JAVA_BIN="${JAVA_BIN:-java}"
 
 # Explicitly unset DISPLAY to guarantee pure Wayland execution with zero X11 / XWayland!
-env -u DISPLAY "$JAVA_BIN" \
-    --enable-native-access=ALL-UNNAMED \
-    "-Dcompose.dcomp.native.path=$NATIVE_SO" \
-    -cp "$CP" \
-    dev.composedcomp.harness.HarnessMainKt \
-    "$SUITE"
+run_harness() {
+    env -u DISPLAY "$JAVA_BIN" \
+        --enable-native-access=ALL-UNNAMED \
+        "-Dcompose.dcomp.native.path=$NATIVE_SO" \
+        -cp "$CP" \
+        dev.composedcomp.harness.HarnessMainKt \
+        "$@"
+}
+
+if [[ "$SUITE" == "shelltheme" ]]; then
+    # However the run ends, puts back the colour scheme a killed run left changed (from the suite's journal).
+    trap 'run_harness shelltheme-restore' EXIT
+    trap 'exit 143' TERM INT
+fi
+
+run_harness "$SUITE"

@@ -110,8 +110,6 @@ struct WlPortalMonitor {
     // When the retry of a read that got no reply is due (wl_now_ms), or 0 for none. A change clears it: it reads at
     // once instead.
     uint64_t color_retry_due_ms{0};
-    // Each read's reply deadline (DBUS_TIMEOUT_USE_DEFAULT, 25 s, unless COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS says).
-    int reply_timeout_ms{DBUS_TIMEOUT_USE_DEFAULT};
     std::vector<WlPortalPending*> pending_calls;
     // The connection's timeouts (reply deadlines), run by the window's wait loop: libdbus fires none on its own.
     std::vector<WlPortalTimeout> timeouts;
@@ -293,7 +291,7 @@ static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const c
     dbus_message_append_args(msg, DBUS_TYPE_STRING, &ns, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID);
 
     DBusPendingCall* pending = nullptr;
-    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, mon->reply_timeout_ms) || !pending) {
+    if (!dbus_connection_send_with_reply(mon->conn, msg, &pending, DBUS_TIMEOUT_USE_DEFAULT) || !pending) {
         dbus_message_unref(msg);
         return false;
     }
@@ -343,11 +341,6 @@ void wl_portal_init(DcompWindow* win) {
     }
     mon->owner = win;
     mon->conn = conn;
-    // For the harness's portal check (L3-5): a short reply deadline, so a read's expiry is quick to reach.
-    if (const char* v = std::getenv("COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS"); v && *v) {
-        const long ms = std::strtol(v, nullptr, 10);
-        if (ms > 0) mon->reply_timeout_ms = static_cast<int>(std::min(ms, 600000L));
-    }
 
     if (!dbus_connection_add_filter(conn, portal_message_filter, mon, nullptr)) {
         dbus_connection_close(conn);
@@ -472,7 +465,8 @@ void wl_portal_dispatch(DcompWindow* win) {
     // A colour read that got no reply is sent once more when its pause is over, unless a change has read since.
     if (mon->color_retry_due_ms != 0 && mon->color_retry_due_ms <= wl_now_ms()) {
         mon->color_retry_due_ms = 0;
-        if (!mon->color_read_in_flight) send_color_read(mon, true);
+        // Not on a connection that has just said Disconnected: it is retired below.
+        if (!mon->color_read_in_flight && !mon->disconnected) send_color_read(mon, true);
     }
 
     const bool should_notify = mon->dirty_notify;

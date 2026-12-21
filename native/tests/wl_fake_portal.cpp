@@ -15,6 +15,8 @@
 //                  them), and answers at once again                                        -> "ok drop <count>"
 //   fail           answers each Read from then on with the portal's NotFound error, as for
 //                  a setting it doesn't have (release or drop answers at once again)      -> "ok fail"
+//   noreply        answers each Read from then on with NoReply, the error libdbus gives a
+//                  call whose deadline passed (release or drop answers at once again)     -> "ok noreply"
 //   count          -> "reads <calls so far> held <kept now>"
 //   quit           exits                                                                   -> "ok quit"
 // It prints "ready" once it owns the name, and exits when stdin closes.
@@ -46,7 +48,7 @@ struct Portal {
     DBusConnection* conn{nullptr};
     dbus_uint32_t value{0};
     bool holding{false};
-    bool failing{false};
+    const char* failing{nullptr};
     unsigned long reads{0};
     std::vector<HeldRead> held;
 };
@@ -101,7 +103,7 @@ DBusHandlerResult handle(DBusConnection*, DBusMessage* msg, void* data) {
         } else {
             ++p.reads;
             if (p.failing) {
-                reply_error(p, msg, "org.freedesktop.portal.Error.NotFound", "Requested setting not found");
+                reply_error(p, msg, p.failing, "Requested setting not answered");
             } else if (p.holding) {
                 dbus_message_ref(msg);
                 p.held.push_back({msg, p.value});
@@ -160,7 +162,7 @@ void command(Portal& p, const std::string& line) {
         say("ok hold");
     } else if (verb == "release") {
         p.holding = false;
-        p.failing = false;
+        p.failing = nullptr;
         const size_t count = p.held.size();
         for (auto it = p.held.rbegin(); it != p.held.rend(); ++it) {
             reply_read(p, it->call, it->value);
@@ -171,14 +173,17 @@ void command(Portal& p, const std::string& line) {
         say("ok release " + std::to_string(count));
     } else if (verb == "drop") {
         p.holding = false;
-        p.failing = false;
+        p.failing = nullptr;
         const size_t count = p.held.size();
         for (HeldRead& h : p.held) dbus_message_unref(h.call);
         p.held.clear();
         say("ok drop " + std::to_string(count));
     } else if (verb == "fail") {
-        p.failing = true;
+        p.failing = "org.freedesktop.portal.Error.NotFound";
         say("ok fail");
+    } else if (verb == "noreply") {
+        p.failing = DBUS_ERROR_NO_REPLY;
+        say("ok noreply");
     } else if (verb == "count") {
         say("reads " + std::to_string(p.reads) + " held " + std::to_string(p.held.size()));
     } else if (verb == "quit") {

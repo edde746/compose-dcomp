@@ -25,9 +25,8 @@ import java.util.concurrent.atomic.AtomicReference
 private const val FAKE_PORTAL_PROPERTY = "compose.dcomp.portal.fake"
 private const val BUS_PID_PROPERTY = "compose.dcomp.portal.busPid"
 private const val EXPIRY_PROPERTY = "compose.dcomp.portal.expiry"
-// Read by wl_portal_init: the reply deadline of the library's portal reads.
-private const val REPLY_TIMEOUT_ENV = "COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS"
-private const val TEST_REPLY_TIMEOUT_MS = 1000L
+// libdbus's default reply deadline (DBUS_TIMEOUT_USE_DEFAULT), which the library's portal reads use.
+private const val REPLY_DEADLINE_MS = 25_000L
 // wl_portal.cpp's kColorReadRetryDelayMs: the pause before a colour read that got no reply is sent again.
 private const val RETRY_DELAY_MS = 2000L
 
@@ -35,8 +34,9 @@ private const val RETRY_DELAY_MS = 2000L
  * L3-5: the Settings portal, against a stand-in on a private session bus: a child JVM runs [runWaylandPortalProbe]
  * with `DBUS_SESSION_BUS_ADDRESS` set to a `dbus-daemon` of this check's own, where `wl_fake_portal` (built beside the
  * native library from native/tests/wl_fake_portal.cpp) plays a version-1 portal: `Read` and `SettingChanged` only, as
- * xdg-desktop-portal 1.14 and earlier have, so `ReadOne` answers UnknownMethod. A second child runs the expired-read
- * part with a reply deadline of [TEST_REPLY_TIMEOUT_MS] (`COMPOSE_DCOMP_PORTAL_REPLY_TIMEOUT_MS`).
+ * xdg-desktop-portal 1.14 and earlier have, so `ReadOne` answers UnknownMethod. A second child runs the no-reply part:
+ * the fake answers reads with NoReply (what libdbus delivers when a reply's deadline passes), and holds one read past
+ * the real [REPLY_DEADLINE_MS].
  */
 internal fun runL3Portal() {
     println("[L3-5] Checking the colour scheme against a version-1 Settings portal (Read only), the window's thread while the bus stalls, and reads that get no reply...")
@@ -53,10 +53,7 @@ internal fun runL3Portal() {
                 appArgs = listOf("wayland-portal-probe"),
                 timeoutSeconds = 120L,
                 stripDisplayEnv = true,
-                extraEnv = buildMap {
-                    put("DBUS_SESSION_BUS_ADDRESS", address)
-                    if (expiry) put(REPLY_TIMEOUT_ENV, TEST_REPLY_TIMEOUT_MS.toString())
-                },
+                extraEnv = mapOf("DBUS_SESSION_BUS_ADDRESS" to address),
             )
             r.output.lineSequence().filter { it.startsWith("[L3-5]") }.forEach { println("  $it") }
             if (r.exitCode != 0) failures.add("the ${if (expiry) "expired-read " else ""}probe exited ${r.exitCode}\n${r.output.takeLast(3000)}")
@@ -125,57 +122,88 @@ internal fun runWaylandPortalProbe() {
                     }
                 }
                 try {
-                    if (expiry) part("expired read") {
-                        // Run with a reply deadline of TEST_REPLY_TIMEOUT_MS: a held read gets libdbus's NoReply then.
+                    if (expiry) part("no reply") {
                         until("the initial read (colour-scheme 1)") { themes(WindowSystemTheme.Dark) }
-                        // The read for a change gets no reply: one more read, RETRY_DELAY_MS later, brings the change.
+                        // A read answered with NoReply: one more read, RETRY_DELAY_MS later, brings the change.
                         var base = counts().first
-                        fake("hold")
+                        fake("noreply")
                         fake("set 2")
                         var sent = readSent("the read for SettingChanged 2", base + 1)
-                        sleepUntil(msAfter(sent, TEST_REPLY_TIMEOUT_MS + 500L))
+                        sleepUntil(msAfter(sent, 500L))
                         check(counts().first == base + 1 && themes(WindowSystemTheme.Dark)) {
-                            "just after the read's deadline: ${counts().first - base} reads, systemTheme ${state.systemTheme}; want 1 read, Dark (no retry yet)"
+                            "just after NoReply: ${counts().first - base} reads, systemTheme ${state.systemTheme}; want 1 read, Dark (no retry yet)"
                         }
                         fake("drop")
                         until("the retry's answer (2)", timeoutMs = RETRY_DELAY_MS + 3000L) { themes(WindowSystemTheme.Light) }
                         val recoveredMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent)
                         check(counts().first == base + 2) { "a read with no reply and its retry sent ${counts().first - base} reads; want 2" }
-                        println("[L3-5] expired: the read for SettingChanged 2 got no reply within ${TEST_REPLY_TIMEOUT_MS}ms; one more read -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme} ${recoveredMs}ms after the first was sent, 2 reads")
+                        println("[L3-5] no reply: the read for SettingChanged 2 got NoReply; one more read -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme} ${recoveredMs}ms after the first was sent, 2 reads")
 
                         // A change while the retry waits for its time reads at once, and the retry isn't sent.
                         base = counts().first
-                        fake("hold")
+                        fake("noreply")
                         fake("set 1")
                         sent = readSent("the read for SettingChanged 1", base + 1)
-                        sleepUntil(msAfter(sent, TEST_REPLY_TIMEOUT_MS + 500L))
+                        sleepUntil(msAfter(sent, 500L))
                         fake("drop")
                         fake("set 1")
                         until("SettingChanged 1 again while a retry waits") { themes(WindowSystemTheme.Dark) }
-                        sleepUntil(msAfter(sent, TEST_REPLY_TIMEOUT_MS + RETRY_DELAY_MS + 1000L))
+                        sleepUntil(msAfter(sent, RETRY_DELAY_MS + 1000L))
                         check(counts().first == base + 2) { "a change while a retry waited, then the retry's time: ${counts().first - base} reads; want 2 (the retry superseded)" }
                         println("[L3-5] superseded: a change while the retry waited read at once -> systemTheme=${state.systemTheme}; the retry wasn't sent (2 reads)")
 
                         // The retry is the only one: when it gets no reply either, nothing more is sent until a change.
                         base = counts().first
-                        fake("hold")
+                        fake("noreply")
                         fake("set 2")
                         sent = readSent("the read for SettingChanged 2", base + 1)
-                        sleepUntil(msAfter(sent, 2 * TEST_REPLY_TIMEOUT_MS + 2 * RETRY_DELAY_MS + 500L))
-                        val (bounded, held) = counts().let { (it.first - base) to it.second }
-                        check(bounded == 2 && held == 2) { "a read and its retry with no reply: $bounded reads, $held unanswered; want 2, 2 (one retry)" }
+                        sleepUntil(msAfter(sent, 2 * RETRY_DELAY_MS + 500L))
+                        val bounded = counts().first - base
+                        check(bounded == 2) { "a read and its retry with no reply: $bounded reads; want 2 (one retry)" }
                         check(themes(WindowSystemTheme.Dark)) { "systemTheme ${state.systemTheme} with no read answered" }
                         fake("drop")
                         fake("set 2")
                         until("the next change (2)") { themes(WindowSystemTheme.Light) }
-                        println("[L3-5] bounded: a retry with no reply wasn't retried ($bounded reads in ${2 * TEST_REPLY_TIMEOUT_MS + 2 * RETRY_DELAY_MS + 500L}ms); the next change -> systemTheme=${state.systemTheme}")
+                        println("[L3-5] bounded: a retry with no reply wasn't retried ($bounded reads in ${2 * RETRY_DELAY_MS + 500L}ms); the next change -> systemTheme=${state.systemTheme}")
+
+                        // A change while the retry is out: the retry's (older) answer is dropped for a fresh read.
+                        base = counts().first
+                        fake("noreply")
+                        fake("set 1")
+                        sent = readSent("the read for SettingChanged 1", base + 1)
+                        sleepUntil(msAfter(sent, 500L))
+                        fake("hold")
+                        readSent("the retry", base + 2)
+                        seen.clear()
+                        fake("set 2")
+                        fake("release")
+                        until("the fresh read after the held retry") { counts() == (base + 3 to 0) }
+                        delay(300L)
+                        check(themes(WindowSystemTheme.Light) && WindowSystemTheme.Dark !in seen) {
+                            "a change while the retry was out, then the retry answered 1: systemTheme ${state.systemTheme}, seen $seen; want Light throughout"
+                        }
+                        println("[L3-5] retry out: a change while the retry was held -> its answer (1) dropped, a fresh read -> systemTheme=${state.systemTheme} throughout (3 reads)")
+
+                        // libdbus's own deadline: a read held past it is retried once, and the retry's answer lands.
+                        base = counts().first
+                        fake("hold")
+                        fake("set 1")
+                        sent = readSent("the read for SettingChanged 1", base + 1)
+                        sleepUntil(msAfter(sent, REPLY_DEADLINE_MS + 500L))
+                        check(counts().first == base + 1 && themes(WindowSystemTheme.Light)) {
+                            "just after the ${REPLY_DEADLINE_MS}ms deadline: ${counts().first - base} reads, systemTheme ${state.systemTheme}; want 1 read, Light"
+                        }
+                        fake("drop")
+                        until("the retry after the deadline (1)", timeoutMs = RETRY_DELAY_MS + 3000L) { themes(WindowSystemTheme.Dark) }
+                        check(counts().first == base + 2) { "a read past its deadline and its retry sent ${counts().first - base} reads; want 2" }
+                        println("[L3-5] deadline: a read held past libdbus's ${REPLY_DEADLINE_MS}ms deadline was retried once -> systemTheme=${state.systemTheme} ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent)}ms after it was sent")
 
                         // The portal's own error is its answer: not read again.
                         base = counts().first
                         fake("fail")
-                        fake("set 1")
-                        sent = readSent("the read for SettingChanged 1", base + 1)
-                        sleepUntil(msAfter(sent, TEST_REPLY_TIMEOUT_MS + RETRY_DELAY_MS + 1000L))
+                        fake("set 2")
+                        sent = readSent("the read for SettingChanged 2", base + 1)
+                        sleepUntil(msAfter(sent, RETRY_DELAY_MS + 1000L))
                         val errored = counts().first - base
                         fake("drop")
                         check(errored == 1) { "a read answered with NotFound: $errored reads; want 1 (no retry)" }

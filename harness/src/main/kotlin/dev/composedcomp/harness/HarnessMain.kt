@@ -71,6 +71,8 @@ import kotlin.math.roundToInt
  *   of the desktop's colour preference ([runShellThemeSuite]). On Windows it changes the account's
  *   `SystemUsesLightTheme` for a moment: run it on a test machine or account. On Linux it runs in a session of its own
  *   and changes nothing of the account.
+ * - `shelltheme-settings`: (Windows, opt-in) the same, with Windows' Settings app making the change through UI
+ *   Automation ([runShellThemeSettingsSuite]); a test machine or account only.
  * - `shelltheme-restore`: puts back the setting a killed Windows `shelltheme` run left changed, from its journal.
  * - `shelltheme-session`: internal subprocess target for the Linux `shelltheme` run, inside its own session.
  */
@@ -87,6 +89,7 @@ fun main(args: Array<String>) {
         "wayland-icon-probe" -> runWaylandIconProbe()
         "wayland-portal-probe" -> runWaylandPortalProbe()
         "shelltheme" -> runShellThemeSuite()
+        "shelltheme-settings" -> runShellThemeSettingsSuite()
         "shelltheme-restore" -> runShellThemeRestore()
         "shelltheme-session" -> runShellThemeSession()
         "all" -> {

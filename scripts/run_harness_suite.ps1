@@ -54,7 +54,7 @@ try {
     exit $LASTEXITCODE
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $runScript
-    if ($Suite -eq "shelltheme") {
+    if ($Suite -eq "shelltheme" -or $Suite -eq "shelltheme-settings") {
         # From here, outside the interactive task a timeout ends: puts back the setting a killed run left changed.
         $cp = (Get-Content $cpFile -Raw).Trim()
         & $java --enable-native-access=ALL-UNNAMED "-Dcompose.dcomp.native.path=$dllPath" -cp $cp dev.composedcomp.harness.HarnessMainKt shelltheme-restore

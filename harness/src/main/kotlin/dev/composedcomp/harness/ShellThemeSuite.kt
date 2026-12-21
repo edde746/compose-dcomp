@@ -21,13 +21,17 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
-private const val PERSONALIZE = """Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"""
+private const val THEMES = """Software\Microsoft\Windows\CurrentVersion\Themes"""
+private const val PERSONALIZE = """$THEMES\Personalize"""
 private const val SHELL_VALUE = "SystemUsesLightTheme"
+private const val APPS_VALUE = "AppsUseLightTheme"
 private const val UNSET = "unset"
 private const val WM_SETTINGCHANGE = 0x001A
 private const val LIGHT_SCHEME = "BreezeLight"
@@ -55,7 +59,7 @@ private val isWindows = System.getProperty("os.name", "").lowercase(Locale.ROOT)
  *   `gtkrc`, `gtkrc-2.0`, `Trolltech.conf` and the GTK settings Plasma writes) are byte for byte as before.
  *
  * Runs hold a per-account lock ([ShellThemeLock]) from before they look for a journal until they have deleted theirs:
- * a second run or `shelltheme-restore` refuses to start while one holds it.
+ * a second run, `shelltheme-restore` or `shelltheme-settings` refuses to start while one holds it.
  */
 internal fun runShellThemeSuite() = ShellThemeLock.hold {
     if (isWindows) {
@@ -89,12 +93,7 @@ private fun restoreShellThemeLeftover(): Boolean {
 @OptIn(UnsafeNativeHandleApi::class)
 private fun runWindowsShellTheme() {
     println("[shelltheme] Testing that shellTheme follows SystemUsesLightTheme live, apart from systemTheme...")
-    val original = Win32Registry.read(PERSONALIZE, SHELL_VALUE)
-    check(original == null || original.isDword) {
-        "[shelltheme] refusing to run: $SHELL_VALUE is $original, not a REG_DWORD or unset; nothing was changed"
-    }
-    println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}")
-    ShellThemeJournal.save(mapOf(SHELL_VALUE to (original?.serialize() ?: UNSET).encodeToByteArray()))
+    val original = journalShellValue()
     val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme")
     val failure = AtomicReference<String?>("the suite didn't run")
     try {
@@ -138,6 +137,199 @@ private fun runWindowsShellTheme() {
     println("[shelltheme] PASSED")
 }
 
+/**
+ * `shelltheme-settings` (Windows, opt-in, not in `all`; a test machine or account only): Windows' own Settings app
+ * changes the shell's scheme. `scripts/settings_windows_mode.ps1` drives Settings > Personalization > Colors through UI
+ * Automation and sets only "Choose your default Windows mode", to the other scheme and back; nothing is sent to the
+ * window. A passive trace of the window's messages ([Win32MessageTrace]) shows what Settings broadcast, and
+ * `shellTheme` must follow while `systemTheme` and `AppsUseLightTheme` stay. The original `SystemUsesLightTheme` is
+ * saved in the same journal as `shelltheme`'s and put back exactly at the end, with what Settings changes besides
+ * ([SettingsSideEffects]: opening its Colors page makes it save the current theme as `Custom.theme` and point
+ * `CurrentTheme` there).
+ */
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runShellThemeSettingsSuite() = ShellThemeLock.hold {
+    check(isWindows) { "shelltheme-settings is Windows' Settings app" }
+    restoreShellThemeLeftover()
+    println("[shelltheme-settings] Testing that shellTheme follows Settings' \"Choose your default Windows mode\"...")
+    val script = Path.of("scripts", "settings_windows_mode.ps1").toAbsolutePath()
+    check(Files.isRegularFile(script)) { "$script is missing: run from the repository's root" }
+    val original = journalShellValue(withSettingsSideEffects = true)
+    val apps = Win32Registry.read(PERSONALIZE, APPS_VALUE)
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme (Settings)")
+    val failure = AtomicReference<String?>("the suite didn't run")
+    try {
+        runDirectCompositionWindow(
+            state = state,
+            config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
+            onCloseRequest = { state.close() },
+        ) {
+            Box(Modifier.fillMaxSize())
+            LaunchedEffect(Unit) {
+                val trace = Win32MessageTrace.install(hwnd)
+                try {
+                    val start = state.shellTheme
+                    val appsTheme = state.systemTheme
+                    val (mode, want) = if (start == WindowSystemTheme.Dark) "Light" to WindowSystemTheme.Light else "Dark" to WindowSystemTheme.Dark
+                    val back = if (start == WindowSystemTheme.Dark) "Dark" else "Light"
+                    for ((step, expected) in listOf(mode to want, back to (if (start == WindowSystemTheme.Unknown) WindowSystemTheme.Light else start))) {
+                        trace.messages.clear()
+                        val out = withContext(Dispatchers.IO) { setWindowsModeInSettings(script, step) }
+                        out.lineSequence().filter { it.isNotBlank() }.forEach { println("  [settings] $it") }
+                        check(awaitThemes(state, shell = expected, tries = 200)) {
+                            "shellTheme ${state.shellTheme} after Settings set the Windows mode to $step, want $expected; the window received ${trace.messages.toList()}"
+                        }
+                        delay(500L)
+                        val received = trace.messages.toList()
+                        println("[shelltheme-settings] Windows mode $step: $SHELL_VALUE ${Win32Registry.read(PERSONALIZE, SHELL_VALUE) ?: UNSET} -> shellTheme=${state.shellTheme}, systemTheme=${state.systemTheme}")
+                        println("[shelltheme-settings] the window received: ${received.joinToString()}")
+                        check(received.any { it.name == "WM_SETTINGCHANGE" && it.text == "ImmersiveColorSet" }) {
+                            "the window received no WM_SETTINGCHANGE \"ImmersiveColorSet\" from Settings: $received"
+                        }
+                        check(state.systemTheme == appsTheme) { "systemTheme moved to ${state.systemTheme} with the Windows mode alone" }
+                        check(Win32Registry.read(PERSONALIZE, APPS_VALUE) == apps) { "$APPS_VALUE changed: Settings changed more than the Windows mode" }
+                    }
+                    failure.set(null)
+                } catch (e: Throwable) {
+                    failure.set(e.message ?: e.toString())
+                } finally {
+                    trace.close()
+                    state.close()
+                }
+            }
+        }
+    } finally {
+        putBackShellValue(original)
+    }
+    failure.get()?.let { error("[shelltheme-settings] failed: $it") }
+    println("[shelltheme-settings] PASSED")
+}
+
+/** Runs the UI Automation script that sets Settings' "Choose your default Windows mode" to [mode]; its output. */
+private fun setWindowsModeInSettings(script: Path, mode: String): String {
+    val r = runCommand(listOf("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.toString(), "-Mode", mode), timeoutSeconds = 90L)
+    check(r.exitCode == 0) { "settings_windows_mode.ps1 -Mode $mode failed (exit ${r.exitCode}):\n${r.output}" }
+    return r.output
+}
+
+/**
+ * Reads [SHELL_VALUE], refusing anything but a REG_DWORD or unset, and saves it in the journal before any change, with
+ * [SettingsSideEffects] for a run that opens Settings.
+ */
+private fun journalShellValue(withSettingsSideEffects: Boolean = false): RegistryValue? {
+    val original = Win32Registry.read(PERSONALIZE, SHELL_VALUE)
+    check(original == null || original.isDword) {
+        "[shelltheme] refusing to run: $SHELL_VALUE is $original, not a REG_DWORD or unset; nothing was changed"
+    }
+    println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}")
+    ShellThemeJournal.save(buildMap {
+        put(SHELL_VALUE, (original?.serialize() ?: UNSET).encodeToByteArray())
+        if (withSettingsSideEffects) putAll(SettingsSideEffects.save())
+    })
+    return original
+}
+
+/**
+ * What Settings > Personalization > Colors changes besides the mode it is asked to set: Themes' `CurrentTheme` and
+ * Themes\HighContrast's `Pre-High Contrast Scheme` values (their type and data, or absence), and the files under
+ * `%LOCALAPPDATA%\Microsoft\Windows\Themes` (content and modification time; ones it adds are deleted).
+ */
+private object SettingsSideEffects {
+    // (key under HKCU, value name)
+    private val registryValues = listOf(THEMES to "CurrentTheme", "$THEMES\\HighContrast" to "Pre-High Contrast Scheme")
+    private val dir: Path by lazy { Path.of(checkNotNull(System.getenv("LOCALAPPDATA")) { "LOCALAPPDATA is unset" }, "Microsoft", "Windows", "Themes") }
+    private const val FILES = "themes-files"
+    private const val MAX_BYTES = 16L shl 20
+
+    fun save(): Map<String, ByteArray> = buildMap {
+        for ((key, name) in registryValues) put(journalName(key, name), (Win32Registry.read(key, name)?.serialize() ?: UNSET).encodeToByteArray())
+        val manifest = StringBuilder()
+        if (Files.isDirectory(dir)) {
+            val entries = Files.walk(dir).use { it.filter { p -> p != dir }.sorted().toList() }
+            check(entries.filter(Files::isRegularFile).sumOf(Files::size) <= MAX_BYTES) { "[shelltheme] refusing to run: $dir holds more than $MAX_BYTES bytes to save" }
+            entries.forEachIndexed { i, p ->
+                val relative = dir.relativize(p).toString()
+                if (Files.isDirectory(p)) {
+                    manifest.append("d\t$relative\n")
+                } else {
+                    manifest.append("f$i\t$relative\t${Files.getLastModifiedTime(p).toInstant()}\n")
+                    put("$FILES-$i", Files.readAllBytes(p))
+                }
+            }
+        }
+        put(FILES, manifest.toString().encodeToByteArray())
+    }
+
+    /**
+     * Puts back what [save] saved in the journal, nothing when it has none of it, and keeps doing so until nothing has
+     * changed for 5 s: Windows writes some of it (`Pre-High Contrast Scheme`) a while after Settings has closed.
+     */
+    fun restore() {
+        if (ShellThemeJournal.read(FILES) == null) return
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60L)
+        var quiet = 0
+        var round = 0
+        while (quiet < 5) {
+            check(System.nanoTime() < deadline) { "[shelltheme] Settings' side effects kept changing for 60 s" }
+            val putBack = putBackOnce()
+            if (putBack.isEmpty()) {
+                quiet++
+            } else {
+                quiet = 0
+                println("[shelltheme] put back${if (round > 0) " again (written after Settings closed)" else ""}: ${putBack.joinToString()}")
+            }
+            round++
+            Thread.sleep(1000L)
+        }
+        println("[shelltheme] ${registryValues.joinToString(" and ") { "${it.first.substringAfterLast("CurrentVersion\\")}\\${it.second}" }} and $dir are as saved, unchanged for 5 s")
+    }
+
+    private fun journalName(key: String, name: String) = "${key.substringAfterLast("CurrentVersion\\").replace('\\', '.')}.$name"
+
+    /** One pass of [restore]: what it had to put back. */
+    private fun putBackOnce(): List<String> {
+        val putBack = mutableListOf<String>()
+        for ((key, name) in registryValues) {
+            val saved = ShellThemeJournal.read(journalName(key, name))?.decodeToString() ?: continue
+            val value = parseShellValue(saved)
+            val now = Win32Registry.read(key, name)
+            if (now != value) {
+                Win32Registry.set(key, name, value)
+                putBack.add("${key.substringAfterLast("CurrentVersion\\")}\\$name (was ${now ?: UNSET})")
+            }
+        }
+        val manifest = checkNotNull(ShellThemeJournal.read(FILES)).decodeToString()
+        val files = LinkedHashMap<String, Pair<String, String>>()
+        val dirs = HashSet<String>()
+        for (line in manifest.lineSequence().filter { it.isNotEmpty() }) {
+            val parts = line.split('\t')
+            if (parts[0] == "d") dirs.add(parts[1]) else files[parts[1]] = parts[0].removePrefix("f") to parts[2]
+        }
+        if (Files.isDirectory(dir)) {
+            Files.walk(dir).use { it.filter { p -> p != dir }.sorted(Comparator.reverseOrder()).toList() }.forEach { p ->
+                val relative = dir.relativize(p).toString()
+                if (if (Files.isDirectory(p)) relative !in dirs else relative !in files) {
+                    Files.delete(p)
+                    putBack.add("deleted $p")
+                }
+            }
+        }
+        for ((relative, entry) in files) {
+            val (index, modified) = entry
+            val path = dir.resolve(relative)
+            val bytes = checkNotNull(ShellThemeJournal.read("$FILES-$index")) { "the journal lacks $relative" }
+            val time = FileTime.from(Instant.parse(modified))
+            if (!Files.isRegularFile(path) || !(Files.readAllBytes(path) contentEquals bytes)) {
+                Files.createDirectories(path.parent)
+                Files.write(path, bytes)
+                putBack.add(path.toString())
+            }
+            if (Files.getLastModifiedTime(path) != time) Files.setLastModifiedTime(path, time)
+        }
+        return putBack
+    }
+}
+
 private fun shellThemeOf(value: RegistryValue?): WindowSystemTheme = when {
     value == null -> WindowSystemTheme.Unknown
     value.dword == 0 -> WindowSystemTheme.Dark
@@ -146,9 +338,13 @@ private fun shellThemeOf(value: RegistryValue?): WindowSystemTheme = when {
 
 private fun parseShellValue(saved: String): RegistryValue? = if (saved == UNSET) null else RegistryValue.parse(saved)
 
-/** Sets [SHELL_VALUE] to [original] (its type and data, or unset) unless it already is, then deletes the journal. */
+/**
+ * Sets [SHELL_VALUE] to [original] (its type and data, or unset) unless it already is, and what else the journal
+ * holds ([SettingsSideEffects]), then deletes the journal.
+ */
 private fun putBackShellValue(original: RegistryValue?) {
     if (Win32Registry.read(PERSONALIZE, SHELL_VALUE) != original) Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
+    SettingsSideEffects.restore()
     ShellThemeJournal.delete()
     println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}, as it was")
 }

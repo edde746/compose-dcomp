@@ -538,6 +538,30 @@ internal class NativeImeController(
     }
 
     /**
+     * Escape during an active preedit cancels the composition (and the OS IME's), as native editors do,
+     * instead of reaching the scene or back navigation. False when nothing is being composed.
+     */
+    fun cancelPreedit(): Boolean {
+        val session = activeSession ?: return false
+        if (!session.hasActivePreedit) return false
+        onNativeImeUpdate(
+            NativeImeUpdateData(
+                flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT,
+                sessionId = session.sessionId,
+                commitText = "",
+                preeditText = "",
+                deleteBeforeU16 = 0,
+                deleteAfterU16 = 0,
+                preeditCursorStart = -1,
+                preeditCursorEnd = -1,
+            )
+        )
+        session.hasActivePreedit = false
+        backend.resetIme(session.sessionId)
+        return true
+    }
+
+    /**
      * Applies one atomic native IME batch (`clear -> delete -> commit -> new preedit / cursor move`)
      * for the active editor session, rejecting batches stamped with any stale session ID, and
      * publishes the resulting collapsed surrounding text once with `fromIme = true`.

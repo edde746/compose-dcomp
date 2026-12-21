@@ -49,9 +49,6 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.enableSavedStateHandles
-import dev.composedcomp.internal.BackNavigationKeyInput
 import dev.composedcomp.internal.ComposeStartupPreloader
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
@@ -65,6 +62,7 @@ import dev.composedcomp.internal.UiWindowMutationQueue
 import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
+import dev.composedcomp.internal.WindowArchitectureComponents
 import dev.composedcomp.internal.WindowVisibilityCoordinator
 import dev.composedcomp.internal.sendKeyEvent
 import dev.composedcomp.shims.Win32ClipText
@@ -324,15 +322,12 @@ private class Win32HostPlatformContext(
 ) : PlatformContext {
     // One owner per window, as AWT's ComposeContainer does, so back navigation (and
     // lifecycle/view-model/saved-state ownership) is not shared across windows.
-    override val architectureComponentsOwner: DefaultArchitectureComponentsOwner =
-        DefaultArchitectureComponentsOwner(enforceMainThread = false).apply {
-            enableSavedStateHandles()
-            setLifecycleState(Lifecycle.State.RESUMED)
-        }
+    val architectureComponents = WindowArchitectureComponents()
+    override val architectureComponentsOwner: DefaultArchitectureComponentsOwner
+        get() = architectureComponents.owner
 
-    val backNavigationInput = BackNavigationKeyInput().also {
-        architectureComponentsOwner.navigationEventDispatcher.addInput(it)
-    }
+    fun sendKeyEvent(scene: ComposeScene, event: KeyEvent): Boolean =
+        scene.sendKeyEvent(event, architectureComponents.backInput, imeController::cancelPreedit)
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override val textInputService: PlatformTextInputService
@@ -476,6 +471,7 @@ public fun runDirectCompositionWindow(
 
     var skikoHost: SkikoD3D12SurfaceHost? = null
     var frameRecomposer: FrameRecomposer? = null
+    var hostPlatformContext: Win32HostPlatformContext? = null
     var scene: ComposeScene? = null
     var outOfFrameExecutor: Win32OutOfFrameExecutor? = null
     var dispatcher: Win32UiDispatcher? = null
@@ -633,6 +629,7 @@ public fun runDirectCompositionWindow(
                 }
             },
         )
+        hostPlatformContext = platformContext
 
         val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
             safeHandleException(throwable)
@@ -1223,7 +1220,7 @@ public fun runDirectCompositionWindow(
                             isAltPressed = mods.isAltPressed,
                             isShiftPressed = mods.isShiftPressed,
                         )
-                        composeScene.sendKeyEvent(keyEvent, platformContext.backNavigationInput)
+                        platformContext.sendKeyEvent(composeScene, keyEvent)
                     }
                     DcompAbi.EVENT_CHAR -> {
                         val cp = ev.i2
@@ -1613,7 +1610,7 @@ public fun runDirectCompositionWindow(
                 platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
                 sceneDispatchDepth++
                 val consumed = try {
-                    composeScene.sendKeyEvent(event, platformContext.backNavigationInput)
+                    platformContext.sendKeyEvent(composeScene, event)
                 } finally {
                     sceneDispatchDepth--
                     if (sceneDispatchDepth == 0) {
@@ -1810,6 +1807,9 @@ public fun runDirectCompositionWindow(
         }
 
         // Strict teardown order:
+        // 0. Destroy the window's architecture owner (as AWT's ComposeContainer.dispose does before the scene goes):
+        //    unregister back navigation, and DESTROYED clears its ViewModelStore.
+        try { hostPlatformContext?.architectureComponents?.dispose() } catch (_: Throwable) {}
         // 1. Close Compose scene & recomposer FIRST so DisposableEffect.onDispose stops any background underlay threads cleanly.
         try { scene?.close() } catch (_: Throwable) {}
         try { frameRecomposer?.close() } catch (_: Throwable) {}

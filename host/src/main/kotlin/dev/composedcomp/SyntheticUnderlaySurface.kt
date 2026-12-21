@@ -1,23 +1,30 @@
 package dev.composedcomp
 
 import dev.composedcomp.internal.DcompAbi
-import dev.composedcomp.internal.DcompNative
 import dev.composedcomp.internal.Win32UiDispatcher
 import kotlinx.coroutines.Runnable
-import java.lang.foreign.MemorySegment
 import kotlin.coroutines.EmptyCoroutineContext
+
+/** The native synthetic underlay one [SyntheticUnderlaySurface] drives. */
+internal interface SyntheticUnderlayNative {
+    fun swapChain(): Long
+    fun presentCount(): Long
+    fun resize(widthPx: Int, heightPx: Int): Int
+    fun renderFrame(phaseSeconds: Float): Int
+    fun destroy()
+}
 
 /**
  * Built-in D3D12/DXGI synthetic underlay producer (separate D3D12 command queue + composition
  * swapchain) for demonstrating and verifying atomic multi-plane compositing without external
  * video decoders.
  *
- * Its producer calls ([renderFrame], [resize], [presentCount]) run on any thread under the surface's own lock; its
- * native destruction always runs on the window's UI thread, ordered with the planes it may be attached to.
+ * [renderFrame] and [presentCount] run on any thread under the surface's own lock. [resize] (which may move the
+ * plane the surface is attached to) and the native destruction run on the window's UI thread, ordered with the
+ * planes; from another thread [resize] waits for the UI thread, and is skipped once the window ends.
  */
 public class SyntheticUnderlaySurface internal constructor(
-    private val native: DcompNative,
-    private val handle: MemorySegment,
+    private val native: SyntheticUnderlayNative,
     private val ui: Win32UiDispatcher,
     private val onClosed: ((SyntheticUnderlaySurface) -> Unit)? = null,
 ) : AutoCloseable {
@@ -25,41 +32,49 @@ public class SyntheticUnderlaySurface internal constructor(
     private val lock = Any()
     // Guarded by lock.
     private var closed = false
-    private var lost = false
+    private var stopped = false
     private var finalPresentCount = 0L
     // UI thread only.
     private var destroyed = false
 
     @UnsafeNativeHandleApi
     public val swapChainHandle: Long
-        get() = synchronized(lock) { if (closed || lost) 0L else native.synthGetSwapchain(handle) }
+        get() = synchronized(lock) { if (closed || stopped) 0L else native.swapChain() }
 
     public val presentCount: Long
         get() = synchronized(lock) {
-            if (!closed && !lost) finalPresentCount = native.synthGetPresentCount(handle)
+            if (!closed && !stopped) finalPresentCount = native.presentCount()
             finalPresentCount
         }
 
     public fun resize(widthPx: Int, heightPx: Int) {
-        synchronized(lock) {
-            if (closed || lost) return
-            val res = native.synthResize(handle, widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1))
-            if (res != DcompAbi.OK && res != DcompAbi.ERR_DEVICE_LOST) {
-                error("dcomp_synth_underlay_resize failed: ${DcompAbi.resultName(res)}")
+        ui.callOnUiThread(Unit) {
+            synchronized(lock) {
+                if (closed || stopped) return@callOnUiThread
+                val res = native.resize(widthPx.coerceAtLeast(1), heightPx.coerceAtLeast(1))
+                if (res != DcompAbi.OK && res != DcompAbi.ERR_DEVICE_LOST) {
+                    error("dcomp_synth_underlay_resize failed: ${DcompAbi.resultName(res)}")
+                }
             }
         }
     }
 
     public fun renderFrame(phaseSeconds: Float): Boolean {
         synchronized(lock) {
-            if (closed || lost) return false
-            return native.synthRenderFrame(handle, phaseSeconds) == DcompAbi.OK
+            if (closed || stopped) return false
+            return native.renderFrame(phaseSeconds) == DcompAbi.OK
         }
     }
 
-    /** The window was lost or failed (UI thread): the producer's calls become no-ops; destruction still runs. */
-    internal fun markLost() {
-        synchronized(lock) { lost = true }
+    /**
+     * The window's native work stopped (UI thread): waits for a frame in flight, then the producer's calls are no-ops.
+     * Destruction still runs.
+     */
+    internal fun stopProducer() {
+        synchronized(lock) {
+            if (!closed && !stopped) finalPresentCount = native.presentCount()
+            stopped = true
+        }
     }
 
     override fun close() {
@@ -81,7 +96,7 @@ public class SyntheticUnderlaySurface internal constructor(
     /** False when already closed. Waits for a producer call in flight. */
     private fun stopProducing(): Boolean = synchronized(lock) {
         if (closed) return false
-        if (!lost) finalPresentCount = native.synthGetPresentCount(handle)
+        if (!stopped) finalPresentCount = native.presentCount()
         closed = true
         true
     }
@@ -89,7 +104,7 @@ public class SyntheticUnderlaySurface internal constructor(
     private fun destroy() {
         if (destroyed) return
         destroyed = true
-        native.synthDestroy(handle)
+        native.destroy()
         onClosed?.invoke(this)
     }
 }

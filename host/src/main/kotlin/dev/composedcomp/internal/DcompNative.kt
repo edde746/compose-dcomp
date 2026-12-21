@@ -873,6 +873,15 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
     fun synthRenderFrame(synth: MemorySegment, phaseSeconds: Float): Int = mhSynthRenderFrame.invokeExact(synth, phaseSeconds) as Int
     fun synthGetPresentCount(synth: MemorySegment): Long = mhSynthGetPresentCount.invokeExact(synth) as Long
 
+    fun syntheticUnderlay(synth: MemorySegment): dev.composedcomp.SyntheticUnderlayNative =
+        object : dev.composedcomp.SyntheticUnderlayNative {
+            override fun swapChain(): Long = synthGetSwapchain(synth)
+            override fun presentCount(): Long = synthGetPresentCount(synth)
+            override fun resize(widthPx: Int, heightPx: Int): Int = synthResize(synth, widthPx, heightPx)
+            override fun renderFrame(phaseSeconds: Float): Int = synthRenderFrame(synth, phaseSeconds)
+            override fun destroy() = synthDestroy(synth)
+        }
+
     private class EventUpcallBridge(private val callback: (NativeEventData) -> Unit) {
         @Suppress("unused")
         fun invoke(userData: MemorySegment, eventPtr: MemorySegment) {

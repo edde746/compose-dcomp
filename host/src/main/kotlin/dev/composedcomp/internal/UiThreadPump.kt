@@ -14,6 +14,10 @@ internal fun pumpUiThreadUntil(
     outOfFrame: Win32OutOfFrameExecutor,
     isDone: () -> Boolean,
     onException: (Throwable) -> Unit,
+    /** Parks the thread for up to the given nanoseconds, or with -1 until it's unparked. */
+    park: (waitNanos: Long) -> Unit = { waitNanos ->
+        if (waitNanos < 0L) LockSupport.park(dispatcher) else LockSupport.parkNanos(dispatcher, waitNanos)
+    },
 ) {
     var interrupted = false
     try {
@@ -27,7 +31,7 @@ internal fun pumpUiThreadUntil(
             val waitNanos = dispatcher.nextWaitNanos()
             if (waitNanos == 0L) continue
             if (Thread.interrupted()) interrupted = true
-            if (waitNanos < 0L) LockSupport.park(dispatcher) else LockSupport.parkNanos(dispatcher, waitNanos)
+            park(waitNanos)
         }
     } finally {
         if (interrupted) Thread.currentThread().interrupt()

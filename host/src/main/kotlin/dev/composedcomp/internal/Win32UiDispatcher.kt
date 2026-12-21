@@ -72,31 +72,43 @@ internal class Win32UiDispatcher(
 
     fun isOnUiThread(): Boolean = Thread.currentThread().threadId() == uiThreadId
 
+    private class UiCall<T>(val orElse: T) {
+        val result = java.util.concurrent.CompletableFuture<T>()
+        fun answerOrElse() {
+            result.complete(orElse)
+        }
+    }
+
+    // Synchronous calls from other threads not answered yet; null once the window's work stopped (stopCalls).
+    private var pendingCalls: MutableSet<UiCall<*>>? = HashSet()
+    private val callsLock = Any()
+
     /**
      * Runs [block] on the UI thread and returns its result, blocking the calling thread (directly when already on it).
-     * [orElse] when the UI thread is gone before running it (the dispatcher shut down): a caller never waits on a
-     * window that's ending. The caller holds no lock the UI thread may need while it waits.
+     * Once the window's native work stopped ([stopCalls]), [orElse] at once, and a call still waiting gets [orElse]
+     * then: a caller never waits on a window that's ending, whatever thread answers. The caller holds no lock the UI
+     * thread may need while it waits.
      */
     fun <T> callOnUiThread(orElse: T, block: () -> T): T {
         if (isOnUiThread()) return block()
-        val result = java.util.concurrent.CompletableFuture<T>()
-        // With a Job, a rejected task (shut down) runs off the UI thread instead of being dropped: answered orElse.
-        dispatch(Job(), Runnable {
-            if (!isOnUiThread()) {
-                result.complete(orElse)
-            } else {
-                try {
-                    result.complete(block())
-                } catch (t: Throwable) {
-                    result.completeExceptionally(t)
-                }
+        val call = UiCall(orElse)
+        synchronized(callsLock) {
+            val pending = pendingCalls ?: return orElse
+            pending += call
+        }
+        dispatch(kotlin.coroutines.EmptyCoroutineContext, Runnable {
+            if (call.result.isDone) return@Runnable
+            try {
+                call.result.complete(block())
+            } catch (t: Throwable) {
+                call.result.completeExceptionally(t)
             }
         })
         var interrupted = false
         try {
             while (true) {
                 try {
-                    return result.get()
+                    return call.result.get()
                 } catch (_: InterruptedException) {
                     interrupted = true
                 } catch (e: java.util.concurrent.ExecutionException) {
@@ -104,8 +116,23 @@ internal class Win32UiDispatcher(
                 }
             }
         } finally {
+            synchronized(callsLock) { pendingCalls?.remove(call) }
             if (interrupted) Thread.currentThread().interrupt()
         }
+    }
+
+    /**
+     * The window's native work stopped (lost, failed or closing): waiting [callOnUiThread] callers get their fallback
+     * now, later ones at once. Called on the UI thread before anything that may wait for another thread (the app's
+     * close handling, disposal joining its workers).
+     */
+    fun stopCalls() {
+        val pending = synchronized(callsLock) {
+            val p = pendingCalls
+            pendingCalls = null
+            p
+        } ?: return
+        for (call in pending) call.answerOrElse()
     }
 
     private fun rejectTask(context: CoroutineContext, block: Runnable, cause: CancellationException) {
@@ -119,6 +146,7 @@ internal class Win32UiDispatcher(
     }
 
     fun shutdown() {
+        stopCalls()
         if (!closed.compareAndSet(false, true)) return
         val cause = CancellationException("DirectComposition window closed")
         while (true) {

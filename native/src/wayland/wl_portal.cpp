@@ -318,6 +318,9 @@ static bool send_async_portal_read(WlPortalMonitor* mon, const char* ns, const c
 void wl_portal_init(DcompWindow* win) {
     if (!win || win->portal) return;
 
+    // Connecting is synchronous: dbus_bus_get_private connects, authenticates and waits for the bus's Hello reply
+    // before it returns. What follows never waits on the bus: the window's event loop only reads and writes what the
+    // socket takes at once (wl_portal_dispatch).
     DBusError err;
     dbus_error_init(&err);
     DBusConnection* conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);

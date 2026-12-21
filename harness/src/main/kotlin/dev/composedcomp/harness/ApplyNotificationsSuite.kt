@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -98,6 +99,9 @@ private fun runWindowWithDriver(
     val failure = AtomicReference<Throwable?>(null)
     // Set before the driver asks the window to close: a window that closed while it is still false closed early.
     val driverEnded = AtomicBoolean(false)
+    // Whether the window closed, or was asked to by anyone but the driver, before the driver had ended: recorded then,
+    // not after the teardown, during which the driver may still end.
+    val closedEarly = AtomicBoolean(false)
     val driverThread = Thread({
         try {
             val shown = System.nanoTime() + 10_000_000_000L
@@ -125,14 +129,20 @@ private fun runWindowWithDriver(
             vsync = true,
         ),
         onFramePresented = { presents.set(it.composePresentCount) },
-        onCloseRequest = { state.close() },
+        onCloseRequest = {
+            if (!driverEnded.get()) closedEarly.set(true)
+            state.close()
+        },
         onReady = { scope ->
             scopeRef.set(scope)
             driverThread.start()
         },
-        content = content,
+        content = {
+            DisposableEffect(Unit) { onDispose { if (!driverEnded.get()) closedEarly.set(true) } }
+            content()
+        },
     )
-    if (!driverEnded.get()) {
+    if (closedEarly.get() || !driverEnded.get()) {
         driverThread.interrupt()
         error("the window closed before the check's driver had ended" + (failure.get()?.let { " (the driver failed: ${it.message ?: it})" } ?: ""))
     }

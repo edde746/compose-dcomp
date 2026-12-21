@@ -76,7 +76,9 @@ internal class LineProcess(command: List<String>, environment: Map<String, Strin
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (true) {
             val left = deadline - System.nanoTime()
-            val line = lines.poll(left.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+            // Checked first: lines that keep coming, none of them the one wanted, can't run it past its deadline.
+            check(left > 0L) { "$name printed no '$prefix' line within ${timeoutMs}ms" }
+            val line = lines.poll(left, TimeUnit.NANOSECONDS)
                 ?: error("$name printed no '$prefix' line within ${timeoutMs}ms")
             check(line != EOF) { "$name closed its output (${exitOf()}) before printing '$prefix'" }
             if (line.startsWith(prefix)) return line

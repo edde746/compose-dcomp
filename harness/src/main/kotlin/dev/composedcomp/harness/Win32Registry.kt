@@ -36,8 +36,10 @@ internal class RegistryValue(val type: Int, val data: ByteArray) {
         fun parse(line: String): RegistryValue {
             val parts = line.trim().split(' ')
             require(parts.size in 1..2) { "not a registry value: '$line'" }
+            val type = requireNotNull(parts[0].toIntOrNull()) { "not a registry value: '$line'" }
             val hex = parts.getOrElse(1) { "" }
-            return RegistryValue(parts[0].toInt(), ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() })
+            require(hex.length % 2 == 0 && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) { "not a registry value: '$line'" }
+            return RegistryValue(type, ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() })
         }
 
         private fun typeName(type: Int): String = when (type) {

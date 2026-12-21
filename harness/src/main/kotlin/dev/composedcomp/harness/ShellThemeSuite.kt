@@ -90,6 +90,7 @@ private fun restoreShellThemeLeftover(): Boolean {
     val kept = "the journal at ${ShellThemeJournal.dir} is kept"
     val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "[shelltheme] the journal lacks $SHELL_VALUE: $kept" }.decodeToString()
     val original = runCatching { parseShellValue(saved) }.getOrElse { throw IllegalStateException("[shelltheme] the journal's $SHELL_VALUE '$saved' isn't a registry value: $kept", it) }
+    check(original == null || original.isDword) { "[shelltheme] the journal's $SHELL_VALUE is $original, not a REG_DWORD or unset: $kept" }
     putBackShellValue(original)
     return true
 }
@@ -282,7 +283,8 @@ private object SettingsSideEffects {
      * time it can't parse: the caller then changes nothing, and the journal stays where it is.
      */
     fun decode(): Saved? {
-        if (ShellThemeJournal.read(journalName(THEMES, "CurrentTheme")) == null) return null
+        // A `shelltheme` run's journal holds the shell value alone; anything more is Settings' and must be whole.
+        if ((ShellThemeJournal.names() - SHELL_VALUE - SETTINGS_PROCESS).isEmpty()) return null
         val kept = "the journal at ${ShellThemeJournal.dir} is kept"
         val current = ShellThemeJournal.read(CUSTOM_TIME) != null
         val legacy = !current && ShellThemeJournal.read(OLD_FILES) != null
@@ -757,6 +759,8 @@ private object ShellThemeJournal {
         Files.move(tmp, dir, StandardCopyOption.ATOMIC_MOVE)
         println("[shelltheme] saved the original to $dir")
     }
+
+    fun names(): Set<String> = Files.list(dir).use { s -> s.map { it.fileName.toString() }.toList().toSet() }
 
     fun read(name: String): ByteArray? = dir.resolve(name).takeIf { Files.isRegularFile(it) }?.let(Files::readAllBytes)
 

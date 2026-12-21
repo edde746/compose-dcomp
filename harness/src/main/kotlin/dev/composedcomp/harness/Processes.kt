@@ -1,0 +1,63 @@
+package dev.composedcomp.harness
+
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/** Kills [process] and its descendants, and waits for it to be gone. */
+internal fun killAndWait(process: Process) {
+    process.descendants().forEach { it.destroyForcibly() }
+    process.destroyForcibly()
+    check(process.waitFor(10L, TimeUnit.SECONDS)) { "pid ${process.pid()} outlived SIGKILL by 10s" }
+}
+
+/**
+ * A child process driven line by line: [send] writes a line to its stdin; [expect] waits, up to a deadline, for the next
+ * line of its stdout that starts with a prefix. Its stdout is drained by a thread of its own as it comes.
+ */
+internal class LineProcess(command: List<String>, environment: Map<String, String> = emptyMap()) : AutoCloseable {
+    private val process: Process
+    private val lines = LinkedBlockingQueue<String>()
+    private val name = command.first().substringAfterLast('/')
+
+    init {
+        val pb = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT)
+        pb.environment().putAll(environment)
+        process = pb.start()
+        Thread({
+            process.inputStream.bufferedReader().forEachLine { lines.put(it) }
+            lines.put(EOF)
+        }, "$name-stdout").apply { isDaemon = true }.start()
+    }
+
+    val pid: Long get() = process.pid()
+
+    fun send(line: String) {
+        process.outputStream.write("$line\n".toByteArray())
+        process.outputStream.flush()
+    }
+
+    fun expect(prefix: String, timeoutMs: Long = 10_000L): String {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (true) {
+            val left = deadline - System.nanoTime()
+            val line = lines.poll(left.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+                ?: error("$name printed no '$prefix' line within ${timeoutMs}ms")
+            check(line != EOF) { "$name ended (exit ${process.waitFor()}) before printing '$prefix'" }
+            if (line.startsWith(prefix)) return line
+        }
+    }
+
+    /** Sends [line] and returns the reply line starting with [replyPrefix]. */
+    fun command(line: String, replyPrefix: String, timeoutMs: Long = 10_000L): String {
+        send(line)
+        return expect(replyPrefix, timeoutMs)
+    }
+
+    override fun close() {
+        if (process.isAlive) killAndWait(process)
+    }
+
+    private companion object {
+        const val EOF = "\u0000eof"
+    }
+}

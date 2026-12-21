@@ -148,6 +148,8 @@ static void portal_pending_notify(DBusPendingCall* pending, void* user_data) {
     delete req;
 }
 
+static void send_async_portal_read(WlPortalMonitor* mon, const char* ns, const char* key, PortalQueryKind kind);
+
 static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg, void* user_data) {
     auto* mon = static_cast<WlPortalMonitor*>(user_data);
     if (!mon || !msg) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
@@ -172,7 +174,12 @@ static DBusHandlerResult portal_message_filter(DBusConnection*, DBusMessage* msg
                     if (extract_int_from_variant_iter(&iter, val)) {
                         if (std::strcmp(ns, "org.freedesktop.appearance") == 0 &&
                             std::strcmp(key, "color-scheme") == 0) {
-                            apply_portal_setting(mon, PortalQueryKind::ColorScheme, val);
+                            // xdg-desktop-portal passes on every Settings backend's signal (Plasma's portals.conf:
+                            // Settings=kde;gtk), so a switch to light can end with the gtk backend's 0 (GNOME's
+                            // "default") after KDE's 2. ReadOne answers in the backends' preference order.
+                            send_async_portal_read(
+                                mon, "org.freedesktop.appearance", "color-scheme", PortalQueryKind::ColorScheme
+                            );
                         } else if (std::strcmp(ns, "org.gnome.desktop.peripherals.mouse") == 0 &&
                                    std::strcmp(key, "double-click") == 0) {
                             apply_portal_setting(mon, PortalQueryKind::GnomeDoubleClick, val);
@@ -330,6 +337,8 @@ void wl_portal_dispatch(DcompWindow* win) {
         return;
     }
     while (dbus_connection_dispatch(mon->conn) == DBUS_DISPATCH_DATA_REMAINS) {}
+    // Sends the reads a SettingChanged queued now, rather than at the connection's next wake.
+    if (!mon->disconnected && dbus_connection_get_is_connected(mon->conn)) dbus_connection_flush(mon->conn);
 
     const bool should_notify = mon->dirty_notify;
     const bool dead = mon->disconnected || !dbus_connection_get_is_connected(mon->conn);

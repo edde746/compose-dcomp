@@ -221,11 +221,15 @@ internal fun runM3DesktopFeaturesHardening() {
                 }
 
                 // 4. Hover over PointerIcon.Hand & Win32PointerIcons.ResizeHorizontal -> verify EXACT HCURSOR handle match!
+                // The real cursor goes there too: the first WM_MOUSEMOVE tracks the mouse's leaving (TME_LEAVE), and
+                // with the real cursor elsewhere Windows answers WM_MOUSELEAVE at once, which resets the pointer icon.
                 val expectedHand = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_HAND)
                 val expectedSizeWe = Win32TestBridge.loadSystemCursor(Win32TestBridge.IDC_SIZEWE)
+                val hoverOrigin = getClientRectScreenPx()
                 handBoxRectRef.get()?.let { r ->
                     val hx = ((r.left + r.right) * 0.5f).roundToInt()
                     val hy = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32Input.setCursorPos(hoverOrigin[0] + hx, hoverOrigin[1] + hy)
                     Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(hx, hy))
                     delay(80L)
                     // Also trigger WM_SETCURSOR(HTCLIENT=1) as Win32 does when pointer moves in client area
@@ -235,6 +239,7 @@ internal fun runM3DesktopFeaturesHardening() {
                 resizeCursorBoxRectRef.get()?.let { r ->
                     val rx = ((r.left + r.right) * 0.5f).roundToInt()
                     val ry = ((r.top + r.bottom) * 0.5f).roundToInt()
+                    Win32Input.setCursorPos(hoverOrigin[0] + rx, hoverOrigin[1] + ry)
                     Win32TestBridge.postMessage(hwnd, Win32TestBridge.WM_MOUSEMOVE, 0L, Win32TestBridge.makeLParam(rx, ry))
                     delay(80L)
                     Win32TestBridge.sendMessage(hwnd, 0x0020 /* WM_SETCURSOR */, hwnd, 0x02000001L)

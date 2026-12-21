@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DCOMP_HOST_ABI_VERSION 3u
+#define DCOMP_HOST_ABI_VERSION 4u
 
 // Global init flags
 #define DCOMP_INIT_FLAG_DEBUG_LAYER 0x00000001u
@@ -70,6 +70,8 @@ typedef enum DcompResult {
     DCOMP_ERR_OUT_OF_MEMORY = 8,
     DCOMP_ERR_BUFFER_TOO_SMALL = 9,
     DCOMP_ERR_NOT_FOUND = 10,
+    // poll/wait events: the display connection is gone (Wayland: the compositor closed it or ended it over an error).
+    DCOMP_ERR_DISCONNECTED = 11,
 } DcompResult;
 
 typedef enum DcompPlaneLayer {
@@ -163,6 +165,9 @@ typedef enum DcompEventType {
     DCOMP_EVENT_WAKE               = 20,
     DCOMP_EVENT_ENTER_SIZE_MOVE    = 21,
     DCOMP_EVENT_EXIT_SIZE_MOVE     = 22,
+    // Windows: WM_ENDSESSION(TRUE), the session ends (logoff, shutdown, restart). Sent synchronously; the process may
+    // be terminated as soon as the callback returns.
+    DCOMP_EVENT_SESSION_ENDING     = 23,
 } DcompEventType;
 
 typedef struct DcompWindow DcompWindow;

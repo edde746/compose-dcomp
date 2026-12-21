@@ -236,6 +236,17 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_ENDSESSION: {
+            // The session is ending (logoff, shutdown, restart): once this returns Windows may end the process, so
+            // the host does its shutdown inside the callback (see DCOMP_EVENT_SESSION_ENDING).
+            if (wParam) {
+                DcompEvent ev{};
+                ev.type = DCOMP_EVENT_SESSION_ENDING;
+                emit_event(win, ev);
+            }
+            return 0;
+        }
+
         case WM_CLOSE: {
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_CLOSE_REQUESTED;

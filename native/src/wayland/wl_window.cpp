@@ -1796,7 +1796,7 @@ DCOMP_API DcompResult dcomp_window_poll_events(DcompWindow* win, int32_t* out_qu
     }
     if (wl_display_dispatch_pending(win->display) < 0) {
         if (out_quit) *out_quit = 1;
-        return DCOMP_ERR_WIN32;
+        return DCOMP_ERR_DISCONNECTED;
     }
 
     pump_key_repeat(win);
@@ -1827,7 +1827,7 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     // Textbook race-free Wayland poll loop
     while (wl_display_prepare_read(win->display) != 0) {
         if (wl_display_dispatch_pending(win->display) < 0) {
-            return DCOMP_ERR_WIN32;
+            return DCOMP_ERR_DISCONNECTED;
         }
         if (wait_for_frame_latency && win->frame_ready.load(std::memory_order_acquire)) {
             if (out_frame_ready) *out_frame_ready = 1;
@@ -1877,7 +1877,7 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     }
 
     if (wl_display_dispatch_pending(win->display) < 0) {
-        return DCOMP_ERR_WIN32;
+        return DCOMP_ERR_DISCONNECTED;
     }
 
     pump_key_repeat(win);

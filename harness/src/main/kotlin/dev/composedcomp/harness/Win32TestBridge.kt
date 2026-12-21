@@ -142,6 +142,21 @@ internal object Win32TestBridge {
         )
     )
 
+    private val mhGetGuiResources = linker.downcallHandle(
+        user32.find("GetGuiResources").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
+    )
+
+    private val mhGetIconInfo = linker.downcallHandle(
+        user32.find("GetIconInfo").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)
+    )
+
+    private val mhDeleteObject = linker.downcallHandle(
+        SymbolLookup.libraryLookup("gdi32.dll", Arena.global()).find("DeleteObject").orElseThrow(),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+    )
+
     private val mhSetForegroundWindow = linker.downcallHandle(
         user32.find("SetForegroundWindow").orElseThrow(),
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
@@ -446,6 +461,22 @@ internal object Win32TestBridge {
     }
 
     fun getWindowIcon(hwnd: Long, big: Boolean = true): Long = sendMessage(hwnd, WM_GETICON, if (big) 1L /* ICON_BIG */ else 0L /* ICON_SMALL */, 0L)
+
+    /** Whether [hicon] is a live icon: GetIconInfo answers for it (the bitmap copies it hands back are deleted). */
+    fun isIconAlive(hicon: Long): Boolean = Arena.ofConfined().use { arena ->
+        val info = arena.allocate(32L) // ICONINFO: fIcon, xHotspot, yHotspot, padding, hbmMask at 16, hbmColor at 24
+        val ok = (mhGetIconInfo.invokeExact(hicon, info) as Int) != 0
+        if (ok) {
+            for (offset in longArrayOf(16L, 24L)) {
+                val bitmap = info.get(ValueLayout.JAVA_LONG, offset)
+                if (bitmap != 0L) mhDeleteObject.invokeExact(bitmap) as Int
+            }
+        }
+        ok
+    }
+
+    /** This process's USER objects (`GR_USEROBJECTS`), or GDI objects (`GR_GDIOBJECTS`) for `user = false`. */
+    fun guiObjects(user: Boolean): Int = mhGetGuiResources.invokeExact(-1L /* GetCurrentProcess() */, if (user) 1 else 0) as Int
 
     fun isDarkTitleBarEnabled(hwnd: Long): Boolean = Arena.ofConfined().use { arena ->
         val out = arena.allocate(ValueLayout.JAVA_INT)

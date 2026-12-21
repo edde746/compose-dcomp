@@ -72,6 +72,7 @@ import dev.composedcomp.NativeUnderlayPlane
 import dev.composedcomp.SyntheticUnderlaySurface
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.Win32PointerIcons
+import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.WindowSystemTheme
@@ -180,6 +181,7 @@ internal fun runWaylandSuite() {
     runL3DesktopHardeningAndStress()
     runL3WaylandRegressions()
     runL3PlezyFeaturesVerification()
+    runL3IconSizes()
 }
 
 @OptIn(UnsafeNativeHandleApi::class)
@@ -1810,4 +1812,117 @@ private fun runL3PlezyFeaturesVerification() {
         "L3-3 failed: liveObjectCount=${runRes.liveObjectCount}/${minRes.liveObjectCount}/${wlNestedRes.liveObjectCount}/${wlHideOnlyRes.liveObjectCount}"
     }
     println("  PASS: All Wayland Plezy behavioral checks passed with 0 errors & 0 leaks!")
+}
+
+private const val ICON_PROBE_MARK = "ICON_PROBE_MARK"
+
+private fun probeIcon(width: Int, height: Int, shade: Int) =
+    ByteArray(width * height * 4) { if (it % 4 == 3) 0xFF.toByte() else shade.toByte() }
+
+/** What [runL3IconSizes] expects of each of [runWaylandIconProbe]'s steps on a compositor with the icon protocol. */
+private class IconStep(val label: String, val replaces: Boolean, val destroysOld: Boolean, val bufferSide: Int, val set: (DirectCompositionWindowState) -> Unit)
+
+private val iconProbeSteps = listOf(
+    IconStep("three-argument", replaces = true, destroysOld = false, bufferSide = 32) { it.setIconBgra(probeIcon(32, 32, 0x40), 32, 32) },
+    IconStep("small", replaces = false, destroysOld = false, bufferSide = 0) { it.setIconBgra(probeIcon(16, 16, 0x80), 16, 16, WindowIconSize.Small) },
+    IconStep("big", replaces = true, destroysOld = true, bufferSide = 32) { it.setIconBgra(probeIcon(32, 32, 0xC0), 32, 32, WindowIconSize.Big) },
+    // Non-square: padded into a square buffer, as xdg_toplevel_icon_v1 takes square ones only.
+    IconStep("both", replaces = true, destroysOld = true, bufferSide = 48) { it.setIconBgra(probeIcon(48, 32, 0xE0), 48, 32, WindowIconSize.Both) },
+)
+
+/**
+ * `wayland-icon-probe`, [runL3IconSizes]'s child (run with `WAYLAND_DEBUG=client`): sets the icon once per
+ * [iconProbeSteps] step, each followed by a marker line on stderr, where libwayland writes the requests.
+ */
+internal fun runWaylandIconProbe() {
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp icon sizes")
+    runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 320, heightDp = 240),
+        onCloseRequest = { state.close() },
+    ) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF203040)))
+        LaunchedEffect(Unit) {
+            try {
+                delay(300L)
+                System.err.println("$ICON_PROBE_MARK begin")
+                for (step in iconProbeSteps) {
+                    step.set(state)
+                    delay(150L)
+                    System.err.println("$ICON_PROBE_MARK ${step.label}")
+                }
+            } finally {
+                state.close()
+            }
+        }
+    }
+}
+
+/**
+ * L3-4: `setIconBgra`'s sizes on a Wayland toplevel, read from the requests the client sends: a child JVM runs
+ * [runWaylandIconProbe] with `WAYLAND_DEBUG=client`. On a compositor with `xdg_toplevel_icon_manager_v1` the
+ * three-argument call, [WindowIconSize.Big] and [WindowIconSize.Both] each set a new `xdg_toplevel_icon_v1` (destroying
+ * the one before) from a square buffer, padded when the image isn't square, and [WindowIconSize.Small] sends nothing;
+ * without the protocol no call sends anything.
+ */
+private fun runL3IconSizes() {
+    println("[L3-4] Checking setIconBgra's sizes against the xdg_toplevel_icon_v1 requests the client sends (WAYLAND_DEBUG=client)...")
+    val r = runSubprocess(
+        mainClass = "dev.composedcomp.harness.HarnessMainKt",
+        extraJvmArgs = emptyList(),
+        appArgs = listOf("wayland-icon-probe"),
+        stripDisplayEnv = true,
+        extraEnv = mapOf("WAYLAND_DEBUG" to "client"),
+    )
+    check(r.exitCode == 0) { "L3-4 failed: the probe exited ${r.exitCode}\n${r.output.takeLast(3000)}" }
+    val id = """[@#]\d+"""
+    val advertised = Regex("""wl_registry$id\.global\(\d+, "xdg_toplevel_icon_manager_v1", \d+\)""").containsMatchIn(r.output)
+    val marker = Regex("""$ICON_PROBE_MARK (\S+)""")
+    val stepLines = LinkedHashMap<String, List<String>>()
+    var lines: MutableList<String>? = null
+    for (line in r.output.lineSequence()) {
+        val label = marker.find(line)?.groupValues?.get(1)
+        when {
+            label == "begin" -> lines = mutableListOf()
+            label != null -> {
+                lines?.let { stepLines[label] = it }
+                lines = mutableListOf()
+            }
+            else -> lines?.add(line)
+        }
+    }
+    check(stepLines.keys.toList() == iconProbeSteps.map { it.label }) { "L3-4 failed: the probe's markers were ${stepLines.keys}\n${r.output.takeLast(3000)}" }
+    val created = Regex("""xdg_toplevel_icon_manager_v1$id\.create_icon\(""")
+    val set = Regex("""xdg_toplevel_icon_manager_v1$id\.set_icon\(""")
+    val destroyed = Regex("""xdg_toplevel_icon_v1$id\.destroy\(\)""")
+    val added = Regex("""xdg_toplevel_icon_v1$id\.add_buffer\(wl_buffer($id), """)
+    for (step in iconProbeSteps) {
+        val seg = stepLines.getValue(step.label)
+        val creates = seg.count(created::containsMatchIn)
+        val sets = seg.count(set::containsMatchIn)
+        val destroys = seg.count(destroyed::containsMatchIn)
+        val buffer = seg.firstNotNullOfOrNull { added.find(it)?.groupValues?.get(1) }
+        val size = buffer?.let { b ->
+            val made = Regex("""create_buffer\(new id wl_buffer${Regex.escape(b)}, \d+, (\d+), (\d+), """)
+            seg.firstNotNullOfOrNull { made.find(it) }?.let { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
+        }
+        println("  ${step.label}: create_icon=$creates set_icon=$sets destroy=$destroys buffer=${size?.let { "${it.first}x${it.second}" }}")
+        if (advertised && step.replaces) {
+            check(creates == 1 && sets == 1 && destroys == (if (step.destroysOld) 1 else 0)) {
+                "L3-4 failed: '${step.label}' should replace the toplevel's icon once: create_icon=$creates set_icon=$sets destroy=$destroys"
+            }
+            check(size == step.bufferSide to step.bufferSide) { "L3-4 failed: '${step.label}' icon buffer $size, want ${step.bufferSide}x${step.bufferSide}" }
+        } else {
+            check(creates == 0 && sets == 0 && destroys == 0 && buffer == null) {
+                "L3-4 failed: '${step.label}' should leave the icon alone (protocol advertised: $advertised): create_icon=$creates set_icon=$sets destroy=$destroys"
+            }
+        }
+    }
+    println(
+        if (advertised) {
+            "  PASS: the three-argument call, Big and Both replaced the xdg_toplevel_icon_v1 (non-square padded to 48x48); Small sent nothing"
+        } else {
+            "  PASS: the compositor has no xdg_toplevel_icon_manager_v1, and no size sent an icon request"
+        }
+    )
 }

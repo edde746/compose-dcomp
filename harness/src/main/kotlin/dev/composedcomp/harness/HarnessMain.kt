@@ -64,6 +64,8 @@ import kotlin.math.roundToInt
  *         and interactive --limit-modules zero-AWT proof).
  * - `m3-interactive-only`: internal subprocess target for `--limit-modules` interactive desktop feature proof.
  * - `all`: runs `m1`, `m2`, and `m3` sequentially.
+ * - `shelltheme`: (Windows, opt-in, not in `all`: it flips the user's taskbar colour setting for a moment) `shellTheme`
+ *   follows a live `SystemUsesLightTheme` switch apart from `systemTheme`.
  */
 fun main(args: Array<String>) {
     val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
@@ -75,6 +77,7 @@ fun main(args: Array<String>) {
         "m2" -> runMilestone2Suite()
         "m3" -> runMilestone3Suite()
         "m3-interactive-only" -> runM3DesktopFeaturesHardening()
+        "shelltheme" -> runShellThemeSuite()
         "all" -> {
             if (isLinux) {
                 runWaylandSuite()

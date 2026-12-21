@@ -20,7 +20,7 @@ import java.security.MessageDigest
 import java.util.Locale
 
 internal object DcompAbi {
-    const val ABI_VERSION: Int = 3
+    const val ABI_VERSION: Int = 4
 
     const val OK: Int = 0
     const val ERR_INVALID_ARG: Int = 1
@@ -33,6 +33,7 @@ internal object DcompAbi {
     const val ERR_OUT_OF_MEMORY: Int = 8
     const val ERR_BUFFER_TOO_SMALL: Int = 9
     const val ERR_NOT_FOUND: Int = 10
+    const val ERR_DISCONNECTED: Int = 11
 
     const val INIT_FLAG_DEBUG_LAYER: Int = 0x1
     const val INIT_FLAG_PREFER_WARP: Int = 0x2
@@ -82,6 +83,7 @@ internal object DcompAbi {
     const val EVENT_WAKE: Int = 20
     const val EVENT_ENTER_SIZE_MOVE: Int = 21
     const val EVENT_EXIT_SIZE_MOVE: Int = 22
+    const val EVENT_SESSION_ENDING: Int = 23
 
     const val DECORATION_NONE: Int = 0
     const val DECORATION_SERVER_SIDE: Int = 1
@@ -243,6 +245,7 @@ internal object DcompAbi {
         ERR_OUT_OF_MEMORY -> "DCOMP_ERR_OUT_OF_MEMORY"
         ERR_BUFFER_TOO_SMALL -> "DCOMP_ERR_BUFFER_TOO_SMALL"
         ERR_NOT_FOUND -> "DCOMP_ERR_NOT_FOUND"
+        ERR_DISCONNECTED -> "DCOMP_ERR_DISCONNECTED"
         else -> "DCOMP_ERR($code)"
     }
 }
@@ -617,12 +620,14 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
 
     fun pollEvents(win: MemorySegment, quitOut: MemorySegment): Boolean {
         val res = mhWindowPollEvents.invokeExact(win, quitOut) as Int
+        if (res == DcompAbi.ERR_DISCONNECTED) throw WindowLostException("dcomp_window_poll_events")
         checkOk(res, "dcomp_window_poll_events")
         return quitOut.get(ValueLayout.JAVA_INT, 0L) != 0
     }
 
     fun waitEvents(win: MemorySegment, timeoutMs: Int, waitForFrameLatency: Boolean, frameReadyOut: MemorySegment): Int {
         val res = mhWindowWaitEvents.invokeExact(win, timeoutMs, if (waitForFrameLatency) 1 else 0, frameReadyOut) as Int
+        if (res == DcompAbi.ERR_DISCONNECTED) throw WindowLostException("dcomp_window_wait_events")
         checkOk(res, "dcomp_window_wait_events")
         return frameReadyOut.get(ValueLayout.JAVA_INT, 0L)
     }
@@ -1100,3 +1105,6 @@ internal class DcompNative private constructor(private val lookup: SymbolLookup)
         }
     }
 }
+
+/** The window's display connection is gone (Wayland: the compositor closed it, or ended it over an error). */
+internal class WindowLostException(call: String) : IllegalStateException("$call: the display connection is gone")

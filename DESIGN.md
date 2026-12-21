@@ -168,7 +168,7 @@ HWND (WS_EX_NOREDIRECTIONBITMAP, Per-Monitor DPI Awareness v2)
 ### 3.2 Versioned Flat C ABI (`native/include/dcomp_host.h`)
 
 The authoritative C ABI contract lives in `native/include/dcomp_host.h` (verified at compile time with `static_assert`s on `sizeof`, `alignof`, and `offsetof` in `dcomp_graphics.cpp`). Key invariants:
-- `DCOMP_HOST_ABI_VERSION = 3u`, checked on `dcomp_global_init` and `DcompNative.load()`.
+- `DCOMP_HOST_ABI_VERSION = 4u`, checked on `dcomp_global_init` and `DcompNative.load()`.
 - Four flat, zero-padding ABI structs: `DcompEvent` (64B, 8-byte aligned), `DcompWindowConfig` (56B), `DcompD3D12Handles` (56B), `DcompWindowPlacement` (24B).
 - `dcomp_window_get_d3d12_handles` exposes raw unwrapped `ID3D12Device*` / `IDXGIAdapter1*` / `ID3D12CommandQueue*` for external renderers; `dcomp_window_get_skia_device` exposes the thin `SkiaD3D12DeviceProxy` exclusively for Skiko's `DirectContext.makeDirect3D`.
 - Debug/hygiene introspection: `dcomp_window_is_debug_layer_active`, `dcomp_is_dxgi_debug_available`, `dcomp_get_debug_error_count`, `dcomp_report_live_objects`.
@@ -179,6 +179,7 @@ The authoritative C ABI contract lives in `native/include/dcomp_host.h` (verifie
 
 All public APIs live in `dev.composedcomp` with zero Win32/COM/AWT types in public signatures; native pointers are strictly isolated behind `@UnsafeNativeHandleApi` (`RequiresOptIn.Level.ERROR`):
 - `runDirectCompositionWindow(state, config, exceptionHandler, recordFrameTimestamps, onFramePresented, onCloseRequest, onReady, content): DirectCompositionRunResult`
+- `onCloseRequest(DirectCompositionCloseReason)`: `User`, `WindowLost` (the display connection is gone) or `Failure(cause)` (the host failed while running); the UI thread keeps running until `state.close()`, then the window is torn down. Failures while opening are thrown. Windows' `WM_ENDSESSION` ends the JVM as `SIGTERM` does (as AWT), with the UI thread kept running.
 - `DirectCompositionWindowState` (snapshot-observable discrete properties + `@Volatile` non-snapshot `telemetry` / `composePresentCount`)
 - `DirectCompositionWindowScope` (`createPlane`, `createSyntheticUnderlay`, `recreateGraphics`, `addGraphicsLifecycleListener`, `getClipboardText`/`setClipboardText`, `getClientRectScreenPx`, `runOnUiThread`, plus `@UnsafeNativeHandleApi` `hwnd`/`d3d12DeviceHandle`/`d3d12CommandQueueHandle`)
 - `CompositionPlane` / `CompositionPlaneLayer` / `NativeUnderlayPlane(plane, modifier, punchTransparentHole, onBoundsPxChanged)`

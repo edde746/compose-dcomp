@@ -61,6 +61,10 @@ import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
 import dev.composedcomp.internal.WindowArchitectureComponents
+import dev.composedcomp.internal.WindowLostException
+import dev.composedcomp.internal.pumpUiThreadUntil
+import java.util.concurrent.locks.LockSupport
+import sun.misc.Signal
 import dev.composedcomp.internal.WindowVisibilityCoordinator
 import dev.composedcomp.internal.sendKeyEvent
 import dev.composedcomp.shims.Win32ClipText
@@ -98,6 +102,11 @@ public data class DirectCompositionRunResult(
     public val frameTimestampsNanos: List<Long>,
     public val debugLayerActive: Boolean = false,
     public val dxgiDebugAvailable: Boolean = false,
+    /**
+     * The reason of the last close request delivered to `onCloseRequest` before the window closed; null when it closed
+     * without one ([DirectCompositionWindowState.close] on the app's own, or the UI thread's message loop told to quit).
+     */
+    public val closeReason: DirectCompositionCloseReason? = null,
 )
 
 /**
@@ -399,6 +408,14 @@ private fun verifyZeroAwtShimsActive(dispatcher: Win32UiDispatcher) {
  *
  * Returns a [DirectCompositionRunResult] once the window closes and all GPU/COM/DComp resources
  * have been deterministically torn down.
+ *
+ * [onCloseRequest] is called on the UI thread when the window should close: the user asked
+ * ([DirectCompositionCloseReason.User]), the window was lost ([DirectCompositionCloseReason.WindowLost]) or the host
+ * failed while running ([DirectCompositionCloseReason.Failure]). The window and the UI thread stay until the app calls
+ * [DirectCompositionWindowState.close]. Failures while the window opens are thrown instead.
+ *
+ * On Windows, when the session ends (logoff, shutdown, restart: `WM_ENDSESSION`), the JVM is ended as for `SIGTERM`
+ * (shutdown hooks, or the app's own `TERM` handler) while the UI thread keeps running its tasks, as AWT does.
  */
 public fun runDirectCompositionWindow(
     state: DirectCompositionWindowState = DirectCompositionWindowState(),
@@ -406,7 +423,7 @@ public fun runDirectCompositionWindow(
     exceptionHandler: DirectCompositionExceptionHandler = DirectCompositionExceptionHandler.Default,
     recordFrameTimestamps: Boolean = false,
     onFramePresented: ((FrameTelemetry) -> Unit)? = null,
-    onCloseRequest: () -> Unit = { state.close() },
+    onCloseRequest: (DirectCompositionCloseReason) -> Unit = { state.close() },
     onReady: ((DirectCompositionWindowScope) -> Unit)? = null,
     content: @Composable DirectCompositionWindowScope.() -> Unit,
 ): DirectCompositionRunResult {
@@ -427,6 +444,12 @@ public fun runDirectCompositionWindow(
     val running = AtomicBoolean(true)
     val shouldClose = AtomicBoolean(false)
     val fatalError = AtomicReference<Throwable?>(null)
+    // A failure after the loop started: delivered as a Failure close request at the loop's top.
+    val pendingFailure = AtomicReference<Throwable?>(null)
+    var loopStarted = false
+    var closeReason: DirectCompositionCloseReason? = null
+    var sessionEnding = false
+    val uiThread = Thread.currentThread()
     val dirtyCompose = AtomicBoolean(true)
     val dirtyVisuals = AtomicBoolean(true)
     val isMinimized = AtomicBoolean(false)
@@ -526,7 +549,8 @@ public fun runDirectCompositionWindow(
 
         val uiDispatcher = Win32UiDispatcher(
             uiThreadId = Thread.currentThread().threadId(),
-            wakeWindow = ::safeWakeWindow,
+            // The unpark wakes the UI thread once the window is lost (pumpUiThreadUntil); harmless otherwise.
+            wakeWindow = { safeWakeWindow(); LockSupport.unpark(uiThread) },
         )
         dispatcher = uiDispatcher
 
@@ -1059,15 +1083,55 @@ public fun runDirectCompositionWindow(
             }
         }
 
+        fun requestClose(reason: DirectCompositionCloseReason) {
+            closeReason = reason
+            try {
+                onCloseRequest(reason)
+            } catch (t: Throwable) {
+                safeHandleException(t)
+            }
+        }
+
+        // Windows' WM_ENDSESSION(TRUE): the process may be ended once this callback returns. As AWT does, the JVM is
+        // ended as for SIGTERM (its shutdown hooks, or the app's TERM handler) while this thread keeps the window's
+        // messages and the UI thread's tasks going; the callback doesn't return, the JVM's end halts the process.
+        fun endSession() {
+            if (sessionEnding) return
+            sessionEnding = true
+            try {
+                Signal.raise(Signal("TERM"))
+            } catch (_: IllegalArgumentException) {
+                return // no TERM on this runtime: the session's end is the system's
+            }
+            while (true) {
+                try {
+                    loadedNative.pollEvents(wh, quitOut)
+                    uiDispatcher.drainDueTasks(safeHandleException)
+                    oofe.drain()
+                    if (!uiDispatcher.hasReadyWork()) {
+                        uiDispatcher.clearWakeFlag()
+                        loadedNative.waitEvents(wh, uiDispatcher.nextTimeoutMillis(maxWaitMs = 100L), waitForFrameLatency = false, frameReadyOut)
+                    }
+                } catch (t: Throwable) {
+                    safeHandleException(t)
+                    Thread.sleep(10)
+                }
+            }
+        }
+
         fun handleNativeEvent(ev: NativeEventData) {
             val dispatchesScene = ev.type != DcompAbi.EVENT_WAKE &&
+                ev.type != DcompAbi.EVENT_SESSION_ENDING &&
                 ev.type != DcompAbi.EVENT_RESIZED &&
                 ev.type != DcompAbi.EVENT_DPI_CHANGED
             if (dispatchesScene) sceneDispatchDepth++
             try {
                 when (ev.type) {
                     DcompAbi.EVENT_CLOSE_REQUESTED -> {
-                        onCloseRequest()
+                        requestClose(DirectCompositionCloseReason.User)
+                    }
+                    DcompAbi.EVENT_SESSION_ENDING -> {
+                        endSession()
                     }
                     DcompAbi.EVENT_FOCUS_CHANGED -> {
                         val focused = ev.i0 != 0
@@ -1334,6 +1398,13 @@ public fun runDirectCompositionWindow(
             }
         }
         fun failWindow(throwable: Throwable) {
+            if (loopStarted) {
+                // A failure while running is the app's to end (a Failure close request), not an exception out of run.
+                pendingFailure.compareAndSet(null, throwable)
+                LockSupport.unpark(uiThread)
+                safeWakeWindow()
+                return
+            }
             fatalError.compareAndSet(null, throwable)
             shouldClose.set(true)
             pendingResize = null
@@ -1429,6 +1500,7 @@ public fun runDirectCompositionWindow(
             pendingResize = null
             mutationQueue.clear()
             safeWakeWindow()
+            LockSupport.unpark(uiThread)
         }
 
         val scope = object : DirectCompositionWindowScope {
@@ -1649,7 +1721,7 @@ public fun runDirectCompositionWindow(
                     scope = scope,
                     resizable = config.resizable,
                     showChrome = config.decorated && config.autoClientSideDecorations && state.usesClientSideDecorations,
-                    onCloseRequest = onCloseRequest,
+                    onCloseRequest = { requestClose(DirectCompositionCloseReason.User) },
                 ) {
                     content(scope)
                 }
@@ -1667,7 +1739,14 @@ public fun runDirectCompositionWindow(
 
         // Main native frame loop (Win32 + DirectComposition / Linux Wayland + EGL)
         var drainedBeforeFrame = false
+        loopStarted = true
+        var endReason: DirectCompositionCloseReason? = null
+        try {
         while (running.get() && !shouldClose.get()) {
+            pendingFailure.get()?.let {
+                endReason = DirectCompositionCloseReason.Failure(it)
+                break
+            }
             val quit = loadedNative.pollEvents(wh, quitOut)
             if (quit || shouldClose.get()) break
 
@@ -1739,6 +1818,23 @@ public fun runDirectCompositionWindow(
                 val waitMs = uiDispatcher.nextTimeoutMillis(maxWaitMs = 250L)
                 loadedNative.waitEvents(wh, waitMs, waitForFrameLatency = false, frameReadyOut)
             }
+        }
+        } catch (_: WindowLostException) {
+            endReason = DirectCompositionCloseReason.WindowLost
+        } catch (e: Exception) {
+            safeHandleException(e)
+            endReason = DirectCompositionCloseReason.Failure(e)
+        }
+        val ended = endReason
+        if (ended != null && !shouldClose.get()) {
+            // The window can't be drawn or changed any more: its requests become no-ops (teardown still destroys it),
+            // and the UI thread runs on without it until the app closes the window.
+            handleLock.write { handleAlive.set(false) }
+            pendingResize = null
+            mutationQueue.clear()
+            scenePointers.cancel(composeScene)
+            requestClose(ended)
+            pumpUiThreadUntil(uiDispatcher, oofe, isDone = { shouldClose.get() }, onException = safeHandleException)
         }
         fatalError.get()?.let { throw it }
     } finally {
@@ -1821,5 +1917,6 @@ public fun runDirectCompositionWindow(
         frameTimestampsNanos = frameTimestamps ?: emptyList(),
         debugLayerActive = debugLayerActive,
         dxgiDebugAvailable = dxgiDebugAvailable,
+        closeReason = closeReason,
     )
 }

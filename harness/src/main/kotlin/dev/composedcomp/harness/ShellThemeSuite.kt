@@ -363,13 +363,23 @@ private object SettingsSideEffects {
     /**
      * 0.4.0's `Custom.theme`, from its manifest of the whole Themes folder ([OLD_FILES]), or both null when it lists
      * none. The manifest has the name as the folder spelt it; Windows matches file names regardless of case, so
-     * `custom.theme` is the same file.
+     * `custom.theme` is the same file. Every line must be one 0.4.0 wrote, and at most one may name `Custom.theme` in
+     * any case: two are a case-sensitive folder's distinct files, which one `Custom.theme` can't put back.
      */
     private fun legacyCustomTheme(kept: String): Pair<String?, ByteArray?> {
         val manifest = checkNotNull(ShellThemeJournal.read(OLD_FILES)).decodeToString()
-        val entry = manifest.lineSequence().map { it.split('\t') }
-            .firstOrNull { it.size == 3 && it[0].startsWith("f") && it[1].equals(CUSTOM_THEME, ignoreCase = true) }
-            ?: return null to null
+        val custom = manifest.lineSequence().filter { it.isNotEmpty() }.map { line ->
+            val f = line.split('\t')
+            val ok = (f.size == 2 && f[0] == "d" && f[1].isNotEmpty()) ||
+                (f.size == 3 && f[0].length > 1 && f[0][0] == 'f' && f[0].substring(1).all(Char::isDigit) && f[1].isNotEmpty() &&
+                    runCatching { Instant.parse(f[2]) }.isSuccess)
+            check(ok) { "[shelltheme] the 0.4.0 journal's manifest has a line it didn't write, '$line': $kept" }
+            f
+        }.filter { it[0] != "d" && it[1].equals(CUSTOM_THEME, ignoreCase = true) }.toList()
+        check(custom.size <= 1) {
+            "[shelltheme] the 0.4.0 journal lists ${custom.joinToString { it[1] }}, distinct files of a case-sensitive folder, which this version doesn't put back: $kept"
+        }
+        val entry = custom.firstOrNull() ?: return null to null
         val bytes = checkNotNull(ShellThemeJournal.read("$OLD_FILES-${entry[0].removePrefix("f")}")) { "[shelltheme] the 0.4.0 journal lacks ${entry[1]}'s content: $kept" }
         return entry[2] to bytes
     }

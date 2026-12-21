@@ -33,8 +33,9 @@ import androidx.compose.ui.scene.ComposeScenePointer
  */
 internal class ScenePointers {
     private val touches = LinkedHashMap<Int, ComposeScenePointer>()
-    /** The scene has the mouse pressed. */
+    /** The scene has the mouse pressed, with [mouseButtons]. */
     private var mouseHeld = false
+    private var mouseButtons = PointerButtons()
     /** The mouse has buttons down that the scene never got. */
     private var mouseBlocked = false
     /** Where the real mouse is: inside the window, at [mousePosition]. */
@@ -81,7 +82,13 @@ internal class ScenePointers {
                 return false
             }
         }
-        mouseHeld = anyPressed
+        // A drag that leaves the window keeps its buttons until their real release: an Exit with an empty
+        // mask would make Compose release the drag (and a re-entry with the button down press anew).
+        val sentButtons = if (isExit && mouseHeld) mouseButtons else buttons
+        if (!isExit) {
+            mouseHeld = anyPressed
+            mouseButtons = buttons
+        }
         sceneHovering = !isExit
         scene.sendPointerEvent(
             eventType = eventType,
@@ -89,7 +96,7 @@ internal class ScenePointers {
             scrollDelta = scrollDelta,
             timeMillis = timeMillis,
             type = PointerType.Mouse,
-            buttons = buttons,
+            buttons = sentButtons,
             keyboardModifiers = keyboardModifiers,
             button = button,
         )
@@ -159,6 +166,7 @@ internal class ScenePointers {
         touches.clear()
         if (mouseHeld) mouseBlocked = true
         mouseHeld = false
+        mouseButtons = PointerButtons()
         scene.cancelPointerInput()
         if (touchEnded) restoreHover(scene, lastModifiers, lastTimeMillis)
     }

@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DCOMP_HOST_ABI_VERSION 2u
+#define DCOMP_HOST_ABI_VERSION 3u
 
 // Global init flags
 #define DCOMP_INIT_FLAG_DEBUG_LAYER 0x00000001u

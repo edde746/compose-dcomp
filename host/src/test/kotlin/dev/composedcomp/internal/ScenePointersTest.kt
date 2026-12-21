@@ -202,6 +202,24 @@ class ScenePointersTest {
     }
 
     @Test
+    fun `a mouse drag that leaves the window stays pressed until its real release`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.mouse(PointerEventType.Enter, 50f)
+            h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary)
+            h.mouse(PointerEventType.Exit, 50f) // the host's Exit carries no button state
+            assertEquals(true, h.pressed[PointerType.Mouse], "leaving the window does not release the drag")
+            assertFalse(h.touch(1, 250f, id = 4), "a finger can't take over while the mouse is held")
+            h.touch(3, 250f, id = 4)
+            h.mouse(PointerEventType.Enter, 50f, held = true)
+            h.mouse(PointerEventType.Release, 50f, button = PointerButton.Primary)
+            assertEquals(1, h.presses[PointerType.Mouse], "re-entering with the button down is not a new press")
+            assertEquals(1, p.clicks[0], "the drag's own release completes its click")
+            assertEquals(0, p.clicks[2])
+        }
+    }
+
+    @Test
     fun `after a cancel a touch does not resurrect the held mouse and late contacts stay dropped`() {
         val p = Posters()
         Harness(content = p.content).use { h ->

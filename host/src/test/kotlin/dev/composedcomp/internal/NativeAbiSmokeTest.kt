@@ -41,7 +41,9 @@ class NativeAbiSmokeTest {
         val abi4 = Path.of(checkNotNull(System.getProperty("compose.dcomp.smoke.abi4Native")) { "compose.dcomp.smoke.abi4Native is unset" })
         assertTrue(Files.isRegularFile(abi4), "$abi4 is the ABI-4 library")
         val java = Path.of(System.getProperty("java.home"), "bin", if (isWindows) "java.exe" else "java")
-        // A JVM of its own: this one may have loaded the ABI-5 library already.
+        // A JVM of its own: this one may have loaded the ABI-5 library already. Its output goes to a file, so the wait
+        // below is bounded however the child behaves; one still running at the deadline is killed.
+        val log = Files.createTempFile("native-abi-probe", ".log")
         val process = ProcessBuilder(
             java.toString(),
             "--enable-native-access=ALL-UNNAMED",
@@ -49,9 +51,15 @@ class NativeAbiSmokeTest {
             "-cp",
             checkNotNull(System.getProperty("compose.dcomp.smoke.classpath")) { "compose.dcomp.smoke.classpath is unset" },
             NativeAbiProbe::class.java.name,
-        ).redirectErrorStream(true).start()
-        val output = process.inputStream.bufferedReader().readText()
-        assertTrue(process.waitFor(60L, TimeUnit.SECONDS), "the probe JVM didn't end")
+        ).redirectErrorStream(true).redirectOutput(log.toFile()).start()
+        val ended = process.waitFor(60L, TimeUnit.SECONDS)
+        if (!ended) {
+            process.destroyForcibly()
+            process.waitFor(10L, TimeUnit.SECONDS)
+        }
+        val output = Files.readString(log)
+        Files.deleteIfExists(log)
+        assertTrue(ended, "the probe JVM didn't end within 60 s and was killed: $output")
         assertEquals(NativeAbiProbe.LOAD_FAILED, process.exitValue(), output)
         assertContains(output, "java.lang.IllegalStateException: $libName ABI mismatch: expected ${DcompAbi.ABI_VERSION}, got 4")
         assertFalse(output.contains("UnsatisfiedLinkError"), output)

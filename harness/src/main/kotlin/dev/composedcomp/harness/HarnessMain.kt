@@ -148,7 +148,7 @@ internal fun runSubprocess(
     pb.environment().putAll(extraEnv)
     pb.redirectErrorStream(true)
     val proc = pb.start()
-    val outputBuffer = StringBuilder()
+    val outputBuffer = StringBuffer()
     val readerThread = Thread({
         proc.inputStream.bufferedReader().useLines { lines ->
             lines.forEach { line ->
@@ -162,7 +162,7 @@ internal fun runSubprocess(
 
     val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
     if (!finished) {
-        proc.destroyForcibly()
+        killAndWait(proc)
         readerThread.join(1000L)
         error("Subprocess $mainClass timed out after ${timeoutSeconds}s.\nPartial output:\n${outputBuffer.toString().takeLast(2000)}")
     }

@@ -59,6 +59,9 @@ import kotlin.math.roundToInt
  *         AND `--limit-modules` without `java.desktop`, plus visual DWM capture & live input proof).
  * - `m2`: Milestone 2 exit criteria (60-step drag-resize 0 blank frames & underlay sync, VSync pacing & 0-redraw idle,
  *         device recovery, and overlay/zOrder/clip plane tests).
+ * - `apply`: (Windows and Linux) global snapshot writes between frames reach their observers without a frame, real
+ *         clicks reach the window under a steady write stream, and the UI thread's idle wakes
+ *         ([runApplyNotificationsSuite]); `apply-1`, `apply-2`, `apply-3` run one of the three.
  * - `m3`: Milestone 3 exit criteria (full desktop features + real Win32 truth assertions, double-click, WM_SYSCHAR,
  *         WM_DPICHANGED, Dispatchers.Main, exception handler resilience, 8-thread RectManager stress, WARP fallback,
  *         and interactive --limit-modules zero-AWT proof).
@@ -82,6 +85,7 @@ fun main(args: Array<String>) {
     println("=== compose-dcomp Verification Harness (os=${if (isLinux) "linux-wayland" else "windows-dcomp"}, suite=$suite) ===")
     when (suite) {
         "linux" -> runWaylandSuite()
+        "apply", "apply-1", "apply-2", "apply-3" -> runApplyNotificationsSuite(suite)
         "m1" -> runMilestone1Suite()
         "m2" -> runMilestone2Suite()
         "m3" -> runMilestone3Suite()

@@ -410,10 +410,11 @@ private fun runLinuxShellTheme() {
     val account = AccountColourFiles.snapshot()
     val runtime = checkNotNull(System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }) { "XDG_RUNTIME_DIR is unset" }
     val display = checkNotNull(System.getenv("WAYLAND_DISPLAY")?.takeIf { it.isNotBlank() }) { "WAYLAND_DISPLAY is unset" }
-    val tmp = Path.of(System.getProperty("java.io.tmpdir"))
-    deleteKilledSessions(tmp)
-    // A directory of the session's own, made new (a name no one can have taken) and private to the account.
-    val session = Files.createTempDirectory(tmp, SESSION_PREFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    val root = sessionRoot(runtime)
+    deleteKilledSessions(root)
+    // A directory of the session's own, made new (a name no one can have taken), marked as the suite's at once.
+    val session = Files.createTempDirectory(root, SESSION_PREFIX, PRIVATE)
+    Files.createFile(session.resolve(SESSION_MARKER))
     println("[shelltheme] the session's directory is $session")
     try {
         val home = session.resolve("home")
@@ -460,20 +461,41 @@ private fun runLinuxShellTheme() {
     println("[shelltheme] PASSED")
 }
 
-private const val SESSION_PREFIX = "compose-dcomp-shelltheme-"
+private const val SESSION_PREFIX = "session-"
+private const val SESSION_MARKER = ".compose-dcomp-shelltheme-session"
+private val PRIVATE = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
 
 /**
- * Deletes the session directories of runs that were killed (their processes died with their PID namespaces): this
- * account's own directories, never through a link. Runs hold [ShellThemeLock], so none of them is a live run's.
+ * The root of the sessions: `$XDG_RUNTIME_DIR/compose-dcomp-shelltheme`, beside [ShellThemeLock]'s file, so the lock
+ * covers it; a directory of this account's own, private to it, never a link.
  */
-private fun deleteKilledSessions(tmp: Path) {
-    val me = tmp.fileSystem.userPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))
-    val killed = Files.newDirectoryStream(tmp, "$SESSION_PREFIX*").use { dirs ->
-        dirs.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && Files.getOwner(it, LinkOption.NOFOLLOW_LINKS) == me }
-    }
-    for (dir in killed) {
-        println("[shelltheme] deleting a killed run's session directory, $dir")
-        deleteTree(dir)
+private fun sessionRoot(runtime: String): Path {
+    val root = Path.of(runtime, "compose-dcomp-shelltheme")
+    if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(root, PRIVATE)
+    val me = root.fileSystem.userPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))
+    check(
+        Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) && Files.getOwner(root, LinkOption.NOFOLLOW_LINKS) == me &&
+            PosixFilePermissions.toString(Files.getPosixFilePermissions(root, LinkOption.NOFOLLOW_LINKS)) == "rwx------",
+    ) { "[shelltheme] refusing to run: $root isn't a private directory of this account; nothing was changed" }
+    return root
+}
+
+/**
+ * Deletes the session directories of runs that were killed (their processes died with their PID namespaces): only
+ * directories under [root] that carry the suite's marker, never through a link. Runs hold [ShellThemeLock], so none
+ * of them is a live run's. Anything else there is left as it is.
+ */
+private fun deleteKilledSessions(root: Path) {
+    val entries = Files.newDirectoryStream(root).use { it.toList() }
+    for (entry in entries) {
+        val ours = entry.fileName.toString().startsWith(SESSION_PREFIX) && Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) &&
+            Files.isRegularFile(entry.resolve(SESSION_MARKER), LinkOption.NOFOLLOW_LINKS)
+        if (ours) {
+            println("[shelltheme] deleting a killed run's session directory, $entry")
+            deleteTree(entry)
+        } else {
+            println("[shelltheme] left as it is under $root, not a session of this suite's: ${entry.fileName}")
+        }
     }
 }
 

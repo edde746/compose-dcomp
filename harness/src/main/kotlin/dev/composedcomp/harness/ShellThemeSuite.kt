@@ -18,6 +18,7 @@ import java.lang.foreign.Arena
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -383,9 +384,11 @@ private fun runLinuxShellTheme() {
     val account = AccountColourFiles.snapshot()
     val runtime = checkNotNull(System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }) { "XDG_RUNTIME_DIR is unset" }
     val display = checkNotNull(System.getenv("WAYLAND_DISPLAY")?.takeIf { it.isNotBlank() }) { "WAYLAND_DISPLAY is unset" }
-    val session = Path.of(System.getProperty("java.io.tmpdir"), "compose-dcomp-shelltheme-${System.getProperty("user.name")}")
-    // A killed run's session; its processes died with its PID namespace.
-    deleteTree(session)
+    val tmp = Path.of(System.getProperty("java.io.tmpdir"))
+    deleteKilledSessions(tmp)
+    // A directory of the session's own, made new (a name no one can have taken) and private to the account.
+    val session = Files.createTempDirectory(tmp, SESSION_PREFIX, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    println("[shelltheme] the session's directory is $session")
     try {
         val home = session.resolve("home")
         val config = home.resolve(".config")
@@ -429,6 +432,23 @@ private fun runLinuxShellTheme() {
         println("[shelltheme] the account's ${account.size} colour files are byte for byte as before (${account.count { it.value != null }} present, the rest absent)")
     }
     println("[shelltheme] PASSED")
+}
+
+private const val SESSION_PREFIX = "compose-dcomp-shelltheme-"
+
+/**
+ * Deletes the session directories of runs that were killed (their processes died with their PID namespaces): this
+ * account's own directories, never through a link. Runs hold [ShellThemeLock], so none of them is a live run's.
+ */
+private fun deleteKilledSessions(tmp: Path) {
+    val me = tmp.fileSystem.userPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))
+    val killed = Files.newDirectoryStream(tmp, "$SESSION_PREFIX*").use { dirs ->
+        dirs.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && Files.getOwner(it, LinkOption.NOFOLLOW_LINKS) == me }
+    }
+    for (dir in killed) {
+        println("[shelltheme] deleting a killed run's session directory, $dir")
+        deleteTree(dir)
+    }
 }
 
 /** `shelltheme-session`: the Linux check proper, in the session [runLinuxShellTheme] made for it. */

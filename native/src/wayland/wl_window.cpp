@@ -741,6 +741,9 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
                 } else if (st == XKB_COMPOSE_CANCELLED) {
                     handled_by_compose = true;
                     xkb_compose_state_reset(win->xkb_compose_st);
+                    // An Escape that cancels a dead-key sequence is spent on the cancellation (as GTK/Qt do):
+                    // forwarding it would also reach the app (and dismiss popups through back navigation).
+                    if (sym == XKB_KEY_Escape) return;
                 }
             }
         }

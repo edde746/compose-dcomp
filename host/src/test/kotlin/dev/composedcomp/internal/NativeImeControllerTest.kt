@@ -590,6 +590,35 @@ class NativeImeControllerTest {
     }
 
     @Test
+    fun `Escape preedit cancellation clears the composition and resets the OS IME only while composing`() = runBlocking {
+        val backend = FakeImeBackend()
+        val controller = NativeImeController(backend)
+        assertFalse(controller.cancelPreedit(), "no session: nothing to cancel")
+
+        val field = FakeModernField(initialText = "ab", initialSelection = TextRange(1))
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { controller.startInputMethod(field) }
+        try {
+            yield()
+            val sid = controller.currentSessionId
+            assertFalse(controller.cancelPreedit(), "no preedit: Escape goes on to the scene")
+            assertTrue(backend.resetSessionIds.isEmpty())
+
+            controller.onNativeImeUpdate(preeditUpdate(sid, "か", 1, 1))
+            assertEquals("aかb", field.text)
+            assertTrue(controller.cancelPreedit())
+            assertEquals("ab", field.text)
+            assertNull(field.composition)
+            assertEquals(TextRange(1), field.selection)
+            assertEquals(listOf(sid), backend.resetSessionIds)
+            yield()
+            assertFalse(controller.cancelPreedit(), "the next Escape is an ordinary key")
+            assertEquals(listOf(sid), backend.resetSessionIds)
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun `Windows external composition end triggers reset without duplicating committed text`() = runBlocking {
         // Simulate Windows bug regression: Compose ends composition externally -> controller calls
         // resetIme(sid). With CPS_CANCEL + callback suppression, native does NOT emit GCS_RESULTSTR.

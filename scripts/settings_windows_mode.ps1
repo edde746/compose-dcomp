@@ -6,6 +6,9 @@ SystemUsesLightTheme) to Light or Dark through UI Automation, as a user would wi
 
 The harness's opt-in shelltheme-settings suite runs it, in the interactive session, on a test machine or account. It
 finds controls by their automation IDs and the English names of their items.
+
+It refuses to start while Settings runs in this session, so the Settings it opens is its own: that is the only one it
+closes, and stops if it doesn't end.
 #>
 param([Parameter(Mandatory = $true)][ValidateSet("Light", "Dark")][string]$Mode)
 $ErrorActionPreference = "Stop"
@@ -48,12 +51,20 @@ function Select-Item($Combo, [string]$Item) {
     Wait-For { (Get-Selected $Combo) -eq $Item } "'$($Combo.Current.Name)' to show '$Item'" 5000 | Out-Null
 }
 
+$session = (Get-Process -Id $PID).SessionId
+function Get-Settings { @(Get-Process -Name SystemSettings -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }) }
+$open = Get-Settings
+if ($open.Count -gt 0) {
+    throw "Settings is already running (pid $(($open | ForEach-Object Id) -join ', ')): close it and run again; nothing was changed"
+}
+
+$window = $null
 Start-Process "ms-settings:colors"
-$window = Wait-For {
-    $AE::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { $_.Current.ClassName -eq "ApplicationFrameWindow" -and $_.Current.Name -eq "Settings" } | Select-Object -First 1
-} "the Settings window"
 try {
+    $window = Wait-For {
+        $AE::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.ClassName -eq "ApplicationFrameWindow" -and $_.Current.Name -eq "Settings" } | Select-Object -First 1
+    } "the Settings window"
     $colorMode = Wait-For { Find-Descendant $window $AE::AutomationIdProperty $ColorModeId } "Settings > Personalization > Colors"
     Write-Output "Choose your mode: $(Get-Selected $colorMode)"
     $windowsMode = Find-Descendant $window $AE::NameProperty $WindowsModeName $ComboBox
@@ -68,9 +79,10 @@ try {
 } finally {
     # Closed, and waited for until its process is gone: Settings writes some of its state (Themes' "Pre-High Contrast
     # Scheme") as it ends, and the suite puts that back only after.
-    # (The window belongs to ApplicationFrameHost; Settings' own process is SystemSettings.)
-    $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
-    foreach ($p in @(Get-Process -Name SystemSettings -ErrorAction SilentlyContinue)) {
-        if (-not $p.WaitForExit(20000)) { Stop-Process -Id $p.Id -Force; Write-Output "Settings didn't end within 20 s of closing: stopped it" }
+    # (The window belongs to ApplicationFrameHost; Settings' own process is SystemSettings.) No Settings ran in this
+    # session before this script started one, so the one running now is that one.
+    if ($window) { $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() }
+    foreach ($p in Get-Settings) {
+        if (-not $p.WaitForExit(20000)) { Stop-Process -Id $p.Id -Force; Write-Output "the Settings this script started (pid $($p.Id)) didn't end within 20 s of closing: stopped it" }
     }
 }

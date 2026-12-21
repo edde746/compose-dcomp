@@ -1849,13 +1849,18 @@ DCOMP_API DcompResult dcomp_window_wait_events(
         ++nfds;
     }
     int portal_idx = -1;
-    const int portal_fd = wl_portal_get_fd(win);
+    short portal_events = 0;
+    const int portal_fd = wl_portal_get_fd(win, &portal_events);
     if (portal_fd >= 0) {
         portal_idx = static_cast<int>(nfds);
         pfds[nfds].fd = portal_fd;
-        pfds[nfds].events = POLLIN;
+        pfds[nfds].events = portal_events;
         ++nfds;
     }
+    // A portal reply's deadline shortens the wait; reaching it isn't the caller's frame timeout.
+    const int portal_timeout = wl_portal_timeout_ms(win);
+    const bool portal_bounds_wait = portal_timeout >= 0 && portal_timeout < effective_timeout;
+    if (portal_bounds_wait) effective_timeout = portal_timeout;
 
     const int pr = poll(pfds, nfds, effective_timeout);
     if (pr > 0 && (pfds[0].revents & POLLIN)) {
@@ -1867,11 +1872,11 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
         drain_wake_fd(win);
     }
-    if (portal_idx >= 0 && pr > 0) {
-        const short rev = pfds[portal_idx].revents;
+    if (portal_idx >= 0) {
+        const short rev = pr > 0 ? pfds[portal_idx].revents : 0;
         if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
             wl_portal_retire(win);
-        } else if (rev & POLLIN) {
+        } else if ((rev & (POLLIN | POLLOUT)) || wl_portal_timeout_ms(win) == 0) {
             wl_portal_dispatch(win);
         }
     }
@@ -1884,7 +1889,7 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     if (out_frame_ready && wait_for_frame_latency) {
         if (win->frame_ready.load(std::memory_order_acquire)) {
             *out_frame_ready = 1;
-        } else if (pr == 0) {
+        } else if (pr == 0 && !portal_bounds_wait) {
             *out_frame_ready = -1; // Genuine poll timeout (distinguished from input wakeup 0)
         }
     }

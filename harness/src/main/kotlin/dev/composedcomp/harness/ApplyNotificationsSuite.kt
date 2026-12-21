@@ -81,7 +81,11 @@ private const val CLICK_BOUND_MS = 250L
 
 private fun ms(nanos: Long): String = "%.1f".format(nanos / 1_000_000.0)
 
-/** One window for a check: [driver] runs on a thread of its own once the first frame is presented, then the window closes. */
+/**
+ * One window for a check: [driver] runs on a thread of its own once the first frame is presented, then the window
+ * closes. Fails when the window closes before the driver has ended, or the driver doesn't end within 5 s of the close
+ * it asked for.
+ */
 @OptIn(UnsafeNativeHandleApi::class)
 private fun runWindowWithDriver(
     title: String,
@@ -92,6 +96,8 @@ private fun runWindowWithDriver(
     val state = DirectCompositionWindowState(initialTitle = title)
     val scopeRef = AtomicReference<DirectCompositionWindowScope?>(null)
     val failure = AtomicReference<Throwable?>(null)
+    // Set before the driver asks the window to close: a window that closed while it is still false closed early.
+    val driverEnded = AtomicBoolean(false)
     val driverThread = Thread({
         try {
             val shown = System.nanoTime() + 10_000_000_000L
@@ -99,14 +105,11 @@ private fun runWindowWithDriver(
                 check(System.nanoTime() < shown) { "the window presented no frame within 10 s" }
                 Thread.sleep(10L)
             }
-            val scope = scopeRef.get() ?: error("no window scope")
-            try {
-                driver(scope)
-            } finally {
-                scope.runOnUiThread { scope.windowState.close() }
-            }
+            driver(scopeRef.get() ?: error("no window scope"))
         } catch (t: Throwable) {
             failure.set(t)
+        } finally {
+            driverEnded.set(true)
             scopeRef.get()?.let { s -> s.runOnUiThread { s.windowState.close() } }
         }
     }, "apply-driver").apply { isDaemon = true }
@@ -129,7 +132,12 @@ private fun runWindowWithDriver(
         },
         content = content,
     )
+    if (!driverEnded.get()) {
+        driverThread.interrupt()
+        error("the window closed before the check's driver had ended" + (failure.get()?.let { " (the driver failed: ${it.message ?: it})" } ?: ""))
+    }
     driverThread.join(5_000L)
+    check(!driverThread.isAlive) { "the check's driver didn't end within 5 s of closing the window" }
     failure.get()?.let { throw it }
 }
 
@@ -221,9 +229,12 @@ private fun runApply1WritesBetweenFrames(isLinux: Boolean): String? {
             if (!isLinux && (placementLatency == null || placementLatency > APPLY_BOUND_MS * 1_000_000L)) {
                 problems += "minimize/placementMode: ${placementLatency?.let { "${ms(it)} ms" } ?: "not seen within 1 s"}"
             }
+            // Up to 5 s for 400 ms without a frame: a minimized window may draw on (Wayland doesn't promise it stops).
+            val quietBy = System.nanoTime() + 5_000_000_000L
             var stable = presents.get()
             Thread.sleep(400L)
             while (presents.get() != stable) {
+                check(System.nanoTime() < quietBy) { "the window still presented frames 5 s after it was minimized (${presents.get() - stable} in the last 400 ms): no write can be measured between frames" }
                 stable = presents.get()
                 Thread.sleep(400L)
             }

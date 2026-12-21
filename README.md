@@ -131,6 +131,8 @@ The opt-in `shelltheme` suite (`scripts/run_harness_suite.ps1 -Suite shelltheme`
 - **Windows: it changes `SystemUsesLightTheme` for a moment**, so run it on a test machine or account. It saves the value's type and data under `%LOCALAPPDATA%\compose-dcomp` before changing it and puts back what it saved; after a killed run, the script's `shelltheme-restore` step or the next run puts it back. It refuses to run while the value is anything but a `REG_DWORD` or unset.
 - **Linux: it changes nothing of the account.** The colour scheme switches in a session of its own: a private D-Bus session bus with its own xdg-desktop-portal and KDE backend, and disposable home and XDG directories that start from a copy of `kdeglobals`. It needs `unshare` with unprivileged user namespaces, `dbus-run-session`, `xdg-desktop-portal-kde` and `plasma-apply-colorscheme`, and fails if the account's `kdeglobals`, `gtkrc`, `gtkrc-2.0`, `Trolltech.conf` or GTK settings change.
 
+One theme run or restore at a time: a second one refuses to start while another holds the account's lock.
+
 ## Repository Layout
 
 - [`native/`](native/) — C++20 native hosts (`dcomp_host.dll` for Win32/D3D12/DComp, `libdcomp_host.so` for Wayland/EGL) behind one C ABI.

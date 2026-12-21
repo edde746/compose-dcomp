@@ -15,9 +15,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.lang.foreign.Arena
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -50,8 +53,11 @@ private val isWindows = System.getProperty("os.name", "").lowercase(Locale.ROOT)
  *   between Breeze Light and Breeze Dark, and the portal's `SettingChanged` for `color-scheme` reaches `systemTheme`,
  *   `shellTheme` and `isSystemInDarkTheme()`. The suite checks that the account's own colour files (`kdeglobals`,
  *   `gtkrc`, `gtkrc-2.0`, `Trolltech.conf` and the GTK settings Plasma writes) are byte for byte as before.
+ *
+ * Runs hold a per-account lock ([ShellThemeLock]) from before they look for a journal until they have deleted theirs:
+ * a second run or `shelltheme-restore` refuses to start while one holds it.
  */
-internal fun runShellThemeSuite() {
+internal fun runShellThemeSuite() = ShellThemeLock.hold {
     if (isWindows) {
         restoreShellThemeLeftover()
         runWindowsShellTheme()
@@ -61,7 +67,7 @@ internal fun runShellThemeSuite() {
 }
 
 /** `shelltheme-restore`: puts back the setting a killed `shelltheme` run left changed, from its journal. */
-internal fun runShellThemeRestore() {
+internal fun runShellThemeRestore() = ShellThemeLock.hold {
     if (!isWindows) {
         println("[shelltheme-restore] nothing to restore: the Linux run changes only a session of its own")
     } else if (!restoreShellThemeLeftover()) {
@@ -354,6 +360,29 @@ private suspend fun awaitThemes(
 private fun deleteTree(path: Path) {
     if (!Files.exists(path)) return
     Files.walk(path).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+}
+
+/**
+ * The account's lock on the theme suites: an OS file lock (`LockFileEx`, `fcntl`), released when its process ends
+ * however it ends, on `%LOCALAPPDATA%\compose-dcomp\shelltheme.lock` or `$XDG_RUNTIME_DIR/compose-dcomp-shelltheme.lock`.
+ * A run holds it from before it looks for a leftover journal until it has deleted its own, so no other run or restore
+ * can take a journal that a live run still owns.
+ */
+private object ShellThemeLock {
+    private val file: Path = if (isWindows) {
+        Path.of(checkNotNull(System.getenv("LOCALAPPDATA")) { "LOCALAPPDATA is unset" }, "compose-dcomp", "shelltheme.lock")
+    } else {
+        Path.of(checkNotNull(System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }) { "XDG_RUNTIME_DIR is unset" }, "compose-dcomp-shelltheme.lock")
+    }
+
+    fun <T> hold(block: () -> T): T {
+        Files.createDirectories(file.parent)
+        FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+            val lock: FileLock = channel.tryLock()
+                ?: error("[shelltheme] refusing to run: another shelltheme run holds $file; nothing was changed")
+            lock.use { return block() }
+        }
+    }
 }
 
 /**

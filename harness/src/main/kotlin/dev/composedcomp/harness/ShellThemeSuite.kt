@@ -84,8 +84,10 @@ internal fun runShellThemeRestore() = ShellThemeLock.hold {
 private fun restoreShellThemeLeftover(): Boolean {
     if (!ShellThemeJournal.exists()) return false
     println("[shelltheme] a journal from a run that didn't finish is at ${ShellThemeJournal.dir}: putting its setting back")
-    val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "the journal at ${ShellThemeJournal.dir} has no $SHELL_VALUE" }
-    putBackShellValue(parseShellValue(saved.decodeToString()))
+    val kept = "the journal at ${ShellThemeJournal.dir} is kept"
+    val saved = checkNotNull(ShellThemeJournal.read(SHELL_VALUE)) { "[shelltheme] the journal lacks $SHELL_VALUE: $kept" }.decodeToString()
+    val original = runCatching { parseShellValue(saved) }.getOrElse { throw IllegalStateException("[shelltheme] the journal's $SHELL_VALUE '$saved' isn't a registry value: $kept", it) }
+    putBackShellValue(original)
     return true
 }
 
@@ -271,21 +273,53 @@ private object SettingsSideEffects {
     }
 
     /**
-     * Puts back what [save] saved in the journal, nothing when it has none of it, and keeps doing so until nothing has
-     * changed for 5 s: Windows writes some of it (`Pre-High Contrast Scheme`) a while after Settings has closed. Then
-     * reports what changed under Themes besides `Custom.theme`, which it leaves as it is.
+     * What the journal saved of Settings' side effects, decoded and checked whole: null when the journal has none of
+     * it (a `shelltheme` run's). Fails for a journal it can't read in full, an unknown or incomplete form, a value or
+     * time it can't parse: the caller then changes nothing, and the journal stays where it is.
      */
-    fun restore() {
-        if (ShellThemeJournal.read(journalName(THEMES, "CurrentTheme")) == null) return
-        // Fails, before anything is put back, for a journal that holds no Custom.theme this version can read: the
-        // journal then stays where it is.
-        savedCustomTheme()
+    fun decode(): Saved? {
+        if (ShellThemeJournal.read(journalName(THEMES, "CurrentTheme")) == null) return null
+        val kept = "the journal at ${ShellThemeJournal.dir} is kept"
+        val current = ShellThemeJournal.read(CUSTOM_TIME) != null
+        val legacy = !current && ShellThemeJournal.read(OLD_FILES) != null
+        check(current || legacy) {
+            "[shelltheme] the journal holds no $CUSTOM_THEME in a form this version reads: $kept; restore it with the version that wrote it"
+        }
+        val registry = registryValues.mapNotNull { (key, name) ->
+            val bytes = ShellThemeJournal.read(journalName(key, name))
+            // 0.4.0 saved no AppsUseLightTheme.
+            if (bytes == null && legacy && name == APPS_VALUE) return@mapNotNull null
+            val saved = checkNotNull(bytes) { "[shelltheme] the journal lacks ${journalName(key, name)}: $kept" }.decodeToString()
+            val value = runCatching { parseShellValue(saved) }.getOrElse { throw IllegalStateException("[shelltheme] the journal's ${journalName(key, name)} '$saved' isn't a registry value: $kept", it) }
+            Triple(key, name, value)
+        }
+        val (time, bytes) = if (current) savedCustomTheme(kept) else legacyCustomTheme(kept)
+        val fileTime = time?.let {
+            runCatching { FileTime.from(Instant.parse(it)) }.getOrElse { e -> throw IllegalStateException("[shelltheme] the journal's $CUSTOM_THEME time '$time' isn't a time: $kept", e) }
+        }
+        return Saved(registry, fileTime, bytes, ShellThemeJournal.read(OTHERS)?.decodeToString()?.let(::entries))
+    }
+
+    /** A journal's side effects, as [decode] read them: `Custom.theme`'s time and content, both null when it was absent. */
+    class Saved(
+        val registry: List<Triple<String, String, RegistryValue?>>,
+        val customTime: FileTime?,
+        val customBytes: ByteArray?,
+        val others: Map<String, String>?,
+    )
+
+    /**
+     * Puts back [saved], and keeps doing so until nothing has changed for 5 s: Windows writes some of it
+     * (`Pre-High Contrast Scheme`) a while after Settings has closed. Then reports what changed under Themes besides
+     * `Custom.theme`, which it leaves as it is.
+     */
+    fun restore(saved: Saved) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60L)
         var quiet = 0
         var round = 0
         while (quiet < 5) {
             check(System.nanoTime() < deadline) { "[shelltheme] Settings' side effects kept changing for 60 s" }
-            val putBack = putBackOnce()
+            val putBack = putBackOnce(saved)
             if (putBack.isEmpty()) {
                 quiet++
             } else {
@@ -295,8 +329,8 @@ private object SettingsSideEffects {
             round++
             Thread.sleep(1000L)
         }
-        println("[shelltheme] ${registryValues.joinToString { "${it.first.substringAfterLast("CurrentVersion\\")}\\${it.second}" }} and ${dir.resolve(CUSTOM_THEME)} are as saved, unchanged for 5 s")
-        val before = ShellThemeJournal.read(OTHERS)?.decodeToString()?.let(::entries) ?: return
+        println("[shelltheme] ${saved.registry.joinToString { "${it.first.substringAfterLast("CurrentVersion\\")}\\${it.second}" }} and ${dir.resolve(CUSTOM_THEME)} are as saved, unchanged for 5 s")
+        val before = saved.others ?: return
         val after = entries(othersManifest())
         val changed = (before.keys + after.keys).filter { before[it] != after[it] }.sorted()
         if (changed.isNotEmpty()) {
@@ -315,43 +349,41 @@ private object SettingsSideEffects {
     private fun entries(manifest: String): Map<String, String> =
         manifest.lineSequence().filter { it.isNotEmpty() }.associate { it.substringBefore('\t') to it.substringAfter('\t') }
 
+    /** 0.4.1's `Custom.theme`: its modification time and content, or both null when it was absent. */
+    private fun savedCustomTheme(kept: String): Pair<String?, ByteArray?> {
+        val time = checkNotNull(ShellThemeJournal.read(CUSTOM_TIME)).decodeToString()
+        if (time == UNSET) return null to null
+        return time to checkNotNull(ShellThemeJournal.read(CUSTOM_BYTES)) { "[shelltheme] the journal lacks $CUSTOM_THEME's content: $kept" }
+    }
+
     /**
-     * What the journal saved of `Custom.theme`: its modification time and content, or [UNSET] and null when it was
-     * absent. A journal from 0.4.0 holds it in its manifest of the whole Themes folder ([OLD_FILES]); only
-     * `Custom.theme` is taken from it. A journal that holds it in neither form, or without its content, fails the
-     * restore and is kept.
+     * 0.4.0's `Custom.theme`, from its manifest of the whole Themes folder ([OLD_FILES]), or both null when it lists
+     * none. The manifest has the name as the folder spelt it; Windows matches file names regardless of case, so
+     * `custom.theme` is the same file.
      */
-    private fun savedCustomTheme(): Pair<String, ByteArray?> {
-        val kept = "the journal at ${ShellThemeJournal.dir} is kept"
-        ShellThemeJournal.read(CUSTOM_TIME)?.decodeToString()?.let { time ->
-            if (time == UNSET) return UNSET to null
-            return time to checkNotNull(ShellThemeJournal.read(CUSTOM_BYTES)) { "[shelltheme] the journal lacks $CUSTOM_THEME's content: $kept" }
-        }
-        val manifest = checkNotNull(ShellThemeJournal.read(OLD_FILES)?.decodeToString()) {
-            "[shelltheme] the journal holds no $CUSTOM_THEME in a form this version reads: $kept; restore it with the version that wrote it"
-        }
-        val entry = manifest.lineSequence().map { it.split('\t') }.firstOrNull { it.size == 3 && it[0].startsWith("f") && it[1] == CUSTOM_THEME }
-            ?: return UNSET to null
-        val bytes = checkNotNull(ShellThemeJournal.read("$OLD_FILES-${entry[0].removePrefix("f")}")) { "[shelltheme] the 0.4.0 journal lacks $CUSTOM_THEME's content: $kept" }
+    private fun legacyCustomTheme(kept: String): Pair<String?, ByteArray?> {
+        val manifest = checkNotNull(ShellThemeJournal.read(OLD_FILES)).decodeToString()
+        val entry = manifest.lineSequence().map { it.split('\t') }
+            .firstOrNull { it.size == 3 && it[0].startsWith("f") && it[1].equals(CUSTOM_THEME, ignoreCase = true) }
+            ?: return null to null
+        val bytes = checkNotNull(ShellThemeJournal.read("$OLD_FILES-${entry[0].removePrefix("f")}")) { "[shelltheme] the 0.4.0 journal lacks ${entry[1]}'s content: $kept" }
         return entry[2] to bytes
     }
 
     private fun journalName(key: String, name: String) = "${key.substringAfterLast("CurrentVersion\\").replace('\\', '.')}.$name"
 
     /** One pass of [restore]: what it had to put back. */
-    private fun putBackOnce(): List<String> {
+    private fun putBackOnce(saved: Saved): List<String> {
         val putBack = mutableListOf<String>()
-        for ((key, name) in registryValues) {
-            val saved = ShellThemeJournal.read(journalName(key, name))?.decodeToString() ?: continue
-            val value = parseShellValue(saved)
+        for ((key, name, value) in saved.registry) {
             val now = Win32Registry.read(key, name)
             if (now != value) {
                 Win32Registry.set(key, name, value)
                 putBack.add("${key.substringAfterLast("CurrentVersion\\")}\\$name (was ${now ?: UNSET})")
             }
         }
-        val (saved, bytes) = savedCustomTheme()
         val path = dir.resolve(CUSTOM_THEME)
+        val bytes = saved.customBytes
         if (bytes == null) {
             if (Files.deleteIfExists(path)) putBack.add("deleted $path")
         } else {
@@ -360,7 +392,7 @@ private object SettingsSideEffects {
                 Files.write(path, bytes)
                 putBack.add(path.toString())
             }
-            val time = FileTime.from(Instant.parse(saved))
+            val time = checkNotNull(saved.customTime)
             if (Files.getLastModifiedTime(path) != time) Files.setLastModifiedTime(path, time)
         }
         return putBack
@@ -380,8 +412,10 @@ private fun parseShellValue(saved: String): RegistryValue? = if (saved == UNSET)
  * holds ([SettingsSideEffects]), then deletes the journal.
  */
 private fun putBackShellValue(original: RegistryValue?) {
+    // The whole journal is read and checked before anything is put back.
+    val sideEffects = SettingsSideEffects.decode()
     if (Win32Registry.read(PERSONALIZE, SHELL_VALUE) != original) Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
-    SettingsSideEffects.restore()
+    sideEffects?.let(SettingsSideEffects::restore)
     ShellThemeJournal.delete()
     println("[shelltheme] $SHELL_VALUE is ${original ?: UNSET}, as it was")
 }

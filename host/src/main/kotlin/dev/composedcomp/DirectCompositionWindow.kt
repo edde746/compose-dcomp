@@ -27,6 +27,7 @@ import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isMetaPressed
 import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
@@ -48,6 +49,9 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.enableSavedStateHandles
+import dev.composedcomp.internal.BackNavigationKeyInput
 import dev.composedcomp.internal.ComposeStartupPreloader
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
@@ -62,6 +66,7 @@ import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
 import dev.composedcomp.internal.WindowVisibilityCoordinator
+import dev.composedcomp.internal.sendKeyEvent
 import dev.composedcomp.shims.Win32ClipText
 import dev.composedcomp.shims.Win32PointerIcon
 import dev.composedcomp.shims.Win32RuntimeHooks
@@ -317,6 +322,18 @@ private class Win32HostPlatformContext(
     doubleClickTimeoutProvider: () -> Long,
     private val onSetCursorId: (Int) -> Unit,
 ) : PlatformContext {
+    // One owner per window, as AWT's ComposeContainer does, so back navigation (and
+    // lifecycle/view-model/saved-state ownership) is not shared across windows.
+    override val architectureComponentsOwner: DefaultArchitectureComponentsOwner =
+        DefaultArchitectureComponentsOwner(enforceMainThread = false).apply {
+            enableSavedStateHandles()
+            setLifecycleState(Lifecycle.State.RESUMED)
+        }
+
+    val backNavigationInput = BackNavigationKeyInput().also {
+        architectureComponentsOwner.navigationEventDispatcher.addInput(it)
+    }
+
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override val textInputService: PlatformTextInputService
         get() = imeController.legacyTextInputService
@@ -1206,7 +1223,7 @@ public fun runDirectCompositionWindow(
                             isAltPressed = mods.isAltPressed,
                             isShiftPressed = mods.isShiftPressed,
                         )
-                        composeScene.sendKeyEvent(keyEvent)
+                        composeScene.sendKeyEvent(keyEvent, platformContext.backNavigationInput)
                     }
                     DcompAbi.EVENT_CHAR -> {
                         val cp = ev.i2
@@ -1596,7 +1613,7 @@ public fun runDirectCompositionWindow(
                 platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
                 sceneDispatchDepth++
                 val consumed = try {
-                    composeScene.sendKeyEvent(event)
+                    composeScene.sendKeyEvent(event, platformContext.backNavigationInput)
                 } finally {
                     sceneDispatchDepth--
                     if (sceneDispatchDepth == 0) {

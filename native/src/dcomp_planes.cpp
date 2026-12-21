@@ -141,17 +141,64 @@ static DcompResult synth_acquire_buffers_and_rtvs(DcompSyntheticUnderlay* synth)
     return DCOMP_OK;
 }
 
-static void synth_drain_gpu(DcompSyntheticUnderlay* synth) {
-    if (!synth || !synth->command_queue || !synth->fence || !synth->fence_event) return;
-    if (synth->fence->GetCompletedValue() == UINT64_MAX) return;
-    const uint64_t target = ++synth->fence_value;
-    if (SUCCEEDED(synth->command_queue->Signal(synth->fence.Get(), target))) {
-        if (synth->fence->GetCompletedValue() < target) {
-            if (SUCCEEDED(synth->fence->SetEventOnCompletion(target, synth->fence_event))) {
-                WaitForSingleObject(synth->fence_event, INFINITE);
-            }
+// How long resize waits for the synthetic underlay's queue to go idle before it leaves the resize to a later
+// render_frame. Its queue may wait for DWM to give back a buffer, and on WARP (whose frames DWM copies across adapters)
+// DWM may give none back until the window shows: resize runs on the UI thread, which shows the window.
+constexpr DWORD kSynthResizeIdleWaitMs = 100;
+
+// True once the fence reached target, waiting up to timeout_ms (INFINITE: no bound). A wait that timed out leaves an
+// event registration behind that signals fence_event later, so the fence's value decides, never the event alone.
+static bool synth_wait_fence(DcompSyntheticUnderlay* synth, uint64_t target, DWORD timeout_ms) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        const uint64_t completed = synth->fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return false;
+        if (completed >= target) return true;
+        DWORD wait_ms = INFINITE;
+        if (timeout_ms != INFINITE) {
+            const ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeout_ms) return false;
+            wait_ms = static_cast<DWORD>(timeout_ms - elapsed);
         }
+        if (FAILED(synth->fence->SetEventOnCompletion(target, synth->fence_event))) return false;
+        const DWORD r = WaitForSingleObject(synth->fence_event, wait_ms);
+        if (r != WAIT_OBJECT_0 && r != WAIT_TIMEOUT) return false;
     }
+}
+
+// True once everything submitted to the queue so far ran (each frame's work and present ends with a signal of
+// ++fence_value), waiting up to timeout_ms.
+static bool synth_wait_idle(DcompSyntheticUnderlay* synth, DWORD timeout_ms) {
+    if (!synth || !synth->fence || !synth->fence_event) return false;
+    return synth_wait_fence(synth, synth->fence_value, timeout_ms);
+}
+
+static void synth_drain_gpu(DcompSyntheticUnderlay* synth) {
+    synth_wait_idle(synth, INFINITE);
+}
+
+// Applies a pending resize once the queue is idle within timeout_ms; otherwise leaves it pending (DCOMP_OK).
+static DcompResult synth_apply_pending_resize(DcompSyntheticUnderlay* synth, DWORD timeout_ms) {
+    if (synth->pending_width == 0) return DCOMP_OK;
+    if (synth->fence->GetCompletedValue() == UINT64_MAX) return DCOMP_ERR_DEVICE_LOST;
+    if (!synth_wait_idle(synth, timeout_ms)) {
+        return synth->fence->GetCompletedValue() == UINT64_MAX ? DCOMP_ERR_DEVICE_LOST : DCOMP_OK;
+    }
+    for (uint32_t i = 0; i < kSwapChainBufferCount; ++i) {
+        synth->backbuffers[i].Reset();
+        synth->backbuffer_fence_values[i] = 0;
+    }
+    const uint32_t w = synth->pending_width;
+    const uint32_t h = synth->pending_height;
+    synth->pending_width = 0;
+    synth->pending_height = 0;
+    HRESULT hr = synth->swap_chain->ResizeBuffers(kSwapChainBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (FAILED(hr)) {
+        return dcomp_is_device_lost_hr(hr) ? DCOMP_ERR_DEVICE_LOST : DCOMP_ERR_DXGI;
+    }
+    synth->width = w;
+    synth->height = h;
+    return synth_acquire_buffers_and_rtvs(synth);
 }
 
 extern "C" {
@@ -437,6 +484,8 @@ DCOMP_API DcompResult dcomp_synth_underlay_create(DcompWindow* win, uint32_t wid
     return DCOMP_OK;
 }
 
+// Presents one frame, or none (DCOMP_OK, present count unchanged) while the back buffer's last frame hasn't run: the
+// queue then waits for DWM to give a buffer back, which on WARP may not come until the window shows. Never waits.
 static DcompResult synth_render_frame_locked(DcompSyntheticUnderlay* synth, float phase_seconds) {
     if (!synth || !synth->swap_chain || !synth->command_queue || !synth->fence || !synth->fence_event) {
         return DCOMP_ERR_INVALID_ARG;
@@ -445,6 +494,11 @@ static DcompResult synth_render_frame_locked(DcompSyntheticUnderlay* synth, floa
         phase_seconds = 0.0f;
     }
     synth->last_phase_seconds = phase_seconds;
+
+    const DcompResult resized = synth_apply_pending_resize(synth, 0);
+    if (resized != DCOMP_OK) return resized;
+    // No new work while a resize waits for the queue to go idle.
+    if (synth->pending_width != 0) return DCOMP_OK;
 
     const uint32_t idx = synth->swap_chain->GetCurrentBackBufferIndex();
     if (idx >= kSwapChainBufferCount || !synth->backbuffers[idx]) {
@@ -455,18 +509,8 @@ static DcompResult synth_render_frame_locked(DcompSyntheticUnderlay* synth, floa
     if (completed == UINT64_MAX) {
         return DCOMP_ERR_DEVICE_LOST;
     }
-    const uint64_t wait_val = synth->backbuffer_fence_values[idx];
-    if (wait_val > 0 && completed < wait_val) {
-        HRESULT hr = synth->fence->SetEventOnCompletion(wait_val, synth->fence_event);
-        if (FAILED(hr)) {
-            return dcomp_is_device_lost_hr(hr) ? DCOMP_ERR_DEVICE_LOST : DCOMP_ERR_D3D12;
-        }
-        if (WaitForSingleObject(synth->fence_event, INFINITE) != WAIT_OBJECT_0) {
-            return DCOMP_ERR_WIN32;
-        }
-        if (synth->fence->GetCompletedValue() == UINT64_MAX) {
-            return DCOMP_ERR_DEVICE_LOST;
-        }
+    if (completed < synth->backbuffer_fence_values[idx]) {
+        return DCOMP_OK;
     }
 
     auto* alloc = synth->allocators[idx].Get();
@@ -604,24 +648,15 @@ DCOMP_API DcompResult dcomp_synth_underlay_resize(DcompSyntheticUnderlay* synth,
     if (!synth->swap_chain) return DCOMP_ERR_INVALID_ARG;
     const uint32_t w = std::max<uint32_t>(1u, width);
     const uint32_t h = std::max<uint32_t>(1u, height);
-    if (w == synth->width && h == synth->height) return DCOMP_OK;
-
-    synth_drain_gpu(synth);
-    for (uint32_t i = 0; i < kSwapChainBufferCount; ++i) {
-        synth->backbuffers[i].Reset();
-        synth->backbuffer_fence_values[i] = 0;
+    if (w == synth->width && h == synth->height) {
+        synth->pending_width = 0;
+        synth->pending_height = 0;
+        return DCOMP_OK;
     }
-
-    HRESULT hr = synth->swap_chain->ResizeBuffers(
-        kSwapChainBufferCount, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0
-    );
-    if (FAILED(hr)) {
-        return dcomp_is_device_lost_hr(hr) ? DCOMP_ERR_DEVICE_LOST : DCOMP_ERR_DXGI;
-    }
-    synth->width = w;
-    synth->height = h;
-    DcompResult acq = synth_acquire_buffers_and_rtvs(synth);
-    if (acq != DCOMP_OK) return acq;
+    synth->pending_width = w;
+    synth->pending_height = h;
+    const DcompResult resized = synth_apply_pending_resize(synth, kSynthResizeIdleWaitMs);
+    if (resized != DCOMP_OK || synth->pending_width != 0) return resized;
     return synth_render_frame_locked(synth, synth->last_phase_seconds);
 }
 

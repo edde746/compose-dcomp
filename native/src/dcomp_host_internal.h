@@ -255,6 +255,9 @@ struct DcompSyntheticUnderlay {
     uint64_t backbuffer_fence_values[kSwapChainBufferCount]{};
     uint32_t width{1};
     uint32_t height{1};
+    // A resize that waits for the queue to go idle (0 = none): applied by resize or a later render_frame.
+    uint32_t pending_width{0};
+    uint32_t pending_height{0};
     float last_phase_seconds{0.0f};
     std::atomic<uint64_t> present_count{0};
 };

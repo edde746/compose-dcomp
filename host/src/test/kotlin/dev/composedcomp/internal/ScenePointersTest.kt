@@ -4,11 +4,16 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeCanvas
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -23,6 +28,16 @@ import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.composedcomp.ClientSideWindowFrame
+import dev.composedcomp.CompositionPlane
+import dev.composedcomp.CompositionPlaneLayer
+import dev.composedcomp.DirectCompositionWindowScope
+import dev.composedcomp.DirectCompositionWindowState
+import dev.composedcomp.FrameTelemetry
+import dev.composedcomp.UnsafeNativeHandleApi
+import dev.composedcomp.SyntheticUnderlaySurface
+import dev.composedcomp.WindowPlacementMode
+import dev.composedcomp.WindowResizeEdge
 import kotlinx.coroutines.Dispatchers
 import org.jetbrains.skia.Surface
 import kotlin.test.Test
@@ -31,10 +46,10 @@ import kotlin.test.assertTrue
 
 class ScenePointersTest {
 
-    /** A 400×100 px horizontally scrolling row of 100×100 px clickable cells; cell 0 starts at x 0. */
-    private class Harness : AutoCloseable {
-        var clicks = 0
-        val scroll = ScrollState(0)
+    /** A headless scene of [width]×[height] px fed through one [ScenePointers], as the host does. */
+    private class Harness(width: Int = 400, height: Int = 100, content: @Composable Harness.() -> Unit) : AutoCloseable {
+        /** Presses the content saw, by pointer type (a phantom press would show up here). */
+        val presses = HashMap<PointerType, Int>()
         /** Whether each pointer type was pressed in the last event the content saw. */
         val pressed = HashMap<PointerType, Boolean>()
         private val pointers = ScenePointers()
@@ -49,51 +64,67 @@ class ScenePointersTest {
         private val scene = CanvasLayersComposeScene(
             frameRecomposer = recomposer,
             density = Density(1f),
-            size = IntSize(400, 100),
+            size = IntSize(width, height),
             platformContext = PlatformContext.Empty(),
         )
-        private val surface = Surface.makeRasterN32Premul(400, 100)
+        private val surface = Surface.makeRasterN32Premul(width, height)
 
         init {
             scene.setContent {
-                Row(
-                    Modifier
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    for (change in event.changes) pressed[change.type] = change.pressed
+                Box(
+                    Modifier.pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                for (change in event.changes) {
+                                    if (change.pressed && !change.previousPressed) {
+                                        presses[change.type] = (presses[change.type] ?: 0) + 1
+                                    }
+                                    pressed[change.type] = change.pressed
                                 }
                             }
                         }
-                        .horizontalScroll(scroll),
-                ) {
-                    repeat(10) {
-                        Box(Modifier.size(100.dp).clickable { clicks++ })
-                    }
-                }
+                    },
+                ) { content() }
             }
-            frame()
+            frames()
         }
 
-        private fun frame() {
+        fun frames(count: Int = 1) = repeat(count) {
             time += 16
             recomposer.performFrame(time * 1_000_000L)
             scene.measureAndLayout()
             scene.draw(surface.canvas.asComposeCanvas())
         }
 
-        fun touch(phase: Int, x: Float, id: Int = 0) {
+        fun touch(phase: Int, x: Float, y: Float = 50f, id: Int = 0) {
             time += 16
-            pointers.sendTouch(scene, id, phase, Offset(x, 50f), 1f, mods, time)
-            frame()
+            pointers.sendTouch(scene, id, phase, Offset(x, y), 1f, mods, time)
+            frames()
         }
 
-        fun mouse(type: PointerEventType, x: Float, held: Boolean = false, button: PointerButton? = null) {
+        fun mouse(
+            type: PointerEventType,
+            x: Float,
+            y: Float = 50f,
+            held: Boolean = false,
+            button: PointerButton? = null,
+            wheel: Offset = Offset.Zero,
+        ) {
             time += 16
             val buttons = if (held) PointerButtons(isPrimaryPressed = true) else PointerButtons()
-            pointers.sendMouse(scene, type, Offset(x, 50f), buttons, mods, time, button = button)
-            frame()
+            pointers.sendMouse(scene, type, Offset(x, y), buttons, mods, time, scrollDelta = wheel, button = button)
+            frames()
+        }
+
+        fun click(x: Float, y: Float = 50f) {
+            mouse(PointerEventType.Press, x, y, held = true, button = PointerButton.Primary)
+            mouse(PointerEventType.Release, x, y, button = PointerButton.Primary)
+        }
+
+        fun cancel() {
+            pointers.cancel(scene)
+            frames()
         }
 
         override fun close() {
@@ -103,49 +134,173 @@ class ScenePointersTest {
         }
     }
 
-    @Test
-    fun `a mouse move while a finger is down keeps the touch down and the drag scrolls`() = Harness().use { h ->
-        h.touch(1, 50f)
-        h.mouse(PointerEventType.Enter, 300f)
-        h.mouse(PointerEventType.Move, 310f)
-        assertEquals(true, h.pressed[PointerType.Touch], "the finger is still down after the mouse moved")
-        for (x in 40 downTo -150 step 10) h.touch(2, x.toFloat())
-        h.touch(3, -150f)
-        assertEquals(0, h.clicks, "a drag is not a tap")
-        assertTrue(h.scroll.value > 0, "the drag scrolls the row")
+    /** A 400×100 px horizontally scrolling row of 100×100 px cells; cell i spans x 100i..100i+100. */
+    private class Posters {
+        val clicks = IntArray(10)
+        val scroll = ScrollState(0)
+        val content: @Composable Harness.() -> Unit = {
+            Row(Modifier.horizontalScroll(scroll)) {
+                repeat(10) { i -> Box(Modifier.size(100.dp).clickable { clicks[i]++ }) }
+            }
+        }
     }
 
     @Test
-    fun `a finger touching while a mouse button is held keeps the mouse button down`() = Harness().use { h ->
-        h.mouse(PointerEventType.Enter, 50f)
-        h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary)
-        h.touch(1, 250f, id = 3)
-        h.touch(3, 250f, id = 3)
-        assertEquals(true, h.pressed[PointerType.Mouse], "the mouse button is still down after the touch")
-        assertEquals(1, h.clicks, "the tap on another cell clicks it")
-        h.mouse(PointerEventType.Release, 50f, button = PointerButton.Primary)
-        assertEquals(2, h.clicks, "the mouse click completes on release")
+    fun `a mouse move while a finger is down keeps the touch down and the drag scrolls`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.touch(1, 150f)
+            h.mouse(PointerEventType.Enter, 300f)
+            h.mouse(PointerEventType.Move, 310f)
+            assertEquals(true, h.pressed[PointerType.Touch], "the finger is still down after the mouse moved")
+            for (x in 140 downTo -50 step 10) h.touch(2, x.toFloat())
+            h.touch(3, -50f)
+            assertEquals(0, p.clicks.sum(), "a drag is not a tap")
+            assertTrue(p.scroll.value > 0, "the drag scrolls the row")
+        }
     }
 
     @Test
-    fun `mouse-only click is unchanged`() = Harness().use { h ->
-        h.mouse(PointerEventType.Enter, 50f)
-        h.mouse(PointerEventType.Move, 60f)
-        h.mouse(PointerEventType.Press, 60f, held = true, button = PointerButton.Primary)
-        h.mouse(PointerEventType.Release, 60f, button = PointerButton.Primary)
-        assertEquals(1, h.clicks)
-        assertEquals(0, h.scroll.value)
+    fun `a mouse press during a touch is dropped with its release and never comes back as a phantom press`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.touch(1, 50f)
+            h.mouse(PointerEventType.Press, 250f, held = true, button = PointerButton.Primary)
+            h.touch(3, 50f)
+            assertEquals(1, p.clicks[0], "the finger's tap")
+            h.mouse(PointerEventType.Move, 260f, held = true) // button still down after the finger lifted
+            h.mouse(PointerEventType.Release, 260f, button = PointerButton.Primary)
+            assertEquals(null, h.presses[PointerType.Mouse], "the scene never sees the dropped mouse press")
+            assertEquals(0, p.clicks[2])
+            h.click(250f)
+            assertEquals(1, p.clicks[2], "the mouse works again once its buttons are up")
+        }
     }
 
     @Test
-    fun `touch-only tap clicks and touch-only drag scrolls`() = Harness().use { h ->
-        h.touch(1, 50f)
-        h.touch(3, 50f)
-        assertEquals(1, h.clicks)
-        h.touch(1, 50f)
-        for (x in 40 downTo -150 step 10) h.touch(2, x.toFloat())
-        h.touch(3, -150f)
-        assertEquals(1, h.clicks)
-        assertTrue(h.scroll.value > 0)
+    fun `a touch while a mouse button is held is dropped and the mouse click completes`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.mouse(PointerEventType.Enter, 50f)
+            h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary)
+            h.touch(1, 250f, id = 3)
+            h.touch(3, 250f, id = 3)
+            assertEquals(true, h.pressed[PointerType.Mouse], "the mouse button is still down after the touch")
+            assertEquals(0, p.clicks[2], "the touch was dropped")
+            h.mouse(PointerEventType.Release, 50f, button = PointerButton.Primary)
+            assertEquals(1, p.clicks[0])
+        }
+    }
+
+    @Test
+    fun `after a cancel a touch does not resurrect the held mouse and late contacts stay dropped`() {
+        val p = Posters()
+        Harness(content = p.content).use { h ->
+            h.mouse(PointerEventType.Enter, 50f)
+            h.mouse(PointerEventType.Press, 50f, held = true, button = PointerButton.Primary)
+            h.cancel() // capture or focus lost with the button down
+            h.touch(1, 250f, id = 5)
+            h.touch(3, 250f, id = 5)
+            assertEquals(1, h.presses[PointerType.Mouse], "no synthetic mouse press after the cancel")
+            assertEquals(1, p.clicks[2], "the touch taps")
+            h.mouse(PointerEventType.Move, 60f, held = true)
+            h.mouse(PointerEventType.Release, 60f, button = PointerButton.Primary)
+            assertEquals(1, h.presses[PointerType.Mouse], "the still-held button does not press again")
+            assertEquals(0, p.clicks[0], "the cancelled mouse press never clicks")
+
+            h.touch(1, 350f, id = 7)
+            h.cancel()
+            h.touch(2, 350f, id = 7)
+            h.touch(3, 350f, id = 7)
+            assertEquals(0, p.clicks[3], "a contact's move and up after a cancel without a new down are dropped")
+        }
+    }
+
+    @Test
+    fun `the wheel is dropped while a finger is down and scrolls only the control under it by one notch after`() {
+        val left = ScrollState(0)
+        val right = ScrollState(0)
+        val content: @Composable Harness.() -> Unit = {
+            Row {
+                for (state in listOf(left, right)) {
+                    Column(Modifier.size(200.dp, 100.dp).verticalScroll(state)) { Box(Modifier.size(200.dp, 2000.dp)) }
+                }
+            }
+        }
+        val oneNotch = Harness(content = content).use { h ->
+            h.mouse(PointerEventType.Move, 300f)
+            h.mouse(PointerEventType.Scroll, 300f, wheel = Offset(0f, 1f))
+            h.frames(60)
+            right.value.also { assertTrue(it > 0) }
+        }
+        left.dispatchRawDelta(-left.value.toFloat())
+        right.dispatchRawDelta(-right.value.toFloat())
+        Harness(content = content).use { h ->
+            h.touch(1, 100f)
+            h.mouse(PointerEventType.Move, 300f)
+            h.mouse(PointerEventType.Scroll, 300f, wheel = Offset(0f, 1f))
+            h.frames(60)
+            assertEquals(0, left.value, "the touched control does not take the wheel")
+            assertEquals(0, right.value, "the wheel is dropped while the finger is down")
+            h.touch(3, 100f)
+            h.mouse(PointerEventType.Move, 300f)
+            h.mouse(PointerEventType.Scroll, 300f, wheel = Offset(0f, 1f))
+            h.frames(60)
+            assertEquals(0, left.value)
+            assertEquals(oneNotch, right.value, "one notch scrolls one notch")
+        }
+    }
+
+    @Test
+    fun `a mouse press elsewhere while a finger rests on the title bar cannot maximize or move the window`() {
+        val scope = FakeWindowScope()
+        val frame: @Composable Harness.() -> Unit = {
+            ClientSideWindowFrame(scope, resizable = true, onCloseRequest = {}) { Box(Modifier.fillMaxSize()) }
+        }
+        Harness(400, 200, frame).use { h ->
+            h.touch(1, 150f, 20f, id = 2) // stationary finger on the title
+            h.click(150f, 150f)
+            h.click(150f, 150f)
+            h.touch(3, 150f, 20f, id = 2)
+            assertEquals(WindowPlacementMode.Normal, scope.windowState.placementMode)
+            assertEquals(0, scope.moves)
+        }
+        Harness(400, 200, frame).use { h ->
+            h.mouse(PointerEventType.Move, 150f, 20f)
+            h.click(150f, 20f)
+            h.click(150f, 20f)
+            assertEquals(WindowPlacementMode.Maximized, scope.windowState.placementMode, "a real title double-click still maximizes")
+        }
+    }
+
+    @OptIn(UnsafeNativeHandleApi::class)
+    private class FakeWindowScope : DirectCompositionWindowScope {
+        override val windowState = DirectCompositionWindowState()
+        var moves = 0
+        override fun startWindowMove() { moves++ }
+        override fun startWindowResize(edge: WindowResizeEdge) = error("resize")
+        override fun showWindowMenu(xPx: Int, yPx: Int) = error("menu")
+        override fun createPlane(layer: CompositionPlaneLayer, zOrder: Int): CompositionPlane = error("unused")
+        override fun createSyntheticUnderlay(widthPx: Int, heightPx: Int): SyntheticUnderlaySurface = error("unused")
+        override fun recreateGraphics(preferWarp: Boolean) = Unit
+        override fun addGraphicsLifecycleListener(onBeforeRelease: () -> Unit, onAfterRecreate: () -> Unit) = AutoCloseable {}
+        override fun addOnGraphicsRecreatedListener(listener: () -> Unit) = AutoCloseable {}
+        override fun getClipboardText(): String? = null
+        override fun setClipboardText(text: String) = Unit
+        override fun getClientRectScreenPx() = intArrayOf(0, 0, 400, 200)
+        override fun runOnUiThread(block: () -> Unit) = block()
+        override fun sendKeyEvent(event: KeyEvent) = false
+        override fun requestCommit() = Unit
+        override fun addOnFramePresentedListener(listener: (FrameTelemetry) -> Unit) = AutoCloseable {}
+
+        @UnsafeNativeHandleApi override val hwnd = 0L
+
+        @UnsafeNativeHandleApi override val nativeDisplayHandle = 0L
+
+        @UnsafeNativeHandleApi override val nativeSurfaceHandle = 0L
+
+        @UnsafeNativeHandleApi override val d3d12DeviceHandle = 0L
+
+        @UnsafeNativeHandleApi override val d3d12CommandQueueHandle = 0L
     }
 }

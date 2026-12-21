@@ -67,10 +67,12 @@ import kotlin.math.roundToInt
  * - `linux`: the Linux Wayland suite (L1–L3).
  * - `wayland-icon-probe`: internal subprocess target for the Wayland suite's icon-size check (L3-4).
  * - `wayland-portal-probe`: internal subprocess target for the Wayland suite's Settings portal check (L3-5).
- * - `shelltheme`: (Windows and KDE Plasma, opt-in, not in `all`: it changes the account's colour setting for a moment;
- *   run it on a test machine or account) `shellTheme` and `systemTheme` follow a live change of the desktop's colour
- *   preference ([runShellThemeSuite]).
- * - `shelltheme-restore`: puts back the setting a killed `shelltheme` run left changed, from its journal.
+ * - `shelltheme`: (Windows and KDE Plasma, opt-in, not in `all`) `shellTheme` and `systemTheme` follow a live change
+ *   of the desktop's colour preference ([runShellThemeSuite]). On Windows it changes the account's
+ *   `SystemUsesLightTheme` for a moment: run it on a test machine or account. On Linux it runs in a session of its own
+ *   and changes nothing of the account.
+ * - `shelltheme-restore`: puts back the setting a killed Windows `shelltheme` run left changed, from its journal.
+ * - `shelltheme-session`: internal subprocess target for the Linux `shelltheme` run, inside its own session.
  */
 fun main(args: Array<String>) {
     val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
@@ -86,6 +88,7 @@ fun main(args: Array<String>) {
         "wayland-portal-probe" -> runWaylandPortalProbe()
         "shelltheme" -> runShellThemeSuite()
         "shelltheme-restore" -> runShellThemeRestore()
+        "shelltheme-session" -> runShellThemeSession()
         "all" -> {
             if (isLinux) {
                 runWaylandSuite()
@@ -124,16 +127,19 @@ internal fun runSubprocess(
     timeoutSeconds: Long = 60L,
     stripDisplayEnv: Boolean = false,
     extraEnv: Map<String, String> = emptyMap(),
+    // The command the JVM runs under (its arguments follow), e.g. a private D-Bus session.
+    wrapper: List<String> = emptyList(),
+    // The child's whole environment, instead of this process's with extraEnv.
+    environment: Map<String, String>? = null,
 ): ChildRunResult {
     val isWindows = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("win")
     val javaBin = Path.of(System.getProperty("java.home"), "bin", if (isWindows) "java.exe" else "java").toString()
     val cp = System.getProperty("java.class.path")
     val nativeProp = System.getProperty("compose.dcomp.native.path")
 
-    val cmd = mutableListOf(
-        javaBin,
-        "--enable-native-access=ALL-UNNAMED",
-    )
+    val cmd = mutableListOf<String>()
+    cmd.addAll(wrapper)
+    cmd.addAll(listOf(javaBin, "--enable-native-access=ALL-UNNAMED"))
     if (nativeProp != null) {
         cmd.add("-Dcompose.dcomp.native.path=$nativeProp")
     }
@@ -142,10 +148,11 @@ internal fun runSubprocess(
     cmd.addAll(appArgs)
 
     val pb = ProcessBuilder(cmd)
+    if (environment != null) pb.environment().clear()
     if (stripDisplayEnv) {
         pb.environment().remove("DISPLAY")
     }
-    pb.environment().putAll(extraEnv)
+    pb.environment().putAll(environment ?: extraEnv)
     pb.redirectErrorStream(true)
     val proc = pb.start()
     val outputBuffer = StringBuffer()

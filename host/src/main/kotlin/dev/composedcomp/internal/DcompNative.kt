@@ -20,7 +20,7 @@ import java.security.MessageDigest
 import java.util.Locale
 
 internal object DcompAbi {
-    const val ABI_VERSION: Int = 2
+    const val ABI_VERSION: Int = 3
 
     const val OK: Int = 0
     const val ERR_INVALID_ARG: Int = 1

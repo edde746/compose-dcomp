@@ -237,7 +237,7 @@ class HostUnitTest {
     @Test
     fun `Win32PointerIcons None and ProGuard rules match real reflection and FFM signatures`() {
         assertTrue(Win32PointerIcons.None != Win32PointerIcons.Default)
-        assertEquals(2, DcompAbi.ABI_VERSION)
+        assertEquals(3, DcompAbi.ABI_VERSION)
 
         val cl = DirectCompositionConfig::class.java.classLoader
         val hostRules = cl.getResourceAsStream("META-INF/proguard/compose-dcomp-host.pro")

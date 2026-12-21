@@ -121,11 +121,15 @@ elseif(UNIX AND NOT APPLE)
     add_wayland_protocol("staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
     add_wayland_protocol("unstable/text-input/text-input-unstable-v3.xml" "text-input-unstable-v3")
 
-    # Optional xdg-toplevel-icon-v1 (present in wayland-protocols >= 1.37)
+    # Optional xdg-toplevel-icon-v1 (present in wayland-protocols >= 1.37): without it the library builds, but never
+    # sets a window icon. scripts/build_native_linux.sh (CI and the harness) requires it.
+    option(DCOMP_REQUIRE_XDG_TOPLEVEL_ICON "Fail unless wayland-protocols has xdg-toplevel-icon-v1 (>= 1.37)" OFF)
     set(HAS_XDG_TOPLEVEL_ICON 0)
     if(EXISTS "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml")
         add_wayland_protocol("staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
         set(HAS_XDG_TOPLEVEL_ICON 1)
+    elseif(DCOMP_REQUIRE_XDG_TOPLEVEL_ICON)
+        message(FATAL_ERROR "wayland-protocols ${WAYLAND_PROTOCOLS_VERSION} at ${WAYLAND_PROTOCOLS_DIR} has no xdg-toplevel-icon-v1: window icons need wayland-protocols >= 1.37")
     endif()
 
     add_library(wl_protocols STATIC ${WL_PROTOCOL_SOURCES})

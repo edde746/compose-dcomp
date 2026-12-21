@@ -270,7 +270,7 @@ wl_surface (xdg_toplevel + zxdg_decoration_v1 SSD + wp_fractional_scale_v1 + wp_
  └── wl_subsurface (CompositionPlaneLayer.Overlay  — wl_subsurface_place_above, desync, wp_viewport)
 ```
 
-- **Protocol coverage (`wayland-scanner` codegen in `native/CMakeLists.txt`):** `xdg-shell`, `viewporter`, `fractional-scale-v1`, `cursor-shape-v1` (+ `tablet-unstable-v2`), `xdg-decoration-unstable-v1`, and optional `xdg-toplevel-icon-v1`.
+- **Protocol coverage (`wayland-scanner` codegen in `native/CMakeLists.txt`):** `xdg-shell`, `viewporter`, `fractional-scale-v1`, `cursor-shape-v1` (+ `tablet-unstable-v2`), `xdg-decoration-unstable-v1`, and optional `xdg-toplevel-icon-v1` (`wayland-protocols` 1.37+; `scripts/build_native_linux.sh` requires it with `-DDCOMP_REQUIRE_XDG_TOPLEVEL_ICON=ON`).
 - **Event loop & cross-thread wakeup:** Race-free `wl_display_prepare_read()` + `poll(wl_fd, eventfd_wake_fd)` + `wl_display_read_events()`, delivering `wl_pointer` (including `axis_value120` high-res scrolling), `wl_keyboard` (`libxkbcommon` mapped to unified VK codes + UTF-32 + key repeat), `wl_touch`, and `wl_data_device` UTF-8/UTF-16 clipboard without spawning extra threads.
 - **VSync pacing & 0-redraw idle:** Animated frames arm a `wl_surface::frame` callback before `eglSwapBuffers` (`eglSwapInterval(0)`); static Compose UI sleeps in `poll()` with **0 Compose presents/sec** while desynchronized (`wl_subsurface_set_desync`) underlay planes animate independently at 60 fps.
 - **`wp_viewport` clipping hygiene:** Unclipped subsurfaces explicitly reset `wp_viewport_set_source(-1, -1, -1, -1)` so dynamic buffer resolution changes (e.g. video/synthetic underlay resize) always map the full buffer without stale cropping.

@@ -76,7 +76,7 @@ LaunchedEffect(darkShell, darkApps, state.dpiScale) {
 
 - The three-argument `setIconBgra(pixels, width, height)` sets both icons from one image (`WindowIconSize.Both`), as before. An untyped callable reference to it is now ambiguous; give it its type: `val setter: (ByteArray, Int, Int) -> Unit = state::setIconBgra`.
 - **Windows** sets the window's `ICON_SMALL` and `ICON_BIG` slots; the shell decides where each shows and scales it, so give each the size of its metric at the window's DPI.
-- **Linux:** `shellTheme` is the portal's colour scheme, as `systemTheme` is. A Wayland toplevel has one icon, set through `xdg_toplevel_icon_v1` where the compositor offers it (KDE Plasma does): `Small` leaves it alone, `Big` and `Both` replace it, and a non-square image is centred in a transparent square.
+- **Linux:** `shellTheme` is the portal's colour scheme, as `systemTheme` is. A Wayland toplevel has one icon, set through `xdg_toplevel_icon_v1` where the compositor offers it (KDE Plasma does) and the library was built with it (`wayland-protocols` 1.37 or later; `scripts/build_native_linux.sh` requires it): `Small` leaves it alone, `Big` and `Both` replace it, and a non-square image is centred in a transparent square.
 
 ## Benchmarks
 
@@ -116,7 +116,7 @@ pwsh -NoProfile -File scripts/build_native.ps1 -Config Release -Arch x64
 .\gradlew.bat :sample:run
 ```
 
-**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols`, `libxkbcommon`, `libdbus-1-dev` / runtime `libdbus-1.so.3`, EGL/GLES dev headers)*
+**Linux Wayland** *(JDK 25+, Clang/GCC, CMake 3.24+, Ninja, `wayland-protocols` 1.37+ (for window icons), `libxkbcommon`, `libdbus-1-dev` / runtime `libdbus-1.so.3`, EGL/GLES dev headers)*
 ```bash
 ./scripts/build_native_linux.sh
 ./gradlew :shims:test :host:test

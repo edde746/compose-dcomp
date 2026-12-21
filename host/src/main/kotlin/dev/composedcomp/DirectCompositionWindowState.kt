@@ -98,7 +98,7 @@ public class DirectCompositionWindowState(
     internal var onDarkTitleBarChanged: ((Boolean) -> Unit)? = null
     internal var onMinMaxSizeChanged: ((Int, Int, Int, Int) -> Unit)? = null
     internal var onSetIconBgra: ((ByteArray, Int, Int) -> Unit)? = null
-    internal var onCapturePlacement: (() -> WindowPlacementSnapshot)? = null
+    internal var onCapturePlacement: (() -> WindowPlacementSnapshot?)? = null
     internal var onRestorePlacement: ((WindowPlacementSnapshot) -> Unit)? = null
     internal var onRequestClose: (() -> Unit)? = null
     internal var onSetBoundsPx: ((Int, Int, Int, Int) -> Unit)? = null

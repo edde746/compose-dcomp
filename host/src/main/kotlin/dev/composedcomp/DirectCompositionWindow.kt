@@ -60,7 +60,9 @@ import dev.composedcomp.internal.UiWindowMutationQueue
 import dev.composedcomp.internal.Win32InputTranslator
 import dev.composedcomp.internal.Win32OutOfFrameExecutor
 import dev.composedcomp.internal.Win32UiDispatcher
+import dev.composedcomp.internal.HostTermination
 import dev.composedcomp.internal.WindowArchitectureComponents
+import dev.composedcomp.internal.WindowNativeGate
 import dev.composedcomp.internal.WindowLostException
 import dev.composedcomp.internal.pumpUiThreadUntil
 import java.util.concurrent.locks.LockSupport
@@ -83,9 +85,6 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
 
 private val activeHostWindowGate = AtomicBoolean(false)
 
@@ -415,7 +414,9 @@ private fun verifyZeroAwtShimsActive(dispatcher: Win32UiDispatcher) {
  * [DirectCompositionWindowState.close]. Failures while the window opens are thrown instead.
  *
  * On Windows, when the session ends (logoff, shutdown, restart: `WM_ENDSESSION`), the JVM is ended as for `SIGTERM`
- * (shutdown hooks, or the app's own `TERM` handler) while the UI thread keeps running its tasks, as AWT does.
+ * (shutdown hooks, or the app's own `TERM` handler) while the UI thread keeps running its tasks, as AWT does. The UI
+ * thread then never returns to the window: an app that handles `TERM` itself (`sun.misc.Signal.handle`) must end the
+ * JVM from it (`System.exit`, `Runtime.halt`); closing the window alone leaves the process waiting until Windows ends it.
  */
 public fun runDirectCompositionWindow(
     state: DirectCompositionWindowState = DirectCompositionWindowState(),
@@ -438,14 +439,11 @@ public fun runDirectCompositionWindow(
     var callbackArena: Arena? = null
     var loopArena: Arena? = null
 
-    val handleLock = ReentrantReadWriteLock()
-    val handleAlive = AtomicBoolean(false)
+    val gate = WindowNativeGate()
 
     val running = AtomicBoolean(true)
     val shouldClose = AtomicBoolean(false)
     val fatalError = AtomicReference<Throwable?>(null)
-    // A failure after the loop started: delivered as a Failure close request at the loop's top.
-    val pendingFailure = AtomicReference<Throwable?>(null)
     var loopStarted = false
     var closeReason: DirectCompositionCloseReason? = null
     var sessionEnding = false
@@ -517,13 +515,19 @@ public fun runDirectCompositionWindow(
     }
 
     fun safeWakeWindow() {
-        handleLock.read {
+        gate.ifLive(Unit) {
             val n = native
             val wh = winHandle
-            if (handleAlive.get() && n != null && wh != null) {
+            if (n != null && wh != null) {
                 n.wakeWindow(wh)
             }
         }
+    }
+
+    // Host failures once the loop runs, and the window's end: delivered as close requests (HostTermination).
+    val termination = HostTermination(gate, safeHandleException) {
+        safeWakeWindow()
+        LockSupport.unpark(uiThread)
     }
 
     try {
@@ -555,18 +559,10 @@ public fun runDirectCompositionWindow(
         dispatcher = uiDispatcher
 
         val safeClipboardGet: () -> String? = {
-            handleLock.read {
-                val cur = winHandle
-                if (handleAlive.get() && cur != null) loadedNative.clipboardGetText(cur) else null
-            }
+            gate.ifLive(null) { winHandle?.let { loadedNative.clipboardGetText(it) } }
         }
         val safeClipboardSet: (String) -> Unit = { text ->
-            handleLock.read {
-                val cur = winHandle
-                if (handleAlive.get() && cur != null) {
-                    loadedNative.clipboardSetText(cur, text)
-                }
-            }
+            gate.ifLive(Unit) { winHandle?.let { loadedNative.clipboardSetText(it, text) } }
         }
 
         // Set hooksInstalled BEFORE mutating any hook so even a failed attach restores prior hooks in finally.
@@ -598,37 +594,30 @@ public fun runDirectCompositionWindow(
                 })
             },
             isUnsafeNow = { inRenderFrame || inSyncResize || sceneDispatchDepth > 0 },
-            isClosed = { !running.get() || shouldClose.get() || !handleAlive.get() },
+            isClosed = { !running.get() || shouldClose.get() || !gate.isLive },
             onException = { t ->
-                if (fatalError.get() != null) {
-                    if (nativeCallbackDepth == 0) {
-                        throw t
-                    }
-                } else {
-                    safeHandleException(t)
+                when {
+                    // A failed window request while running (SetWindowPos, placement, visibility…) ends the window.
+                    loopStarted -> termination.fail(t)
+                    fatalError.get() != null -> if (nativeCallbackDepth == 0) throw t
+                    else -> safeHandleException(t)
                 }
             },
         )
         val visibilityCoordinator = WindowVisibilityCoordinator(
             queue = mutationQueue,
-            isClosed = { !running.get() || shouldClose.get() || !handleAlive.get() },
+            isClosed = { !running.get() || shouldClose.get() || !gate.isLive },
         )
 
         val isLinuxHost = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("linux")
         val imeController = NativeImeController(
             backend = object : NativeImeBackend {
                 override fun setImeState(state: NativeImeStateData) {
-                    val cur = winHandle
-                    if (handleAlive.get() && cur != null) {
-                        loadedNative.setImeState(cur, state)
-                    }
+                    gate.ifLive(Unit) { winHandle?.let { loadedNative.setImeState(it, state) } }
                 }
 
                 override fun resetIme(sessionId: Long) {
-                    val cur = winHandle
-                    if (handleAlive.get() && cur != null) {
-                        loadedNative.resetIme(cur, sessionId)
-                    }
+                    gate.ifLive(Unit) { winHandle?.let { loadedNative.resetIme(it, sessionId) } }
                 }
             },
             onCompositionDirty = {
@@ -645,10 +634,7 @@ public fun runDirectCompositionWindow(
             densityProvider = { currentDpiScale },
             doubleClickTimeoutProvider = { currentDoubleClickTimeoutMs },
             onSetCursorId = { cursorId ->
-                val cur = winHandle
-                if (handleAlive.get() && cur != null) {
-                    loadedNative.setCursor(cur, cursorId)
-                }
+                gate.ifLive(Unit) { winHandle?.let { loadedNative.setCursor(it, cursorId) } }
             },
         )
         hostPlatformContext = platformContext
@@ -744,7 +730,7 @@ public fun runDirectCompositionWindow(
             initialPlacement = initialNativePlacement,
         )
         winHandle = wh
-        handleAlive.set(true)
+        gate.open()
         if (config.appId.isNotBlank()) {
             loadedNative.setAppId(wh, config.appId)
         }
@@ -1048,7 +1034,7 @@ public fun runDirectCompositionWindow(
                     target = pendingResize
                 }
             } catch (t: Throwable) {
-                safeHandleException(t)
+                if (loopStarted) termination.fail(t) else safeHandleException(t)
             } finally {
                 inSyncResize = false
                 flushSafeDeferredWork()
@@ -1057,13 +1043,13 @@ public fun runDirectCompositionWindow(
 
         flushSafeDeferredWork = {
             if (!inFlushSafeWork && !inRenderFrame && !inSyncResize && sceneDispatchDepth == 0) {
-                if (shouldClose.get() || !handleAlive.get()) {
+                if (shouldClose.get() || !gate.isLive) {
                     pendingResize = null
                     mutationQueue.clear()
                 } else {
                     inFlushSafeWork = true
                     try {
-                        while (!shouldClose.get() && handleAlive.get() && !inRenderFrame && !inSyncResize && sceneDispatchDepth == 0) {
+                        while (!shouldClose.get() && gate.isLive && !inRenderFrame && !inSyncResize && sceneDispatchDepth == 0) {
                             val resize = pendingResize
                             if (resize != null) {
                                 pendingResize = null
@@ -1072,7 +1058,7 @@ public fun runDirectCompositionWindow(
                             }
                             if (!mutationQueue.flushIfSafe()) break
                         }
-                        if (shouldClose.get() || !handleAlive.get()) {
+                        if (shouldClose.get() || !gate.isLive) {
                             pendingResize = null
                             mutationQueue.clear()
                         }
@@ -1103,19 +1089,31 @@ public fun runDirectCompositionWindow(
             } catch (_: IllegalArgumentException) {
                 return // no TERM on this runtime: the session's end is the system's
             }
-            while (true) {
-                try {
+            try {
+                while (true) {
+                    uiDispatcher.clearWakeFlag()
                     loadedNative.pollEvents(wh, quitOut)
                     uiDispatcher.drainDueTasks(safeHandleException)
                     oofe.drain()
-                    if (!uiDispatcher.hasReadyWork()) {
-                        uiDispatcher.clearWakeFlag()
-                        loadedNative.waitEvents(wh, uiDispatcher.nextTimeoutMillis(maxWaitMs = 100L), waitForFrameLatency = false, frameReadyOut)
-                    }
-                } catch (t: Throwable) {
-                    safeHandleException(t)
-                    Thread.sleep(10)
+                    val waitNanos = uiDispatcher.nextWaitNanos()
+                    if (waitNanos == 0L) continue
+                    // -1: INFINITE, until a message (the dispatcher's wake posts one) or the next task's due time.
+                    val waitMs = if (waitNanos < 0L) -1 else ((waitNanos + 999_999L) / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong() - 1).toInt()
+                    loadedNative.waitEvents(wh, waitMs, waitForFrameLatency = false, frameReadyOut)
                 }
+            } catch (t: Throwable) {
+                // The window's messages broke: the UI thread's tasks run on without them until the JVM halts.
+                safeHandleException(t)
+                pumpUiThreadUntil(uiDispatcher, oofe, isDone = { false }, onException = safeHandleException)
+            }
+        }
+
+        fun commitBareVisuals() {
+            val res = loadedNative.commitVisuals(wh)
+            when (res) {
+                DcompAbi.OK -> notifyBareParentCommit(System.nanoTime())
+                DcompAbi.ERR_DEVICE_LOST -> handleDeviceLost()
+                else -> error("dcomp_window_commit_visuals failed: ${DcompAbi.resultName(res)}")
             }
         }
 
@@ -1128,7 +1126,9 @@ public fun runDirectCompositionWindow(
             try {
                 when (ev.type) {
                     DcompAbi.EVENT_CLOSE_REQUESTED -> {
-                        requestClose(DirectCompositionCloseReason.User)
+                        // Once the app closed the window, later requests (already queued) are moot; after a veto
+                        // (no close) each new request is delivered.
+                        if (!shouldClose.get()) requestClose(DirectCompositionCloseReason.User)
                     }
                     DcompAbi.EVENT_SESSION_ENDING -> {
                         endSession()
@@ -1313,15 +1313,14 @@ public fun runDirectCompositionWindow(
                             val needsModalFrame = dirtyCompose.get() ||
                                 composeScene.hasPendingMeasureOrLayout ||
                                 composeScene.hasPendingDraw
-                            if (needsModalFrame) {
-                                renderComposeFrame(syncInterval = 0)
-                            } else if (dirtyVisuals.getAndSet(false)) {
-                                val cRes = loadedNative.commitVisuals(wh)
-                                if (cRes == DcompAbi.ERR_DEVICE_LOST) {
-                                    handleDeviceLost()
-                                } else if (cRes == DcompAbi.OK) {
-                                    notifyBareParentCommit(System.nanoTime())
+                            try {
+                                if (needsModalFrame) {
+                                    renderComposeFrame(syncInterval = 0)
+                                } else if (dirtyVisuals.getAndSet(false)) {
+                                    commitBareVisuals()
                                 }
+                            } catch (t: Throwable) {
+                                termination.fail(t)
                             }
                         }
                     }
@@ -1368,16 +1367,20 @@ public fun runDirectCompositionWindow(
                 check(res == DcompAbi.OK) { "dcomp_window_set_icon_bgra failed: ${DcompAbi.resultName(res)}" }
             }
         }
+        var lastPlacement: WindowPlacementSnapshot? = null
         state.onCapturePlacement = {
             assertOnUiThread("capturePlacement")
-            val p = loadedNative.getPlacement(wh)
-            val m = when (p.mode) {
-                DcompAbi.PLACEMENT_MINIMIZED -> WindowPlacementMode.Minimized
-                DcompAbi.PLACEMENT_MAXIMIZED -> WindowPlacementMode.Maximized
-                DcompAbi.PLACEMENT_FULLSCREEN -> WindowPlacementMode.Fullscreen
-                else -> WindowPlacementMode.Normal
-            }
-            WindowPlacementSnapshot(p.x, p.y, p.width, p.height, m)
+            // Once the window is lost, the placement it last had (else the state's own fallback).
+            gate.ifLive(null) {
+                val p = loadedNative.getPlacement(wh)
+                val m = when (p.mode) {
+                    DcompAbi.PLACEMENT_MINIMIZED -> WindowPlacementMode.Minimized
+                    DcompAbi.PLACEMENT_MAXIMIZED -> WindowPlacementMode.Maximized
+                    DcompAbi.PLACEMENT_FULLSCREEN -> WindowPlacementMode.Fullscreen
+                    else -> WindowPlacementMode.Normal
+                }
+                WindowPlacementSnapshot(p.x, p.y, p.width, p.height, m).also { lastPlacement = it }
+            } ?: lastPlacement
         }
         state.onRestorePlacement = { snap ->
             runWindowMutationSafe(deferIfInFrame = true) {
@@ -1400,9 +1403,7 @@ public fun runDirectCompositionWindow(
         fun failWindow(throwable: Throwable) {
             if (loopStarted) {
                 // A failure while running is the app's to end (a Failure close request), not an exception out of run.
-                pendingFailure.compareAndSet(null, throwable)
-                LockSupport.unpark(uiThread)
-                safeWakeWindow()
+                termination.fail(throwable)
                 return
             }
             fatalError.compareAndSet(null, throwable)
@@ -1508,11 +1509,12 @@ public fun runDirectCompositionWindow(
 
             override fun createPlane(layer: CompositionPlaneLayer, zOrder: Int): CompositionPlane {
                 assertOnUiThread("createPlane")
-                check(handleAlive.get()) { "Window is closed" }
+                check(gate.isLive) { "Window is closed" }
                 val nativeLayer = if (layer == CompositionPlaneLayer.Overlay) DcompAbi.PLANE_OVERLAY else DcompAbi.PLANE_UNDERLAY
                 val planeHandle = loadedNative.createPlane(wh, nativeLayer, zOrder)
                 val plane = NativeCompositionPlane(
                     native = loadedNative,
+                    gate = gate,
                     handle = planeHandle,
                     layer = layer,
                     assertUiThread = { assertOnUiThread("CompositionPlane") },
@@ -1526,9 +1528,9 @@ public fun runDirectCompositionWindow(
 
             override fun createSyntheticUnderlay(widthPx: Int, heightPx: Int): SyntheticUnderlaySurface {
                 assertOnUiThread("createSyntheticUnderlay")
-                check(handleAlive.get()) { "Window is closed" }
+                check(gate.isLive) { "Window is closed" }
                 val synthHandle = loadedNative.synthCreate(wh, widthPx, heightPx)
-                val synth = SyntheticUnderlaySurface(loadedNative, synthHandle) { closedSynth ->
+                val synth = SyntheticUnderlaySurface(loadedNative, gate, synthHandle) { closedSynth ->
                     trackedSynths.remove(closedSynth)
                 }
                 trackedSynths.add(synth)
@@ -1536,7 +1538,7 @@ public fun runDirectCompositionWindow(
             }
 
             override fun recreateGraphics(preferWarp: Boolean) {
-                recoverGraphics(preferWarp)
+                gate.ifLive(Unit) { recoverGraphics(preferWarp) }
             }
 
             override fun addGraphicsLifecycleListener(
@@ -1562,10 +1564,8 @@ public fun runDirectCompositionWindow(
                 safeClipboardSet(text)
             }
 
-            override fun getClientRectScreenPx(): IntArray = handleLock.read {
-                check(handleAlive.get()) { "Window is closed" }
-                loadedNative.getClientRectScreen(wh)
-            }
+            override fun getClientRectScreenPx(): IntArray =
+                gate.ifLive(null) { loadedNative.getClientRectScreen(wh) } ?: error("Window is closed")
 
             override fun runOnUiThread(block: () -> Unit) {
                 runOnUiThreadSafe(block)
@@ -1579,7 +1579,7 @@ public fun runDirectCompositionWindow(
                     } finally {
                         sceneDispatchDepth--
                     }
-                    if (!shouldClose.get() && handleAlive.get()) {
+                    if (!shouldClose.get() && gate.isLive) {
                         loadedNative.beginMove(wh)
                     }
                 }
@@ -1603,7 +1603,7 @@ public fun runDirectCompositionWindow(
                     } finally {
                         sceneDispatchDepth--
                     }
-                    if (!shouldClose.get() && handleAlive.get()) {
+                    if (!shouldClose.get() && gate.isLive) {
                         loadedNative.beginResize(wh, nativeEdge)
                     }
                 }
@@ -1617,7 +1617,7 @@ public fun runDirectCompositionWindow(
                     } finally {
                         sceneDispatchDepth--
                     }
-                    if (!shouldClose.get() && handleAlive.get()) {
+                    if (!shouldClose.get() && gate.isLive) {
                         loadedNative.showWindowMenu(wh, xPx, yPx)
                     }
                 }
@@ -1625,7 +1625,7 @@ public fun runDirectCompositionWindow(
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 assertOnUiThread("sendKeyEvent")
-                if (!handleAlive.get()) return false
+                if (!gate.isLive) return false
                 platformContext.inputModeManager.requestInputMode(InputMode.Keyboard)
                 sceneDispatchDepth++
                 val consumed = try {
@@ -1653,29 +1653,25 @@ public fun runDirectCompositionWindow(
 
             @UnsafeNativeHandleApi
             override val hwnd: Long
-                get() = handleLock.read { if (handleAlive.get()) loadedNative.getHwnd(wh) else 0L }
+                get() = gate.ifLive(0L) { loadedNative.getHwnd(wh) }
 
             @UnsafeNativeHandleApi
             override val nativeDisplayHandle: Long
-                get() = handleLock.read { if (handleAlive.get()) host.nativeDisplayPtr else 0L }
+                get() = gate.ifLive(0L) { host.nativeDisplayPtr }
 
             @UnsafeNativeHandleApi
             override val nativeSurfaceHandle: Long
-                get() = handleLock.read {
-                    if (handleAlive.get()) {
-                        if (host.nativeSurfacePtr != 0L) host.nativeSurfacePtr else loadedNative.getHwnd(wh)
-                    } else {
-                        0L
-                    }
+                get() = gate.ifLive(0L) {
+                    if (host.nativeSurfacePtr != 0L) host.nativeSurfacePtr else loadedNative.getHwnd(wh)
                 }
 
             @UnsafeNativeHandleApi
             override val d3d12DeviceHandle: Long
-                get() = handleLock.read { if (handleAlive.get()) host.d3d12DevicePtr else 0L }
+                get() = gate.ifLive(0L) { host.d3d12DevicePtr }
 
             @UnsafeNativeHandleApi
             override val d3d12CommandQueueHandle: Long
-                get() = handleLock.read { if (handleAlive.get()) host.d3d12CommandQueuePtr else 0L }
+                get() = gate.ifLive(0L) { host.d3d12CommandQueuePtr }
         }
 
         loadedNative.setCallbacks(
@@ -1740,15 +1736,11 @@ public fun runDirectCompositionWindow(
         // Main native frame loop (Win32 + DirectComposition / Linux Wayland + EGL)
         var drainedBeforeFrame = false
         loopStarted = true
-        var endReason: DirectCompositionCloseReason? = null
+        var lost = false
         try {
-        while (running.get() && !shouldClose.get()) {
-            pendingFailure.get()?.let {
-                endReason = DirectCompositionCloseReason.Failure(it)
-                break
-            }
+        while (running.get() && !shouldClose.get() && !termination.hasFailed) {
             val quit = loadedNative.pollEvents(wh, quitOut)
-            if (quit || shouldClose.get()) break
+            if (quit || shouldClose.get() || termination.hasFailed) break
 
             // Apply any deferred resize or queued window mutations before draining general UI tasks
             flushSafeDeferredWork()
@@ -1756,7 +1748,7 @@ public fun runDirectCompositionWindow(
             uiDispatcher.drainDueTasks(safeHandleException)
             oofe.drain()
             flushSafeDeferredWork()
-            if (shouldClose.get()) break
+            if (shouldClose.get() || termination.hasFailed) break
 
             val needsComposeFrame = dirtyCompose.get() ||
                 composeScene.hasPendingMeasureOrLayout ||
@@ -1798,18 +1790,13 @@ public fun runDirectCompositionWindow(
             } else if (canPresentNow && dirtyVisuals.getAndSet(false)) {
                 drainedBeforeFrame = false
                 frameWaitStartNanos = 0L
-                val cRes = loadedNative.commitVisuals(wh)
-                if (cRes == DcompAbi.ERR_DEVICE_LOST) {
-                    handleDeviceLost()
-                } else if (cRes == DcompAbi.OK) {
-                    notifyBareParentCommit(System.nanoTime())
-                }
+                commitBareVisuals()
             } else {
                 drainedBeforeFrame = false
                 frameWaitStartNanos = 0L
                 // Double-check readiness after clearing wake flag so no background wakeup can be lost before sleeping
                 uiDispatcher.clearWakeFlag()
-                if (shouldClose.get() || uiDispatcher.hasReadyWork() ||
+                if (shouldClose.get() || termination.hasFailed || uiDispatcher.hasReadyWork() ||
                     mutationQueue.hasPending() || pendingResize != null ||
                     (canPresentNow && (dirtyVisuals.get() || dirtyCompose.get() || composeScene.hasPendingMeasureOrLayout || composeScene.hasPendingDraw))
                 ) {
@@ -1820,25 +1807,28 @@ public fun runDirectCompositionWindow(
             }
         }
         } catch (_: WindowLostException) {
-            endReason = DirectCompositionCloseReason.WindowLost
+            lost = true
         } catch (e: Exception) {
-            safeHandleException(e)
-            endReason = DirectCompositionCloseReason.Failure(e)
+            termination.fail(e)
         }
-        val ended = endReason
-        if (ended != null && !shouldClose.get()) {
-            // The window can't be drawn or changed any more: its requests become no-ops (teardown still destroys it),
-            // and the UI thread runs on without it until the app closes the window.
-            handleLock.write { handleAlive.set(false) }
-            pendingResize = null
-            mutationQueue.clear()
-            scenePointers.cancel(composeScene)
-            requestClose(ended)
-            pumpUiThreadUntil(uiDispatcher, oofe, isDone = { shouldClose.get() }, onException = safeHandleException)
-        }
+        // The window can't be drawn or changed any more (its requests become no-ops; teardown still destroys it):
+        // the app hears why, and its UI thread runs on without the window until it closes it.
+        termination.end(
+            lost = lost,
+            cancelInput = {
+                pendingResize = null
+                mutationQueue.clear()
+                scenePointers.cancel(composeScene)
+            },
+            deliver = ::requestClose,
+            isClosed = { shouldClose.get() },
+            pump = { pumpUiThreadUntil(uiDispatcher, oofe, isDone = { shouldClose.get() }, onException = safeHandleException) },
+        )
         fatalError.get()?.let { throw it }
     } finally {
         running.set(false)
+        // No native work for the window from here on (waiting for what's running); only releasing resources.
+        gate.close()
         pendingResize = null
         state.clearNativeHooks()
 
@@ -1881,15 +1871,12 @@ public fun runDirectCompositionWindow(
         // 4. Release Skiko Surfaces + Targets + DirectContext BEFORE native D3D12 device teardown.
         try { skikoHost?.close() } catch (_: Throwable) {}
 
-        // 5. Synchronize with any in-flight cross-thread wakeWindow() before destroying DcompWindow*.
-        handleLock.write {
-            handleAlive.set(false)
-            winHandle?.let { wh ->
-                if (loadedNative != null) {
-                    try { loadedNative.destroyWindow(wh) } catch (_: Throwable) {}
-                }
-                winHandle = null
+        // 5. Destroy the window (the gate closed above: no wake or other native call for it is in flight).
+        winHandle?.let { wh ->
+            if (loadedNative != null) {
+                try { loadedNative.destroyWindow(wh) } catch (_: Throwable) {}
             }
+            winHandle = null
         }
         try { callbackArena?.close() } catch (_: Throwable) {}
         try { loopArena?.close() } catch (_: Throwable) {}

@@ -72,6 +72,42 @@ internal class Win32UiDispatcher(
 
     fun isOnUiThread(): Boolean = Thread.currentThread().threadId() == uiThreadId
 
+    /**
+     * Runs [block] on the UI thread and returns its result, blocking the calling thread (directly when already on it).
+     * [orElse] when the UI thread is gone before running it (the dispatcher shut down): a caller never waits on a
+     * window that's ending. The caller holds no lock the UI thread may need while it waits.
+     */
+    fun <T> callOnUiThread(orElse: T, block: () -> T): T {
+        if (isOnUiThread()) return block()
+        val result = java.util.concurrent.CompletableFuture<T>()
+        // With a Job, a rejected task (shut down) runs off the UI thread instead of being dropped: answered orElse.
+        dispatch(Job(), Runnable {
+            if (!isOnUiThread()) {
+                result.complete(orElse)
+            } else {
+                try {
+                    result.complete(block())
+                } catch (t: Throwable) {
+                    result.completeExceptionally(t)
+                }
+            }
+        })
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return result.get()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    throw e.cause ?: e
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
     private fun rejectTask(context: CoroutineContext, block: Runnable, cause: CancellationException) {
         // Coroutines always carry a Job in their context: cancel and hand off to Dispatchers.Default so
         // waiting callers receive CancellationException instead of hanging forever. Plain UI-thread

@@ -3,21 +3,24 @@ package dev.composedcomp.internal
 import dev.composedcomp.DirectCompositionCloseReason
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class HostTerminationTest {
 
     private class Window {
-        val gate = WindowNativeGate().apply { open() }
+        var live = true
         val reported = mutableListOf<Throwable>()
         val delivered = mutableListOf<DirectCompositionCloseReason>()
         var closed = false
         var pumped = 0
         var wakes = 0
         var onReport: (Throwable) -> Unit = {}
-        val termination = HostTermination(gate, { reported += it; onReport(it) }) { wakes++ }
+        val termination = HostTermination(
+            onException = { reported += it; onReport(it) },
+            stopNativeWork = { live = false },
+            wake = { wakes++ },
+        )
 
         fun end(lost: Boolean = false, cancelInput: () -> Unit = {}) = termination.end(
             lost = lost,
@@ -54,11 +57,11 @@ class HostTerminationTest {
         val w = Window()
         val first = IllegalStateException("SetWindowPos")
         val second = IllegalStateException("commit")
-        // Failing from inside native work (the gate held) doesn't block, and the next native work is skipped.
-        w.gate.ifLive(Unit) { w.termination.fail(first) }
-        assertFalse(w.gate.isLive)
-        assertEquals(null, w.gate.ifLive(null) { "ran" })
+        val liveWhenReported = mutableListOf<Boolean>()
+        w.onReport = { liveWhenReported += w.live }
         w.termination.fail(first)
+        assertEquals(listOf(false), liveWhenReported, "native work stops before the failure is reported")
+        w.termination.fail(first) // the same failure again (rethrown to the loop)
         w.termination.fail(second)
         assertEquals(listOf<Throwable>(first, second), w.reported)
         assertTrue(w.wakes >= 1, "the loop is woken out of its native wait")
@@ -71,6 +74,6 @@ class HostTerminationTest {
         val w = Window()
         assertNull(w.end())
         assertTrue(w.delivered.isEmpty())
-        assertTrue(w.gate.isLive, "a normal close's teardown closes the gate itself")
+        assertTrue(w.live, "a normal close's teardown stops native work itself")
     }
 }

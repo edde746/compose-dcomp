@@ -15,7 +15,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
-import dev.composedcomp.internal.WindowNativeGate
+import dev.composedcomp.internal.Win32UiDispatcher
 import java.lang.foreign.MemorySegment
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -67,9 +67,11 @@ public interface CompositionPlane : AutoCloseable {
 
 internal class NativeCompositionPlane(
     private val native: DcompNative,
-    private val gate: WindowNativeGate,
     private val handle: MemorySegment,
     override val layer: CompositionPlaneLayer,
+    /** The UI thread's window liveness: native requests for a lost or failed window are skipped. */
+    private val isLive: () -> Boolean,
+    private val ui: Win32UiDispatcher,
     private val assertUiThread: () -> Unit,
     private val onVisualDirty: () -> Unit,
     private val onClosed: (NativeCompositionPlane) -> Unit,
@@ -85,8 +87,8 @@ internal class NativeCompositionPlane(
         set(value) {
             if (closed.get()) return
             assertUiThread()
-            if (visibleFlag == value) return
-            val res = gate.ifLive(DcompAbi.ERR_NOT_FOUND) { native.setPlaneVisible(handle, value) }
+            if (visibleFlag == value || !isLive()) return
+            val res = native.setPlaneVisible(handle, value)
             if (res == DcompAbi.OK) {
                 visibleFlag = value
                 onVisualDirty()
@@ -97,8 +99,8 @@ internal class NativeCompositionPlane(
         if (closed.get()) return
         assertUiThread()
         if (boundsPx == lastBounds && clipPx == lastClip) return
-        val res = gate.ifLive(DcompAbi.ERR_NOT_FOUND) {
-            native.setPlaneBounds(
+        if (!isLive()) return
+        val res = native.setPlaneBounds(
             plane = handle,
             x = boundsPx.left,
             y = boundsPx.top,
@@ -108,8 +110,7 @@ internal class NativeCompositionPlane(
             clipTop = clipPx.top,
             clipRight = clipPx.right,
             clipBottom = clipPx.bottom,
-            )
-        }
+        )
         if (res == DcompAbi.OK) {
             lastBounds = boundsPx
             lastClip = clipPx
@@ -124,13 +125,15 @@ internal class NativeCompositionPlane(
 
     @UnsafeNativeHandleApi
     override val nativeVisualHandle: Long
-        get() = if (closed.get()) 0L else gate.ifLive(0L) { native.getPlaneNativeVisual(handle) }
+        // Read on the UI thread, which owns the plane's lifetime (it's destroyed there).
+        get() = ui.callOnUiThread(0L) { if (closed.get() || !isLive()) 0L else native.getPlaneNativeVisual(handle) }
 
     @UnsafeNativeHandleApi
     override fun attachDxgiSwapChain(swapChainPtr: Long) {
         if (closed.get()) return
         assertUiThread()
-        val res = gate.ifLive(null) { native.setPlaneSwapchain(handle, swapChainPtr) } ?: return
+        if (!isLive()) return
+        val res = native.setPlaneSwapchain(handle, swapChainPtr)
         check(res == DcompAbi.OK) { "dcomp_plane_set_content_swapchain failed: ${DcompAbi.resultName(res)}" }
         onVisualDirty()
     }
@@ -139,7 +142,8 @@ internal class NativeCompositionPlane(
     override fun attachCompositionVisual(visualPtr: Long) {
         if (closed.get()) return
         assertUiThread()
-        val res = gate.ifLive(null) { native.setPlaneVisual(handle, visualPtr) } ?: return
+        if (!isLive()) return
+        val res = native.setPlaneVisual(handle, visualPtr)
         check(res == DcompAbi.OK) { "dcomp_plane_set_content_visual failed: ${DcompAbi.resultName(res)}" }
         onVisualDirty()
     }
@@ -148,7 +152,7 @@ internal class NativeCompositionPlane(
         assertUiThread()
         if (!closed.compareAndSet(false, true)) return
         onClosed(this)
-        gate.release { native.destroyPlane(handle) }
+        native.destroyPlane(handle)
         onVisualDirty()
     }
 }

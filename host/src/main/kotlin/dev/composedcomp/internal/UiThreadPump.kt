@@ -18,9 +18,11 @@ internal fun pumpUiThreadUntil(
     var interrupted = false
     try {
         while (!isDone()) {
-            dispatcher.clearWakeFlag()
             dispatcher.drainDueTasks(onException)
             outOfFrame.drain()
+            // Cleared after the tasks ran (one may have used up the thread's unpark permit, say waiting on a latch)
+            // and before the checks below: a post from here on wakes the park, one before it is seen by them.
+            dispatcher.clearWakeFlag()
             if (isDone()) break
             val waitNanos = dispatcher.nextWaitNanos()
             if (waitNanos == 0L) continue

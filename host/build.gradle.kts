@@ -47,6 +47,10 @@ dependencies {
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     // Keep the published POM OS-independent; consumers supply their platform's skiko-awt-runtime-<os>-<arch>.
     api("org.jetbrains.skiko:skiko-awt:0.156.1")
+    // Already ui-desktop runtime dependencies (same versions); compiled against for the
+    // per-window architecture owner and Escape back navigation.
+    implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.0")
+    implementation("org.jetbrains.androidx.navigationevent:navigationevent-compose:1.1.0")
 
     testImplementation(kotlin("test"))
     testImplementation(skikoRuntimeArtifact)

@@ -91,6 +91,29 @@ class UiThreadPumpTest {
     }
 
     @Test
+    fun `a task that uses up the thread's unpark permit doesn't leave the next post unable to wake it`() {
+        LostWindowThread().use { ui ->
+            ui.awaitState(Thread.State.WAITING)
+            val inTask = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            ui.post {
+                inTask.countDown()
+                release.await() // parks: the wake below unparks this wait, not the pump's
+            }
+            inTask.await(1, TimeUnit.SECONDS)
+            ui.awaitState(Thread.State.WAITING)
+            // Sets the wake flag (and unparks the task's wait); cancelled before the pump looks at it again.
+            val timer = ui.dispatcher.invokeOnTimeout(60_000, Runnable {}, EmptyCoroutineContext)
+            timer.dispose()
+            release.countDown()
+            ui.awaitState(Thread.State.WAITING) // the pump, idle again
+            val ran = CompletableFuture<Unit>()
+            ui.post { ran.complete(Unit) }
+            ran.get(1, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun `an interrupt doesn't make the UI thread spin and is kept for it`() {
         val ui = LostWindowThread()
         ui.awaitState(Thread.State.WAITING)

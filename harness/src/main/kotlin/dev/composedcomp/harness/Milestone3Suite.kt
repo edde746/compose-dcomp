@@ -805,12 +805,13 @@ private fun runM3WarpSoftwareFallback() {
 
     // A synthetic underlay presenting on WARP before its window shows: DWM may take none of those frames until the window
     // shows (it did take them while another app kept presenting, Edge on the test VM), so a producer that waited for one
-    // hung the window's thread before the window ever showed. A hang is this child's timeout.
+    // hung the window's thread before the window ever showed, and a queue waiting for DWM may never run. On WARP the
+    // underlay now holds its frames until the window is visible. A hang is this child's timeout.
     val preValues = runWarpPreShowChild("m3-warp-preshow", WARP_PRESHOW_MARK, "the pre-show WARP underlay child")
     val preLine = preValues.getValue("line")
     check(preValues["visibleAtFrames"] == "false") { "M3-4 failed: the pre-show child's frames weren't before the window showed: $preLine" }
     val preShowPresents = preValues["preShowPresents"]?.toLongOrNull() ?: -1L
-    check(preShowPresents in 1L..WARP_PRESHOW_FRAMES.toLong()) { "M3-4 failed: no frame presented before the window showed: $preLine" }
+    check(preShowPresents == 0L) { "M3-4 failed: the WARP underlay presented before its window showed: $preLine" }
     check(preValues["visibleAfterShow"] == "true") { "M3-4 failed: the pre-show child's window never showed: $preLine" }
     check(preValues["sizeAfterShow"] == "400x300") {
         "M3-4 failed: the resize made before the window showed wasn't applied once it showed, with no further frame: $preLine"
@@ -820,14 +821,16 @@ private fun runM3WarpSoftwareFallback() {
     }
     check(preValues["released"] == "true") { "M3-4 failed: the closed underlay didn't release its swap chain once its window was gone: $preLine" }
 
-    // The same frames, then the window closes before it ever shows: closing the underlay (on the window's thread) can't
-    // wait for its queue, which waits for a window that won't show. On win11-dev that queue never runs, even once the
-    // window is gone, so the underlay keeps its objects (released=false) rather than free what the queue still uses.
-    val closeValues = runWarpPreShowChild("m3-warp-preshow-close", WARP_PRESHOW_CLOSE_MARK, "the WARP underlay closed before its window showed")
+    // The same frames into many underlays, then the window closes before it ever shows: closing them (on the window's
+    // thread) mustn't wait for their queues, and none may keep its objects once the window is gone (a queue that waited
+    // for DWM there never ran, so each kept a thread, queue and swap chain for the life of the process).
+    val closeValues = runWarpPreShowChild("m3-warp-preshow-close", WARP_PRESHOW_CLOSE_MARK, "WARP underlays closed before their window showed")
     val closeLine = closeValues.getValue("line")
     check(closeValues["visibleAtClose"] == "false") { "M3-4 failed: the closing child's window showed: $closeLine" }
-    check((closeValues["presents"]?.toLongOrNull() ?: -1L) >= 1L) { "M3-4 failed: the closing child presented nothing: $closeLine" }
-    check((closeValues["closeMs"]?.toLongOrNull() ?: -1L) in 0L..1000L) { "M3-4 failed: closing the underlay waited for its queue: $closeLine" }
+    check((closeValues["closeMs"]?.toLongOrNull() ?: -1L) in 0L..1000L) { "M3-4 failed: closing the underlays waited for their queues: $closeLine" }
+    check(closeValues["released"] == "$WARP_PRESHOW_CLOSE_UNDERLAYS/$WARP_PRESHOW_CLOSE_UNDERLAYS") {
+        "M3-4 failed: underlays closed before their window showed kept their objects: $closeLine"
+    }
 
     val sub = runSampleSubprocess(
         extraJvmArgs = listOf("-Xlog:class+load"),
@@ -953,6 +956,7 @@ private fun runM3WarpSoftwareFallback() {
 
 private const val WARP_PRESHOW_MARK = "WARP_PRESHOW"
 private const val WARP_PRESHOW_CLOSE_MARK = "WARP_PRESHOW_CLOSE"
+private const val WARP_PRESHOW_CLOSE_UNDERLAYS = 12
 private const val WARP_PRESHOW_FRAMES = 8
 
 /**
@@ -1069,43 +1073,47 @@ internal fun runM3WarpPreShowProbe() {
 
 /**
  * `m3-warp-preshow-close`, M3-4's child: on WARP, the window's first composition renders [WARP_PRESHOW_FRAMES] frames
- * into an attached synthetic underlay, then closes the window, which never shows; the underlay is closed (on the
- * window's thread) while still attached. Prints whether the window was visible at the close, the frames presented, how
- * long the close took, and whether the underlay released its swap chain (5 s at most) once the window was gone.
+ * into each of [WARP_PRESHOW_CLOSE_UNDERLAYS] attached synthetic underlays, then closes the window, which never shows;
+ * the underlays are closed (on the window's thread) while still attached. Prints whether the window was visible at the
+ * close, the frames presented, how long the closes took, and how many underlays released their swap chain (5 s at
+ * most) once the window was gone.
  */
 @OptIn(UnsafeNativeHandleApi::class)
 internal fun runM3WarpPreShowCloseProbe() {
     val visibleAtClose = AtomicReference<Boolean?>(null)
-    val presents = AtomicLong(-1L)
+    val presents = AtomicLong(0L)
     val closeMs = AtomicLong(-1L)
-    val swapChain = AtomicLong(0L)
-    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 WARP underlay closed before show")
+    val swapChains = CopyOnWriteArrayList<Long>()
+    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp M3 WARP underlays closed before show")
     val res = runDirectCompositionWindow(
         state = state,
         config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320, preferWarp = true, vsync = true),
         onCloseRequest = { state.close() },
     ) {
         DisposableEffect(Unit) {
-            val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
-            val synth = createSyntheticUnderlay(320, 240)
-            swapChain.set(synth.swapChainHandle.also { Win32TestBridge.comAddRef(it) })
-            renderBeforeShow(plane, synth)
-            presents.set(synth.presentCount)
+            val underlays = List(WARP_PRESHOW_CLOSE_UNDERLAYS) {
+                val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = it)
+                val synth = createSyntheticUnderlay(320, 240)
+                swapChains += synth.swapChainHandle.also { sc -> Win32TestBridge.comAddRef(sc) }
+                renderBeforeShow(plane, synth)
+                presents.addAndGet(synth.presentCount)
+                plane to synth
+            }
             windowState.close()
             onDispose {
                 visibleAtClose.set(Win32TestBridge.isWindowVisible(hwnd))
                 val start = System.nanoTime()
-                synth.close()
+                for ((_, synth) in underlays) synth.close()
                 closeMs.set((System.nanoTime() - start) / 1_000_000L)
-                plane.close()
+                for ((plane, _) in underlays) plane.close()
             }
         }
         Box(modifier = Modifier.fillMaxSize())
     }
-    val others = releaseAndCountOthers(swapChain.get(), 5000L)
+    val released = swapChains.count { releaseAndCountOthers(it, 5000L) == 0 }
     println(
         "$WARP_PRESHOW_CLOSE_MARK visibleAtClose=${visibleAtClose.get()} presents=${presents.get()} closeMs=${closeMs.get()} " +
-            "released=${others == 0} isWarp=${res.isWarpAdapter}"
+            "released=$released/${swapChains.size} isWarp=${res.isWarpAdapter}"
     )
 }
 

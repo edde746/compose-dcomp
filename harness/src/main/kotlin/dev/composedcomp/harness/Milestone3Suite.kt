@@ -832,6 +832,22 @@ private fun runM3WarpSoftwareFallback() {
         "M3-4 failed: underlays closed before their window showed kept their objects: $closeLine"
     }
 
+    // The window's first show minimized: it's visible (WS_VISIBLE) but DWM takes no buffer, so the underlays present
+    // nothing until it's restored; closed still minimized, they release everything. Restored, each presents its latest
+    // frame with no further call; hidden again, nothing.
+    for (restore in listOf(false, true)) {
+        val child = if (restore) "m3-warp-minimized-restore" else "m3-warp-minimized-close"
+        val v = runWarpPreShowChild(child, WARP_MINIMIZED_MARK, "WARP underlays in a window first shown minimized ($child)")
+        val line = v.getValue("line")
+        check(v["iconicAtShow"] == "true") { "M3-4 failed: $child's window didn't show minimized: $line" }
+        check(v["presentsWhileMinimized"] == "0") { "M3-4 failed: $child's underlays presented while minimized: $line" }
+        check(v["released"] == "$WARP_MINIMIZED_UNDERLAYS/$WARP_MINIMIZED_UNDERLAYS") { "M3-4 failed: $child's underlays kept their objects: $line" }
+        if (restore) {
+            check(v["presentedAfterRestore"] == "$WARP_MINIMIZED_UNDERLAYS") { "M3-4 failed: not every underlay presented its pending frame once restored: $line" }
+            check(v["presentsWhileHidden"] == "0") { "M3-4 failed: the underlays presented while the window was hidden: $line" }
+        }
+    }
+
     val sub = runSampleSubprocess(
         extraJvmArgs = listOf("-Xlog:class+load"),
         appArgs = listOf("--prefer-warp", "--debug-layer", "--auto-exit-frames", "20"),
@@ -957,6 +973,8 @@ private fun runM3WarpSoftwareFallback() {
 private const val WARP_PRESHOW_MARK = "WARP_PRESHOW"
 private const val WARP_PRESHOW_CLOSE_MARK = "WARP_PRESHOW_CLOSE"
 private const val WARP_PRESHOW_CLOSE_UNDERLAYS = 12
+private const val WARP_MINIMIZED_MARK = "WARP_MINIMIZED"
+private const val WARP_MINIMIZED_UNDERLAYS = 4
 private const val WARP_PRESHOW_FRAMES = 8
 
 /**
@@ -1113,6 +1131,80 @@ internal fun runM3WarpPreShowCloseProbe() {
     val released = swapChains.count { releaseAndCountOthers(it, 5000L) == 0 }
     println(
         "$WARP_PRESHOW_CLOSE_MARK visibleAtClose=${visibleAtClose.get()} presents=${presents.get()} closeMs=${closeMs.get()} " +
+            "released=$released/${swapChains.size} isWarp=${res.isWarpAdapter}"
+    )
+}
+
+/**
+ * `m3-warp-minimized-close` / `m3-warp-minimized-restore`, M3-4's children: on WARP, a window whose first show is
+ * minimized. Its first composition renders [WARP_PRESHOW_FRAMES] frames into each of [WARP_MINIMIZED_UNDERLAYS] attached
+ * underlays; once it shows (minimized) and 500 ms more, counts their presents. Restoring: restores it and waits (5 s at
+ * most) for each underlay to present with no further call, then hides it, renders a frame into each, and counts the
+ * presents over 500 ms. Then closes the window (the underlays first) and counts the swap chains released (5 s at most).
+ */
+@OptIn(UnsafeNativeHandleApi::class)
+internal fun runM3WarpMinimizedProbe(restore: Boolean) {
+    val iconicAtShow = AtomicReference<Boolean?>(null)
+    val presentsWhileMinimized = AtomicLong(-1L)
+    val presentedAfterRestore = AtomicInteger(-1)
+    val presentsWhileHidden = AtomicLong(-1L)
+    val swapChains = CopyOnWriteArrayList<Long>()
+    val synths = CopyOnWriteArrayList<SyntheticUnderlaySurface>()
+    val state = DirectCompositionWindowState(
+        initialTitle = "compose-dcomp M3 WARP underlays, first shown minimized",
+        initialPlacementMode = WindowPlacementMode.Minimized,
+    )
+    val res = runDirectCompositionWindow(
+        state = state,
+        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320, preferWarp = true, vsync = true),
+        onCloseRequest = { state.close() },
+    ) {
+        DisposableEffect(Unit) {
+            val planes = List(WARP_MINIMIZED_UNDERLAYS) {
+                val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = it)
+                val synth = createSyntheticUnderlay(320, 240)
+                swapChains += synth.swapChainHandle.also { sc -> Win32TestBridge.comAddRef(sc) }
+                renderBeforeShow(plane, synth)
+                synths += synth
+                plane
+            }
+            onDispose {
+                for (synth in synths) synth.close()
+                for (plane in planes) plane.close()
+            }
+        }
+        LaunchedEffect(Unit) {
+            try {
+                val presents = { synths.sumOf { it.presentCount } }
+                val shownBy = System.nanoTime() + 5_000_000_000L
+                while (!Win32TestBridge.isWindowVisible(hwnd) && System.nanoTime() < shownBy) delay(16L)
+                iconicAtShow.set(Win32TestBridge.isIconic(hwnd))
+                delay(500L)
+                presentsWhileMinimized.set(presents())
+                if (restore) {
+                    windowState.placementMode = WindowPlacementMode.Normal
+                    val presentedBy = System.nanoTime() + 5_000_000_000L
+                    while (synths.any { it.presentCount == 0L } && System.nanoTime() < presentedBy) delay(16L)
+                    presentedAfterRestore.set(synths.count { it.presentCount > 0L })
+                    windowState.isVisible = false
+                    val hiddenBy = System.nanoTime() + 5_000_000_000L
+                    while (Win32TestBridge.isWindowVisible(hwnd) && System.nanoTime() < hiddenBy) delay(16L)
+                    delay(100L)
+                    val before = presents()
+                    synths.forEach { it.renderFrame(2f) }
+                    delay(500L)
+                    presentsWhileHidden.set(presents() - before)
+                }
+            } finally {
+                windowState.close()
+            }
+        }
+        Box(modifier = Modifier.fillMaxSize())
+    }
+    val released = swapChains.count { releaseAndCountOthers(it, 5000L) == 0 }
+    println(
+        "$WARP_MINIMIZED_MARK restore=$restore iconicAtShow=${iconicAtShow.get()} presentsWhileMinimized=${presentsWhileMinimized.get()} " +
+            "presentedAfterRestore=${presentedAfterRestore.get()} presentsWhileHidden=${presentsWhileHidden.get()} " +
             "released=$released/${swapChains.size} isWarp=${res.isWarpAdapter}"
     )
 }

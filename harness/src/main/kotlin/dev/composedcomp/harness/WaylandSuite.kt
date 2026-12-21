@@ -1861,10 +1861,16 @@ internal fun runWaylandIconProbe() {
 
 /**
  * L3-4: `setIconBgra`'s sizes on a Wayland toplevel, read from the requests the client sends: a child JVM runs
- * [runWaylandIconProbe] with `WAYLAND_DEBUG=client`. On a compositor with `xdg_toplevel_icon_manager_v1` the
+ * [runWaylandIconProbe] with `WAYLAND_DEBUG=client`. Once the client has bound `xdg_toplevel_icon_manager_v1`, the
  * three-argument call, [WindowIconSize.Big] and [WindowIconSize.Both] each set a new `xdg_toplevel_icon_v1` (destroying
  * the one before) from a square buffer, padded when the image isn't square, and [WindowIconSize.Small] sends nothing;
- * without the protocol no call sends anything.
+ * unbound, no call sends anything.
+ *
+ * The trace tells the compositor's advertising the protocol (`wl_registry.global`) from the client's binding it
+ * (`wl_registry.bind`). A library built without the protocol (wayland-protocols older than 1.37, which
+ * native/CMakeLists.txt allows unless DCOMP_REQUIRE_XDG_TOPLEVEL_ICON is on) never binds it; one built with it (its
+ * binary names the interface) must bind it wherever it is advertised, which scripts/build_native_linux.sh's
+ * configuration, the one this suite runs, requires.
  */
 private fun runL3IconSizes() {
     println("[L3-4] Checking setIconBgra's sizes against the xdg_toplevel_icon_v1 requests the client sends (WAYLAND_DEBUG=client)...")
@@ -1878,6 +1884,13 @@ private fun runL3IconSizes() {
     check(r.exitCode == 0) { "L3-4 failed: the probe exited ${r.exitCode}\n${r.output.takeLast(3000)}" }
     val id = """[@#]\d+"""
     val advertised = Regex("""wl_registry$id\.global\(\d+, "xdg_toplevel_icon_manager_v1", \d+\)""").containsMatchIn(r.output)
+    val bound = Regex("""wl_registry$id\.bind\(\d+, "xdg_toplevel_icon_manager_v1", \d+, """).containsMatchIn(r.output)
+    val built = nativeLibraryNames("xdg_toplevel_icon_manager_v1")
+    println("  xdg_toplevel_icon_manager_v1: advertised=$advertised, built in=$built, bound=$bound")
+    check(!bound || (advertised && built)) { "L3-4 failed: the client bound xdg_toplevel_icon_manager_v1 (advertised=$advertised, built in=$built)" }
+    check(!(advertised && built) || bound) {
+        "L3-4 failed: the compositor advertises xdg_toplevel_icon_manager_v1 and the library is built with it, but the client didn't bind it"
+    }
     val marker = Regex("""$ICON_PROBE_MARK (\S+)""")
     val stepLines = LinkedHashMap<String, List<String>>()
     var lines: MutableList<String>? = null
@@ -1908,22 +1921,30 @@ private fun runL3IconSizes() {
             seg.firstNotNullOfOrNull { made.find(it) }?.let { it.groupValues[1].toInt() to it.groupValues[2].toInt() }
         }
         println("  ${step.label}: create_icon=$creates set_icon=$sets destroy=$destroys buffer=${size?.let { "${it.first}x${it.second}" }}")
-        if (advertised && step.replaces) {
+        if (bound && step.replaces) {
             check(creates == 1 && sets == 1 && destroys == (if (step.destroysOld) 1 else 0)) {
                 "L3-4 failed: '${step.label}' should replace the toplevel's icon once: create_icon=$creates set_icon=$sets destroy=$destroys"
             }
             check(size == step.bufferSide to step.bufferSide) { "L3-4 failed: '${step.label}' icon buffer $size, want ${step.bufferSide}x${step.bufferSide}" }
         } else {
             check(creates == 0 && sets == 0 && destroys == 0 && buffer == null) {
-                "L3-4 failed: '${step.label}' should leave the icon alone (protocol advertised: $advertised): create_icon=$creates set_icon=$sets destroy=$destroys"
+                "L3-4 failed: '${step.label}' should leave the icon alone (protocol bound: $bound): create_icon=$creates set_icon=$sets destroy=$destroys"
             }
         }
     }
     println(
-        if (advertised) {
-            "  PASS: the three-argument call, Big and Both replaced the xdg_toplevel_icon_v1 (non-square padded to 48x48); Small sent nothing"
-        } else {
-            "  PASS: the compositor has no xdg_toplevel_icon_manager_v1, and no size sent an icon request"
+        when {
+            bound -> "  PASS: the client bound xdg_toplevel_icon_manager_v1; the three-argument call, Big and Both replaced the xdg_toplevel_icon_v1 (non-square padded to 48x48); Small sent nothing"
+            !built -> "  PASS: the library is built without xdg-toplevel-icon-v1 (wayland-protocols < 1.37), and no size sent an icon request"
+            else -> "  PASS: the compositor has no xdg_toplevel_icon_manager_v1, and no size sent an icon request"
         }
     )
+}
+
+/** Whether the native library's binary holds [text]: a Wayland interface's name is there only when it is built in. */
+private fun nativeLibraryNames(text: String): Boolean {
+    val lib = Path.of(checkNotNull(System.getProperty("compose.dcomp.native.path")) { "compose.dcomp.native.path is unset" })
+    val bytes = Files.readAllBytes(lib)
+    val needle = text.toByteArray(Charsets.US_ASCII)
+    return (0..bytes.size - needle.size).any { i -> needle.indices.all { bytes[i + it] == needle[it] } }
 }

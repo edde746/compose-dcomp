@@ -1,7 +1,8 @@
-// Consumer verification project for staged dev.edde746:compose-dcomp-* publications.
-// Filled via `./gradlew publishToMavenLocal -Dmaven.repo.local=<repo>` and verified via
-// `./gradlew -p consumer-check build -PdcompRepo=<repo>`.
+// Uses the staged dev.edde746:compose-dcomp-* publications the way an application would:
+// `./gradlew publishToMavenLocal -Dmaven.repo.local=<repo>`, then
+// `./gradlew -p consumer-check run -PdcompRepo=<repo>` inside a graphical session.
 pluginManagement {
+    includeBuild("../build-logic")
     repositories {
         google()
         mavenCentral()
@@ -18,11 +19,9 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
     }
+    versionCatalogs {
+        create("libs") { from(files("../gradle/libs.versions.toml")) }
+    }
 }
-
-val dcompVersion: String = java.util.Properties()
-    .apply { file("../gradle.properties").inputStream().use { load(it) } }
-    .getProperty("composeDcomp.version")
-gradle.beforeProject { extensions.extraProperties["dcompVersion"] = dcompVersion }
 
 rootProject.name = "compose-dcomp-consumer"

@@ -13,12 +13,12 @@ struct WlPressedKey {
     int32_t loc{DCOMP_KEY_LOC_STANDARD};
 };
 
-// ---- XKB keysym -> unified virtual key (matching Win32InputTranslator.kt) ----
-
+// Maps a key's unmodified keysym (keypad keys: the NumLock-dependent one) to the unified virtual key codes
+// understood by Win32InputTranslator.kt.
 inline int32_t wl_xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
     out_loc = DCOMP_KEY_LOC_STANDARD;
     if (sym >= XKB_KEY_a && sym <= XKB_KEY_z) return static_cast<int32_t>('A' + (sym - XKB_KEY_a));
-    if (sym >= XKB_KEY_A && sym <= XKB_KEY_Z) return static_cast<int32_t>('A' + (sym - XKB_KEY_A));
+    if (sym >= XKB_KEY_A && sym <= XKB_KEY_Z) return static_cast<int32_t>(sym); // virtual keyboards: one symbol per key
     if (sym >= XKB_KEY_0 && sym <= XKB_KEY_9) return static_cast<int32_t>('0' + (sym - XKB_KEY_0));
     if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F24) return static_cast<int32_t>(0x70 + (sym - XKB_KEY_F1));
     if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) {
@@ -28,8 +28,7 @@ inline int32_t wl_xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
 
     switch (sym) {
         case XKB_KEY_BackSpace: return 0x08;
-        case XKB_KEY_Tab:
-        case XKB_KEY_ISO_Left_Tab: return 0x09;
+        case XKB_KEY_Tab: return 0x09;
         case XKB_KEY_Return: return 0x0D;
         case XKB_KEY_KP_Enter: out_loc = DCOMP_KEY_LOC_NUMPAD; return 0x0D;
         case XKB_KEY_Shift_L: out_loc = DCOMP_KEY_LOC_LEFT; return 0xA0;
@@ -47,17 +46,27 @@ inline int32_t wl_xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
         case XKB_KEY_Escape: return 0x1B;
         case XKB_KEY_space:
         case XKB_KEY_KP_Space: return 0x20;
-        case XKB_KEY_Page_Up: return 0x21;
-        case XKB_KEY_Page_Down: return 0x22;
-        case XKB_KEY_End: return 0x23;
-        case XKB_KEY_Home: return 0x24;
-        case XKB_KEY_Left: return 0x25;
-        case XKB_KEY_Up: return 0x26;
-        case XKB_KEY_Right: return 0x27;
-        case XKB_KEY_Down: return 0x28;
+        case XKB_KEY_Page_Up:
+        case XKB_KEY_KP_Page_Up: return 0x21;
+        case XKB_KEY_Page_Down:
+        case XKB_KEY_KP_Page_Down: return 0x22;
+        case XKB_KEY_End:
+        case XKB_KEY_KP_End: return 0x23;
+        case XKB_KEY_Home:
+        case XKB_KEY_KP_Home: return 0x24;
+        case XKB_KEY_Left:
+        case XKB_KEY_KP_Left: return 0x25;
+        case XKB_KEY_Up:
+        case XKB_KEY_KP_Up: return 0x26;
+        case XKB_KEY_Right:
+        case XKB_KEY_KP_Right: return 0x27;
+        case XKB_KEY_Down:
+        case XKB_KEY_KP_Down: return 0x28;
         case XKB_KEY_Print: return 0x2C;
-        case XKB_KEY_Insert: return 0x2D;
-        case XKB_KEY_Delete: return 0x2E;
+        case XKB_KEY_Insert:
+        case XKB_KEY_KP_Insert: return 0x2D;
+        case XKB_KEY_Delete:
+        case XKB_KEY_KP_Delete: return 0x2E;
         case XKB_KEY_Help: return 0x2F;
         case XKB_KEY_KP_Multiply: out_loc = DCOMP_KEY_LOC_NUMPAD; return 0x6A;
         case XKB_KEY_KP_Add: out_loc = DCOMP_KEY_LOC_NUMPAD; return 0x6B;
@@ -67,28 +76,18 @@ inline int32_t wl_xkb_keysym_to_vk(xkb_keysym_t sym, int32_t& out_loc) {
         case XKB_KEY_KP_Divide: out_loc = DCOMP_KEY_LOC_NUMPAD; return 0x6F;
         case XKB_KEY_Num_Lock: return 0x90;
         case XKB_KEY_Scroll_Lock: return 0x91;
-        case XKB_KEY_semicolon:
-        case XKB_KEY_colon: return 0xBA;
+        case XKB_KEY_semicolon: return 0xBA;
         case XKB_KEY_equal:
         case XKB_KEY_plus: return 0xBB;
-        case XKB_KEY_comma:
-        case XKB_KEY_less: return 0xBC;
-        case XKB_KEY_minus:
-        case XKB_KEY_underscore: return 0xBD;
-        case XKB_KEY_period:
-        case XKB_KEY_greater: return 0xBE;
-        case XKB_KEY_slash:
-        case XKB_KEY_question: return 0xBF;
-        case XKB_KEY_grave:
-        case XKB_KEY_asciitilde: return 0xC0;
-        case XKB_KEY_bracketleft:
-        case XKB_KEY_braceleft: return 0xDB;
-        case XKB_KEY_backslash:
-        case XKB_KEY_bar: return 0xDC;
-        case XKB_KEY_bracketright:
-        case XKB_KEY_braceright: return 0xDD;
-        case XKB_KEY_apostrophe:
-        case XKB_KEY_quotedbl: return 0xDE;
+        case XKB_KEY_comma: return 0xBC;
+        case XKB_KEY_minus: return 0xBD;
+        case XKB_KEY_period: return 0xBE;
+        case XKB_KEY_slash: return 0xBF;
+        case XKB_KEY_grave: return 0xC0;
+        case XKB_KEY_bracketleft: return 0xDB;
+        case XKB_KEY_backslash: return 0xDC;
+        case XKB_KEY_bracketright: return 0xDD;
+        case XKB_KEY_apostrophe: return 0xDE;
         // Browser, remote & media/volume keys (matching Win32 VK codes + extended media codes)
         case XKB_KEY_XF86Back: return 0xA6;
         case XKB_KEY_XF86Forward: return 0xA7;
@@ -125,6 +124,7 @@ inline int32_t wl_evdev_key_to_us_vk(uint32_t key) {
         case KEY_LEFTBRACE: return 0xDB; case KEY_RIGHTBRACE: return 0xDD;
         case KEY_SEMICOLON: return 0xBA; case KEY_APOSTROPHE: return 0xDE;
         case KEY_GRAVE: return 0xC0; case KEY_BACKSLASH: return 0xDC;
+        case KEY_102ND: return 0xE2;
         case KEY_COMMA: return 0xBC; case KEY_DOT: return 0xBE; case KEY_SLASH: return 0xBF;
         case KEY_BACK: return 0xA6;
         case KEY_FORWARD: return 0xA7;
@@ -158,46 +158,52 @@ inline uint32_t wl_query_xkb_modifiers(xkb_state* st) {
     return m;
 }
 
-// Cache key identity (vk, loc) per pressed evdev key so releasing a modifier like AltGr before
-// the main key delivers a matching KeyUp identity (e.g. AltGr+8 down -> LeftBracket, release -> LeftBracket).
-inline void wl_resolve_xkb_key_identity(
-    xkb_state* st,
-    std::unordered_map<uint32_t, WlPressedKey>& pressed_keys,
-    uint32_t evdev_key,
-    bool down,
-    bool is_repeat,
-    xkb_keysym_t& out_sym,
-    int32_t& out_vk,
-    int32_t& out_loc
-) {
-    const xkb_keycode_t kc = evdev_key + 8u;
-    out_sym = xkb_state_key_get_one_sym(st, kc);
-    out_loc = DCOMP_KEY_LOC_STANDARD;
-    out_vk = 0;
-
-    if (!down) {
-        auto it = pressed_keys.find(evdev_key);
-        if (it != pressed_keys.end()) {
-            out_vk = it->second.vk;
-            out_loc = it->second.loc;
-            pressed_keys.erase(it);
-        } else {
-            out_vk = wl_xkb_keysym_to_vk(out_sym, out_loc);
-            if (out_vk == 0) out_vk = wl_evdev_key_to_us_vk(evdev_key);
+// Layouts such as French put symbols on the unshifted digit row and the digits behind Shift. Remapped and virtual
+// keyboards use the same key codes for anything, so the code alone does not make a digit key.
+inline bool wl_is_shifted_digit_key(xkb_keymap* map, xkb_keycode_t kc, xkb_layout_index_t layout, uint32_t evdev_key) {
+    if (evdev_key < KEY_1 || evdev_key > KEY_0) return false;
+    const xkb_level_index_t levels = xkb_keymap_num_levels_for_key(map, kc, layout);
+    for (xkb_level_index_t level = 1; level < levels; ++level) {
+        const xkb_keysym_t* syms = nullptr;
+        if (xkb_keymap_key_get_syms_by_level(map, kc, layout, level, &syms) == 1 &&
+            syms[0] >= XKB_KEY_0 && syms[0] <= XKB_KEY_9) {
+            return true;
         }
-    } else if (is_repeat) {
-        auto it = pressed_keys.find(evdev_key);
-        if (it != pressed_keys.end()) {
-            out_vk = it->second.vk;
-            out_loc = it->second.loc;
-        } else {
-            out_vk = wl_xkb_keysym_to_vk(out_sym, out_loc);
-            if (out_vk == 0) out_vk = wl_evdev_key_to_us_vk(evdev_key);
-            pressed_keys[evdev_key] = WlPressedKey{out_vk, out_loc};
-        }
-    } else {
-        out_vk = wl_xkb_keysym_to_vk(out_sym, out_loc);
-        if (out_vk == 0) out_vk = wl_evdev_key_to_us_vk(evdev_key);
-        pressed_keys[evdev_key] = WlPressedKey{out_vk, out_loc};
     }
+    return false;
+}
+
+// Identity of the physical key: its unmodified keysym in the active layout, so Shift and AltGr never change which
+// key is reported. Only keypad keys follow the modifiers, because NumLock decides between digit and navigation.
+inline WlPressedKey wl_lookup_key(xkb_state* st, uint32_t evdev_key) {
+    const xkb_keycode_t kc = evdev_key + 8u;
+    xkb_keymap* map = xkb_state_get_keymap(st);
+    const xkb_layout_index_t layout = xkb_state_key_get_layout(st, kc);
+    const xkb_keysym_t* syms = nullptr;
+    const int count = xkb_keymap_key_get_syms_by_level(map, kc, layout, 0, &syms);
+    xkb_keysym_t sym = count == 1 ? syms[0] : XKB_KEY_NoSymbol;
+    if (sym >= XKB_KEY_KP_Home && sym <= XKB_KEY_KP_Delete) {
+        sym = xkb_state_key_get_one_sym(st, kc);
+    }
+    WlPressedKey key;
+    const bool is_digit = sym >= XKB_KEY_0 && sym <= XKB_KEY_9;
+    if (is_digit || !wl_is_shifted_digit_key(map, kc, layout, evdev_key)) key.vk = wl_xkb_keysym_to_vk(sym, key.loc);
+    if (key.vk == 0) key.vk = wl_evdev_key_to_us_vk(evdev_key);
+    return key;
+}
+
+// A held key keeps the identity it was pressed with, so key-up matches key-down even if NumLock, Shift (keypad)
+// or the layout changed in between.
+inline WlPressedKey wl_resolve_key(
+    xkb_state* st, std::unordered_map<uint32_t, WlPressedKey>& pressed_keys, uint32_t evdev_key, bool down
+) {
+    const auto it = pressed_keys.find(evdev_key);
+    if (it == pressed_keys.end()) {
+        const WlPressedKey key = wl_lookup_key(st, evdev_key);
+        if (down) pressed_keys.emplace(evdev_key, key);
+        return key;
+    }
+    const WlPressedKey key = it->second;
+    if (!down) pressed_keys.erase(it);
+    return key;
 }

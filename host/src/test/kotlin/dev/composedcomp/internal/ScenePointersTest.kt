@@ -39,7 +39,6 @@ import dev.composedcomp.DirectCompositionWindowScope
 import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.FrameTelemetry
 import dev.composedcomp.UnsafeNativeHandleApi
-import dev.composedcomp.SyntheticUnderlaySurface
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowResizeEdge
 import kotlinx.coroutines.Dispatchers
@@ -57,7 +56,6 @@ class ScenePointersTest {
         val presses = HashMap<PointerType, Int>()
         /** Whether each pointer type was pressed in the last event the content saw. */
         val pressed = HashMap<PointerType, Boolean>()
-        private val pointers = ScenePointers()
         private val mods = PointerKeyboardModifiers()
         private var time = 0L
 
@@ -72,6 +70,7 @@ class ScenePointersTest {
             size = IntSize(width, height),
             platformContext = PlatformContext.Empty(),
         )
+        private val pointers = ScenePointers(scene)
         private val surface = Surface.makeRasterN32Premul(width, height)
 
         init {
@@ -104,7 +103,7 @@ class ScenePointersTest {
 
         fun touch(phase: Int, x: Float, y: Float = 50f, id: Int = 0): Boolean {
             time += 16
-            return pointers.sendTouch(scene, id, phase, Offset(x, y), 1f, mods, time).also { frames() }
+            return pointers.sendTouch(id, phase, Offset(x, y), 1f, mods, time).also { frames() }
         }
 
         fun mouse(
@@ -117,7 +116,7 @@ class ScenePointersTest {
         ): Boolean {
             time += 16
             val buttons = if (held) PointerButtons(isPrimaryPressed = true) else PointerButtons()
-            return pointers.sendMouse(scene, type, Offset(x, y), buttons, mods, time, scrollDelta = wheel, button = button)
+            return pointers.sendMouse(type, Offset(x, y), buttons, mods, time, scrollDelta = wheel, button = button)
                 .also { frames() }
         }
 
@@ -127,7 +126,7 @@ class ScenePointersTest {
         }
 
         fun cancel() {
-            pointers.cancel(scene)
+            pointers.cancel()
             frames()
         }
 
@@ -353,19 +352,15 @@ class ScenePointersTest {
         override fun startWindowResize(edge: WindowResizeEdge) = error("resize")
         override fun showWindowMenu(xPx: Int, yPx: Int) = error("menu")
         override fun createPlane(layer: CompositionPlaneLayer, zOrder: Int): CompositionPlane = error("unused")
-        override fun createSyntheticUnderlay(widthPx: Int, heightPx: Int): SyntheticUnderlaySurface = error("unused")
         override fun recreateGraphics(preferWarp: Boolean) = Unit
         override fun addGraphicsLifecycleListener(onBeforeRelease: () -> Unit, onAfterRecreate: () -> Unit) = AutoCloseable {}
-        override fun addOnGraphicsRecreatedListener(listener: () -> Unit) = AutoCloseable {}
         override fun getClipboardText(): String? = null
-        override fun setClipboardText(text: String) = Unit
+        override fun setClipboardText(text: String) = true
         override fun getClientRectScreenPx() = intArrayOf(0, 0, 400, 200)
         override fun runOnUiThread(block: () -> Unit) = block()
         override fun sendKeyEvent(event: KeyEvent) = false
         override fun requestCommit() = Unit
         override fun addOnFramePresentedListener(listener: (FrameTelemetry) -> Unit) = AutoCloseable {}
-
-        @UnsafeNativeHandleApi override val hwnd = 0L
 
         @UnsafeNativeHandleApi override val nativeDisplayHandle = 0L
 

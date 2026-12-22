@@ -1,4 +1,5 @@
 pluginManagement {
+    includeBuild("build-logic")
     repositories {
         google()
         mavenCentral()
@@ -8,7 +9,7 @@ pluginManagement {
 
 dependencyResolutionManagement {
     repositories {
-        // Released compose-dcomp-host jars: :host:nativeSmokeTest loads 0.3.0's native library as an older ABI.
+        // :host:nativeSmokeTest loads the native library of a released host jar as an older ABI.
         exclusiveContent {
             forRepository { maven("https://maven.edde746.dev") }
             filter { includeModule("dev.edde746", "compose-dcomp-host") }
@@ -22,5 +23,6 @@ rootProject.name = "compose-dcomp"
 
 include(":shims")
 include(":host")
+include(":testkit")
 include(":sample")
 include(":harness")

@@ -1,41 +1,25 @@
 #!/usr/bin/env bash
+# Runs harness suites (default: all) against freshly built native libraries in the current Wayland session.
 set -euo pipefail
 
-SUITE="${1:-linux}"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+[[ $# -gt 0 ]] || set -- all
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
-    echo "ERROR: WAYLAND_DISPLAY is not set. Run inside a live Wayland session." >&2
+    echo "WAYLAND_DISPLAY is not set. Run inside a Wayland session or through scripts/with_headless_sway.sh." >&2
     exit 1
 fi
 
-NATIVE_SO="$REPO_ROOT/native/build/libdcomp_host.so"
-if [[ ! -f "$NATIVE_SO" ]]; then
-    echo "Building libdcomp_host.so..."
-    "$REPO_ROOT/scripts/build_native_linux.sh"
-fi
+./scripts/build_native_linux.sh
+./gradlew :harness:writeClasspath
 
-GRADLE_CMD="${GRADLE_BIN:-./gradlew}"
-if [[ ! -x "$GRADLE_CMD" && -n "$(command -v gradle || true)" ]]; then
-    GRADLE_CMD="gradle"
-fi
+case "$(uname -m)" in x86_64) ARCH=x64 ;; *) ARCH=arm64 ;; esac
+NATIVE_DIR="$PWD/native/build/$ARCH"
 
-"$GRADLE_CMD" :shims:test :host:test :harness:writeClasspath --no-daemon
-
-CP_FILE="$REPO_ROOT/harness/build/harness.classpath"
-CP="$(cat "$CP_FILE")"
-JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
-JAVA_BIN="${JAVA_BIN:-java}"
-
-# Explicitly unset DISPLAY to guarantee pure Wayland execution with zero X11 / XWayland!
-run_harness() {
-    env -u DISPLAY "$JAVA_BIN" \
-        --enable-native-access=ALL-UNNAMED \
-        "-Dcompose.dcomp.native.path=$NATIVE_SO" \
-        -cp "$CP" \
-        dev.composedcomp.harness.HarnessMainKt \
-        "$@"
-}
-
-run_harness "$SUITE"
+# Without DISPLAY nothing can fall back to XWayland.
+exec env -u DISPLAY "${JAVA_HOME:+$JAVA_HOME/bin/}java" \
+    --enable-native-access=ALL-UNNAMED \
+    "-Dcompose.dcomp.native.path=$NATIVE_DIR/libdcomp_host.so" \
+    "-Dcompose.dcomp.testkit.path=$NATIVE_DIR/libdcomp_testkit.so" \
+    -cp "$(cat harness/build/harness.classpath)" \
+    dev.composedcomp.harness.HarnessMainKt "$@"

@@ -3,31 +3,24 @@ package dev.composedcomp.internal
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.platform.PlatformTextInputMethodRequest
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.CommitTextCommand
-import androidx.compose.ui.text.input.DeleteSurroundingTextCommand
-import androidx.compose.ui.text.input.EditCommand
-import androidx.compose.ui.text.input.FinishComposingTextCommand
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.ImeOptions
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.PlatformTextInputService
-import androidx.compose.ui.text.input.SetComposingTextCommand
-import androidx.compose.ui.text.input.SetSelectionCommand
 import androidx.compose.ui.text.input.TextEditingScope
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.roundToIntRect
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 internal interface NativeImeBackend {
+    /** Whether the platform IME reads surrounding text; when false it is never extracted. */
+    val usesSurroundingText: Boolean
     fun setImeState(state: NativeImeStateData)
+
+    /** Cancels the native composition without emitting a commit. */
     fun resetIme(sessionId: Long)
 }
 
@@ -46,736 +39,280 @@ internal fun mapImePurpose(imeOptions: ImeOptions): Int = when (imeOptions.keybo
     else -> DcompAbi.IME_PURPOSE_NORMAL
 }
 
-private fun mapCollapsedOffset(pos: Int, compMin: Int, compMax: Int): Int = when {
-    pos <= compMin -> pos
-    pos <= compMax -> compMin
-    else -> pos - (compMax - compMin)
-}
+private const val SURROUNDING_CONTEXT_CHARS = 512
+private const val SURROUNDING_MAX_CHARS = 2048
 
 /**
- * Extracts a bounded UTF-16 surrounding-text snippet centered around [selection] with any active
- * [composition] collapsed to the cursor (matching `zwp_text_input_v3` surrounding-text semantics)
- * and without splitting UTF-16 surrogate pairs at window boundaries.
+ * Extracts the text around [selection] with [composition] removed, as `zwp_text_input_v3` requires.
+ * Holds at most [SURROUNDING_MAX_CHARS] units (plus surrogate completion); a longer selection keeps
+ * the text around its cursor and clamps its anchor to the snippet edge.
  */
 internal fun extractSurroundingSnippet(
-    fullText: CharSequence,
-    selection: TextRange,
-    composition: TextRange? = null,
-    maxHalfChars: Int = 512,
-): SurroundingSnippet {
-    val effectiveText: CharSequence
-    val effectiveSelection: TextRange
-    if (composition != null && !composition.collapsed) {
-        val rawLen = fullText.length
-        val cMin = composition.min.coerceIn(0, rawLen)
-        val cMax = composition.max.coerceIn(cMin, rawLen)
-        val sb = StringBuilder(rawLen - (cMax - cMin))
-        sb.append(fullText, 0, cMin)
-        sb.append(fullText, cMax, rawLen)
-        effectiveText = sb
-        val mappedStart = mapCollapsedOffset(selection.start.coerceIn(0, rawLen), cMin, cMax)
-        val mappedEnd = mapCollapsedOffset(selection.end.coerceIn(0, rawLen), cMin, cMax)
-        effectiveSelection = TextRange(mappedStart, mappedEnd)
-    } else {
-        effectiveText = fullText
-        effectiveSelection = selection
-    }
-
-    val len = effectiveText.length
-    if (len == 0) return SurroundingSnippet("", 0, 0)
-    val selStart = effectiveSelection.start.coerceIn(0, len)
-    val selEnd = effectiveSelection.end.coerceIn(0, len)
-    val selMin = minOf(selStart, selEnd)
-    val selMax = maxOf(selStart, selEnd)
-
-    var winStart = (selMin - maxHalfChars).coerceAtLeast(0)
-    var winEnd = (selMax + maxHalfChars).coerceAtMost(len)
-    // Never split a UTF-16 surrogate pair at either window edge
-    if (winStart > 0 && winStart < len && Character.isLowSurrogate(effectiveText[winStart]) &&
-        Character.isHighSurrogate(effectiveText[winStart - 1])
-    ) {
-        winStart--
-    }
-    if (winEnd > winStart && winEnd < len && Character.isLowSurrogate(effectiveText[winEnd]) &&
-        Character.isHighSurrogate(effectiveText[winEnd - 1])
-    ) {
-        winEnd++
-    }
-    val snippet = effectiveText.subSequence(winStart, winEnd).toString()
-    val cursor = (selEnd - winStart).coerceIn(0, snippet.length)
-    val anchor = (selStart - winStart).coerceIn(0, snippet.length)
-    return SurroundingSnippet(snippet, cursor, anchor)
-}
-
-internal fun utf16SurroundingCountsToCodePoints(
     text: CharSequence,
     selection: TextRange,
-    beforeUtf16: Int,
-    afterUtf16: Int,
-): Pair<Int, Int> {
-    val len = text.length
-    val selMin = selection.min.coerceIn(0, len)
-    val selMax = selection.max.coerceIn(0, len)
-    val beforeStart = (selMin - beforeUtf16.coerceAtLeast(0)).coerceAtLeast(0)
-    val afterEnd = (selMax + afterUtf16.coerceAtLeast(0)).coerceAtMost(len)
-    val beforeCp = if (selMin > beforeStart) Character.codePointCount(text, beforeStart, selMin) else 0
-    val afterCp = if (afterEnd > selMax) Character.codePointCount(text, selMax, afterEnd) else 0
-    return beforeCp to afterCp
+    composition: TextRange?,
+): SurroundingSnippet {
+    val gapStart = composition?.min ?: 0
+    val gapLength = composition?.length ?: 0
+    val length = text.length - gapLength
+
+    // Offsets below are in the text without the composition.
+    fun withoutGap(offset: Int): Int = when {
+        offset <= gapStart -> offset
+        offset <= gapStart + gapLength -> gapStart
+        else -> offset - gapLength
+    }
+    fun splitsSurrogatePair(offset: Int): Boolean {
+        fun charAt(index: Int) = text[if (index < gapStart) index else index + gapLength]
+        return offset in 1..<length && charAt(offset).isLowSurrogate() && charAt(offset - 1).isHighSurrogate()
+    }
+
+    val cursor = withoutGap(selection.end)
+    val anchor = withoutGap(selection.start)
+    var start = (minOf(cursor, anchor) - SURROUNDING_CONTEXT_CHARS).coerceAtLeast(0)
+    var end = (maxOf(cursor, anchor) + SURROUNDING_CONTEXT_CHARS).coerceAtMost(length)
+    if (end - start > SURROUNDING_MAX_CHARS) {
+        start = maxOf(start, cursor - SURROUNDING_MAX_CHARS / 2)
+        end = minOf(end, cursor + SURROUNDING_MAX_CHARS / 2)
+    }
+    if (splitsSurrogatePair(start)) start--
+    if (splitsSurrogatePair(end)) end++
+
+    val snippet = buildString(end - start) {
+        if (start < gapStart) append(text, start, minOf(end, gapStart))
+        if (end > gapStart) append(text, maxOf(start, gapStart) + gapLength, end + gapLength)
+    }
+    return SurroundingSnippet(snippet, cursor - start, anchor.coerceIn(start, end) - start)
 }
 
 /**
- * Bridges native OS IME updates (Windows IMM32 / Linux Wayland `zwp_text_input_v3`) to both
- * modern Compose `BasicTextField(TextFieldState)` ([startInputMethod]) and legacy
- * `BasicTextField(TextFieldValue)` / Material `TextField` ([legacyTextInputService]),
- * with zero AWT dependencies, strict per-editor session isolation, and password-field protection.
+ * Connects the focused Compose text field to the native IME (IMM32 or `zwp_text_input_v3`).
+ *
+ * Every Compose text field, `TextFieldState` or `TextFieldValue` based, arrives through
+ * [startInputMethod]. The editor owns the truth: when its composition ends or its caret moves other
+ * than through [onNativeImeUpdate], the composition is finished as plain text and the native one
+ * cancelled.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 internal class NativeImeController(
     private val backend: NativeImeBackend,
     private val onCompositionDirty: () -> Unit = {},
 ) {
-    private sealed interface EditStep {
-        data object ClearPreedit : EditStep
-        data class DeleteSurrounding(val beforeU16: Int, val afterU16: Int, val beforeCp: Int, val afterCp: Int) : EditStep
-        data class Commit(val text: String) : EditStep
-        data class SetPreedit(val text: String) : EditStep
-        data class SetSelection(val start: Int, val end: Int) : EditStep
-    }
+    /** [text] is null for password fields, whose text must not be read, not even to detect changes. */
+    private data class EditorState(val text: String?, val selection: TextRange, val composition: TextRange?)
 
-    private data class EditorSnapshot(
-        val text: CharSequence,
-        val selection: TextRange,
-        val composition: TextRange?,
-    )
+    private class Session(val id: Long, val request: PlatformTextInputMethodRequest) {
+        val purpose: Int = mapImePurpose(request.imeOptions)
 
-    private sealed interface ActiveSession {
-        val sessionId: Long
-        val purpose: Int
-        val isSecure: Boolean
-        var hasActivePreedit: Boolean
-        var inImeEdit: Boolean
+        /** The editor as the last native update left it, while the native IME is composing; else null. */
+        var composingState: EditorState? = null
 
-        fun readNonSecureSnapshot(): EditorSnapshot?
-        fun readCompositionRange(): TextRange?
-        fun applyBatch(steps: List<EditStep>)
+        var lastRect: IntRect? = null
+        var lastSurrounding: SurroundingSnippet? = null
 
-        class Modern(
-            override val sessionId: Long,
-            override val purpose: Int,
-            override val isSecure: Boolean,
-            val request: PlatformTextInputMethodRequest,
-        ) : ActiveSession {
-            override var hasActivePreedit: Boolean = false
-            override var inImeEdit: Boolean = false
-
-            override fun readNonSecureSnapshot(): EditorSnapshot? {
-                if (isSecure) return null
-                val st = request.state
-                return EditorSnapshot(st.text, st.selection, st.composition)
-            }
-
-            override fun readCompositionRange(): TextRange? = request.state.composition
-
-            override fun applyBatch(steps: List<EditStep>) {
-                if (steps.isEmpty()) return
-                request.editText {
-                    applyStepsToModernScope(steps)
-                }
-            }
-
-            private fun TextEditingScope.applyStepsToModernScope(steps: List<EditStep>) {
-                for (step in steps) {
-                    when (step) {
-                        EditStep.ClearPreedit -> {
-                            setComposingText("", 1)
-                            finishComposingText()
-                        }
-                        is EditStep.DeleteSurrounding -> {
-                            if (step.beforeCp > 0 || step.afterCp > 0) {
-                                deleteSurroundingTextInCodePoints(step.beforeCp, step.afterCp)
-                            }
-                        }
-                        is EditStep.Commit -> commitText(step.text, 1)
-                        is EditStep.SetPreedit -> setComposingText(step.text, 1)
-                        is EditStep.SetSelection -> setSelection(step.start, step.end)
-                    }
-                }
-            }
-        }
-
-        class Legacy(
-            override val sessionId: Long,
-            override val purpose: Int,
-            override val isSecure: Boolean,
-            var value: TextFieldValue?,
-            var secureCompositionRange: TextRange?,
-            val onEditCommand: (List<EditCommand>) -> Unit,
-        ) : ActiveSession {
-            override var hasActivePreedit: Boolean = false
-            override var inImeEdit: Boolean = false
-            var updatedDuringImeEdit: Boolean = false
-
-            override fun readNonSecureSnapshot(): EditorSnapshot? {
-                if (isSecure) return null
-                val v = value ?: return null
-                return EditorSnapshot(v.text, v.selection, v.composition)
-            }
-
-            override fun readCompositionRange(): TextRange? =
-                if (isSecure) secureCompositionRange else value?.composition
-
-            override fun applyBatch(steps: List<EditStep>) {
-                if (steps.isEmpty()) return
-                val cmds = ArrayList<EditCommand>(steps.size + 1)
-                for (step in steps) {
-                    when (step) {
-                        EditStep.ClearPreedit -> {
-                            cmds.add(SetComposingTextCommand("", 1))
-                            cmds.add(FinishComposingTextCommand())
-                        }
-                        is EditStep.DeleteSurrounding -> {
-                            if (step.beforeU16 > 0 || step.afterU16 > 0) {
-                                cmds.add(DeleteSurroundingTextCommand(step.beforeU16, step.afterU16))
-                            }
-                        }
-                        is EditStep.Commit -> cmds.add(CommitTextCommand(step.text, 1))
-                        is EditStep.SetPreedit -> cmds.add(SetComposingTextCommand(step.text, 1))
-                        is EditStep.SetSelection -> cmds.add(SetSelectionCommand(step.start, step.end))
-                    }
-                }
-                if (cmds.isNotEmpty()) {
-                    onEditCommand(cmds)
-                }
-            }
-        }
-    }
-
-    private var nextSessionId: Long = 0L
-    private var activeSession: ActiveSession? = null
-    private var lastRect: IntArray? = null
-    private var lastSurrounding: SurroundingSnippet? = null
-
-    val isSessionActive: Boolean
-        get() = activeSession != null
-
-    val currentSessionId: Long
-        get() = activeSession?.sessionId ?: 0L
-
-    private fun clearCaches() {
-        lastRect = null
-        lastSurrounding = null
-    }
-
-    private fun sanitizeRect(rect: Rect?): IntArray? {
-        if (rect == null || !rect.isFinite) return null
-        return intArrayOf(
-            rect.left.roundToInt(),
-            rect.top.roundToInt(),
-            rect.width.roundToInt().coerceAtLeast(1),
-            rect.height.roundToInt().coerceAtLeast(1),
-        )
-    }
-
-    private fun pushInitialState(session: ActiveSession, initialRect: IntArray?, initialSurrounding: SurroundingSnippet?) {
-        clearCaches()
-        lastRect = initialRect
-        val exportSurrounding = if (session.isSecure) null else initialSurrounding
-        lastSurrounding = exportSurrounding
-        backend.setImeState(
-            NativeImeStateData(
-                enabled = true,
-                sessionId = session.sessionId,
-                purpose = session.purpose,
-                hasCursorRect = initialRect != null,
-                cursorXPx = initialRect?.get(0) ?: 0,
-                cursorYPx = initialRect?.get(1) ?: 0,
-                cursorWPx = initialRect?.get(2) ?: 1,
-                cursorHPx = initialRect?.get(3) ?: 1,
-                hasSurrounding = exportSurrounding != null,
-                surroundingText = exportSurrounding?.text ?: "",
-                surroundingCursor = exportSurrounding?.cursorUtf16 ?: 0,
-                surroundingAnchor = exportSurrounding?.anchorUtf16 ?: 0,
-                fromIme = false,
-            )
-        )
-    }
-
-    private fun pushCursorRect(session: ActiveSession, rect: Rect?) {
-        val next = sanitizeRect(rect) ?: return
-        val prev = lastRect
-        if (prev != null && prev[0] == next[0] && prev[1] == next[1] && prev[2] == next[2] && prev[3] == next[3]) {
-            return
-        }
-        lastRect = next
-        backend.setImeState(
-            NativeImeStateData(
-                enabled = true,
-                sessionId = session.sessionId,
-                purpose = session.purpose,
-                hasCursorRect = true,
-                cursorXPx = next[0],
-                cursorYPx = next[1],
-                cursorWPx = next[2],
-                cursorHPx = next[3],
-                hasSurrounding = false,
-                fromIme = false,
-            )
-        )
-    }
-
-    private fun pushSurrounding(session: ActiveSession, snippet: SurroundingSnippet, fromIme: Boolean) {
-        if (session.isSecure) return
-        if (lastSurrounding == snippet) return
-        lastSurrounding = snippet
-        backend.setImeState(
-            NativeImeStateData(
-                enabled = true,
-                sessionId = session.sessionId,
-                purpose = session.purpose,
-                hasCursorRect = false,
-                hasSurrounding = true,
-                surroundingText = snippet.text,
-                surroundingCursor = snippet.cursorUtf16,
-                surroundingAnchor = snippet.anchorUtf16,
-                fromIme = fromIme,
-            )
-        )
-    }
-
-    private fun stopSessionIfCurrent(session: ActiveSession) {
-        if (activeSession === session) {
-            activeSession = null
-            clearCaches()
-            backend.setImeState(
-                NativeImeStateData(
-                    enabled = false,
-                    sessionId = 0L,
-                    purpose = DcompAbi.IME_PURPOSE_NORMAL,
-                )
+        fun readEditor(): EditorState {
+            val state = request.state
+            return EditorState(
+                text = if (purpose == DcompAbi.IME_PURPOSE_PASSWORD) null else state.text,
+                selection = state.selection,
+                composition = state.composition?.takeUnless { it.collapsed },
             )
         }
     }
+
+    private var lastSessionId: Long = 0L
+    private var activeSession: Session? = null
 
     suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing {
-        val purpose = mapImePurpose(request.imeOptions)
-        val isSecure = (purpose == DcompAbi.IME_PURPOSE_PASSWORD)
-        val sessionId = ++nextSessionId
-        val session = ActiveSession.Modern(sessionId, purpose, isSecure, request)
-        session.hasActivePreedit = request.state.composition?.let { !it.collapsed } ?: false
-        activeSession = session
-
-        val initialRect = sanitizeRect(request.focusedRectInRoot() ?: request.textFieldRectInRoot())
-        val initialSurrounding = if (!isSecure) {
-            val st = request.state
-            extractSurroundingSnippet(st.text, st.selection, st.composition)
-        } else {
-            null
-        }
-        pushInitialState(session, initialRect, initialSurrounding)
-
+        val session = Session(++lastSessionId, request)
         try {
+            // A restarted session inherits the editor's composition, but the native one died with the
+            // previous session: finish it, or the next preedit would overwrite its text.
+            if (request.state.composition != null) request.editText { finishComposingText() }
+            activeSession = session
+            session.lastRect = cursorRect(request)
+            session.lastSurrounding = surroundingText(session)
+            pushState(session, session.lastRect, session.lastSurrounding)
+
             coroutineScope {
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    snapshotFlow {
-                        request.focusedRectInRoot() ?: request.textFieldRectInRoot()
-                    }.collect { rect ->
-                        if (activeSession === session) {
-                            pushCursorRect(session, rect)
+                    snapshotFlow { cursorRect(request) }.collect { rect ->
+                        if (rect != null && rect != session.lastRect) {
+                            session.lastRect = rect
+                            pushState(session, rect, surrounding = null)
                         }
                     }
                 }
-                if (!isSecure) {
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        snapshotFlow {
-                            val st = request.state
-                            Triple(st.text, st.selection, st.composition)
-                        }.collect { (text, selection, composition) ->
-                            if (activeSession !== session) return@collect
-                            if (session.inImeEdit) return@collect
-                            pushSurrounding(
-                                session,
-                                extractSurroundingSnippet(text, selection, composition),
-                                fromIme = false,
-                            )
-                            val composing = composition != null && !composition.collapsed
-                            if (session.hasActivePreedit && !composing) {
-                                session.hasActivePreedit = false
-                                backend.resetIme(session.sessionId)
-                            } else {
-                                session.hasActivePreedit = composing
-                            }
-                        }
-                    }
-                } else {
-                    // Track ONLY the non-secret composition range for secure fields (never reading text
-                    // or selection) so external composition termination resets OS IME and clears stale state.
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        snapshotFlow { request.state.composition }.collect { composition ->
-                            if (activeSession !== session) return@collect
-                            if (session.inImeEdit) return@collect
-                            val composing = composition != null && !composition.collapsed
-                            if (session.hasActivePreedit && !composing) {
-                                session.hasActivePreedit = false
-                                backend.resetIme(session.sessionId)
-                            } else {
-                                session.hasActivePreedit = composing
-                            }
-                        }
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    snapshotFlow { session.readEditor() }.collect {
+                        if (!endDivergedComposition(session)) pushSurroundingText(session, fromIme = false)
                     }
                 }
                 awaitCancellation()
             }
         } finally {
-            stopSessionIfCurrent(session)
+            if (activeSession === session) {
+                activeSession = null
+                backend.setImeState(
+                    NativeImeStateData(enabled = false, sessionId = 0L, purpose = DcompAbi.IME_PURPOSE_NORMAL)
+                )
+            }
         }
     }
 
-    @Suppress("DEPRECATION")
-    val legacyTextInputService: PlatformTextInputService = object : PlatformTextInputService {
-        override fun startInput(
-            value: TextFieldValue,
-            imeOptions: ImeOptions,
-            onEditCommand: (List<EditCommand>) -> Unit,
-            onImeActionPerformed: (ImeAction) -> Unit,
-        ) {
-            val purpose = mapImePurpose(imeOptions)
-            val isSecure = (purpose == DcompAbi.IME_PURPOSE_PASSWORD)
-            val sessionId = ++nextSessionId
-            // Never cache plaintext of secure fields on the session object; track only composition range.
-            val session = ActiveSession.Legacy(
-                sessionId = sessionId,
-                purpose = purpose,
-                isSecure = isSecure,
-                value = if (isSecure) null else value,
-                secureCompositionRange = if (isSecure) value.composition else null,
-                onEditCommand = onEditCommand,
-            )
-            session.hasActivePreedit = value.composition?.let { !it.collapsed } ?: false
-            activeSession = session
-            val initialSurrounding = if (!isSecure) {
-                extractSurroundingSnippet(value.text, value.selection, value.composition)
-            } else {
-                null
+    /** Applies one native update to the active editor as a single edit. */
+    fun onNativeImeUpdate(update: NativeImeUpdateData) {
+        val session = activeSession ?: return
+        if (update.sessionId != session.id) return
+        // An update of a composition the user already ended would insert its text a second time.
+        if (endDivergedComposition(session)) return
+
+        fun has(flag: Int) = (update.flags and flag) != 0
+        val editor = session.request.state
+        val edits = ArrayList<TextEditingScope.() -> Unit>()
+        // The editor's state as of the edits queued so far; editText exposes no intermediate state.
+        var composition = session.composingState?.composition
+        var selection = editor.selection
+        var length = if (has(DcompAbi.IME_FLAG_DELETE_SURROUND)) editor.length else 0
+
+        if (has(DcompAbi.IME_FLAG_CLEAR_PREEDIT)) {
+            composition?.let {
+                edits += { commitText("", 1) }
+                selection = TextRange(it.min)
+                length -= it.length
             }
-            pushInitialState(session, initialRect = null, initialSurrounding = initialSurrounding)
+            composition = null
         }
-
-        override fun stopInput() {
-            val cur = activeSession
-            if (cur is ActiveSession.Legacy) {
-                stopSessionIfCurrent(cur)
-            }
+        if (has(DcompAbi.IME_FLAG_DELETE_SURROUND)) {
+            // Not deleteSurroundingTextInCodePoints: for TextFieldValue fields Compose applies its
+            // code point counts as UTF-16 units, which would split surrogate pairs.
+            val target = selection
+            val before = update.deleteBeforeU16.coerceAtMost(target.min)
+            val after = update.deleteAfterU16.coerceAtMost(length - target.max)
+            if (after > 0) edits += { deleteRange(target.max, target.max + after) }
+            if (before > 0) edits += { deleteRange(target.min - before, target.min) }
+            selection = TextRange(target.start - before, target.end - before)
+            val remaining = selection
+            if (before > 0 || after > 0) edits += { setSelection(remaining.start, remaining.end) }
         }
-
-        override fun showSoftwareKeyboard() {}
-
-        override fun hideSoftwareKeyboard() {}
-
-        override fun updateState(oldValue: TextFieldValue?, newValue: TextFieldValue) {
-            val cur = activeSession as? ActiveSession.Legacy ?: return
-            if (cur.isSecure) {
-                cur.secureCompositionRange = newValue.composition
-                if (cur.inImeEdit) {
-                    cur.updatedDuringImeEdit = true
-                    return
-                }
-                val composing = newValue.composition?.let { !it.collapsed } ?: false
-                if (cur.hasActivePreedit && !composing) {
-                    cur.hasActivePreedit = false
-                    backend.resetIme(cur.sessionId)
-                } else {
-                    cur.hasActivePreedit = composing
-                }
-                return
-            }
-            cur.value = newValue
-            if (cur.inImeEdit) {
-                cur.updatedDuringImeEdit = true
-                return
-            }
-            pushSurrounding(
-                cur,
-                extractSurroundingSnippet(newValue.text, newValue.selection, newValue.composition),
-                fromIme = false,
-            )
-            val composing = newValue.composition?.let { !it.collapsed } ?: false
-            if (cur.hasActivePreedit && !composing) {
-                cur.hasActivePreedit = false
-                backend.resetIme(cur.sessionId)
-            } else {
-                cur.hasActivePreedit = composing
-            }
+        if (has(DcompAbi.IME_FLAG_COMMIT)) {
+            edits += { commitText(update.commitText, 1) }
+            selection = TextRange((composition?.min ?: selection.min) + update.commitText.length)
+            composition = null
         }
-
-        override fun notifyFocusedRect(rect: Rect) {
-            val cur = activeSession as? ActiveSession.Legacy ?: return
-            pushCursorRect(cur, rect)
+        if (has(DcompAbi.IME_FLAG_PREEDIT)) {
+            val start = composition?.min ?: selection.min
+            edits += { setComposingText(update.preeditText, 1) }
+            composition = TextRange(start, start + update.preeditText.length)
+            selection = TextRange(composition.end)
         }
-
-        override fun updateTextLayoutResult(
-            textFieldValue: TextFieldValue,
-            offsetMapping: OffsetMapping,
-            textLayoutResult: TextLayoutResult,
-            textFieldToRootTransform: (Matrix) -> Unit,
-            innerTextFieldBounds: Rect,
-            decorationBoxBounds: Rect,
-        ) {
-            val cur = activeSession as? ActiveSession.Legacy ?: return
-            val layoutLen = textLayoutResult.layoutInput.text.length
-            val origOffset = textFieldValue.selection.end.coerceIn(0, textFieldValue.text.length)
-            val transformed = offsetMapping.originalToTransformed(origOffset).coerceIn(0, layoutLen)
-            val localCursor = textLayoutResult.getCursorRect(transformed)
-            val matrix = Matrix().also(textFieldToRootTransform)
-            val rootCursor = matrix.map(localCursor)
-            val targetRect = when {
-                rootCursor.isFinite -> rootCursor
-                innerTextFieldBounds.isFinite -> innerTextFieldBounds
-                decorationBoxBounds.isFinite -> decorationBoxBounds
-                else -> null
-            }
-            pushCursorRect(cur, targetRect)
+        if (has(DcompAbi.IME_FLAG_PREEDIT_CURSOR) && composition != null && update.preeditCursorStart >= 0) {
+            val start = (composition.min + update.preeditCursorStart).coerceAtMost(composition.max)
+            val end = if (update.preeditCursorEnd < 0) start else
+                (composition.min + update.preeditCursorEnd).coerceAtMost(composition.max)
+            if (selection != TextRange(start, end)) edits += { setSelection(start, end) }
         }
+        if (edits.isEmpty()) return
+
+        session.request.editText { edits.forEach { it() } }
+        if (activeSession !== session) return
+
+        session.composingState = if (composition != null) session.readEditor() else null
+        // An InputTransformation that changed the edit has already dropped the composition.
+        if (!endDivergedComposition(session, fromIme = true)) pushSurroundingText(session, fromIme = true)
+        onCompositionDirty()
     }
 
     /**
-     * Escape during an active preedit cancels the composition (and the OS IME's), as native editors do,
-     * instead of reaching the scene or back navigation. False when nothing is being composed.
+     * Escape while composing discards the preedit on both sides, as native editors do. Returns false when nothing is
+     * being composed, and the key goes on to the scene and back navigation.
      */
     fun cancelPreedit(): Boolean {
         val session = activeSession ?: return false
-        if (!session.hasActivePreedit) return false
-        onNativeImeUpdate(
-            NativeImeUpdateData(
-                flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT,
-                sessionId = session.sessionId,
-                commitText = "",
-                preeditText = "",
-                deleteBeforeU16 = 0,
-                deleteAfterU16 = 0,
-                preeditCursorStart = -1,
-                preeditCursorEnd = -1,
+        if (session.composingState == null) return false
+        if (!endDivergedComposition(session)) {
+            onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT,
+                    sessionId = session.id,
+                    commitText = "",
+                    preeditText = "",
+                    deleteBeforeU16 = 0,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = -1,
+                    preeditCursorEnd = -1,
+                )
             )
-        )
-        session.hasActivePreedit = false
-        backend.resetIme(session.sessionId)
+            backend.resetIme(session.id)
+        }
         return true
     }
 
-    /**
-     * Applies one atomic native IME batch (`clear -> delete -> commit -> new preedit / cursor move`)
-     * for the active editor session, rejecting batches stamped with any stale session ID, and
-     * publishes the resulting collapsed surrounding text once with `fromIme = true`.
-     */
-    fun onNativeImeUpdate(update: NativeImeUpdateData) {
-        val session = activeSession ?: return
-        if (update.sessionId != session.sessionId) return
-        if (update.flags == 0) return
-
-        val steps = ArrayList<EditStep>(5)
-        var simText: StringBuilder? = null
-        var simSel = TextRange.Zero
-        var simComp: TextRange? = null
-
-        if (!session.isSecure) {
-            val snap = session.readNonSecureSnapshot()
-            if (snap != null) {
-                simText = StringBuilder(snap.text)
-                simSel = snap.selection
-                simComp = snap.composition
-            }
-        } else {
-            // Read only real composition range metadata (never plaintext or selection) so cancel never
-            // acts on a stale boolean and can never delete an ordinary password selection.
-            simComp = session.readCompositionRange()
-        }
-
-        val hasClear = (update.flags and DcompAbi.IME_FLAG_CLEAR_PREEDIT) != 0
-        val hasDelete = (update.flags and DcompAbi.IME_FLAG_DELETE_SURROUND) != 0 &&
-            (update.deleteBeforeU16 > 0 || update.deleteAfterU16 > 0)
-        val hasCommit = (update.flags and DcompAbi.IME_FLAG_COMMIT) != 0
-        val hasPreedit = (update.flags and DcompAbi.IME_FLAG_PREEDIT) != 0
-        val hasPreeditCursor = (update.flags and DcompAbi.IME_FLAG_PREEDIT_CURSOR) != 0
-
-        fun emitClearIfComposing() {
-            val activeComp = simComp?.takeUnless { it.collapsed } ?: return
-            steps.add(EditStep.ClearPreedit)
-            val sb = simText
-            if (sb != null) {
-                val cMin = activeComp.min.coerceIn(0, sb.length)
-                val cMax = activeComp.max.coerceIn(cMin, sb.length)
-                sb.delete(cMin, cMax)
-                simSel = TextRange(cMin, cMin)
-            }
-            simComp = null
-            session.hasActivePreedit = false
-        }
-
-        // 1. Replace existing preedit with cursor (only when a composition is actually active)
-        if (hasClear) {
-            emitClearIfComposing()
-        }
-
-        // 2. Delete requested surrounding text around [selection.min, selection.max] (non-secure only)
-        if (hasDelete && !session.isSecure) {
-            if (simComp?.collapsed == false) {
-                emitClearIfComposing()
-            }
-            val sb = simText
-            if (sb != null) {
-                val sMin = simSel.min.coerceIn(0, sb.length)
-                val sMax = simSel.max.coerceIn(sMin, sb.length)
-                val beforeU16 = update.deleteBeforeU16.coerceAtMost(sMin)
-                val afterU16 = update.deleteAfterU16.coerceAtMost(sb.length - sMax)
-                if (beforeU16 > 0 || afterU16 > 0) {
-                    val (beforeCp, afterCp) = utf16SurroundingCountsToCodePoints(sb, simSel, beforeU16, afterU16)
-                    steps.add(EditStep.DeleteSurrounding(beforeU16, afterU16, beforeCp, afterCp))
-                    val afterEnd = (sMax + afterU16).coerceAtMost(sb.length)
-                    if (afterEnd > sMax) sb.delete(sMax, afterEnd)
-                    val beforeStart = (sMin - beforeU16).coerceAtLeast(0)
-                    if (sMin > beforeStart) {
-                        val removed = sMin - beforeStart
-                        sb.delete(beforeStart, sMin)
-                        simSel = TextRange(
-                            (simSel.start - removed).coerceIn(0, sb.length),
-                            (simSel.end - removed).coerceIn(0, sb.length),
-                        )
-                    }
-                    simComp = null
-                }
-            }
-        }
-
-        // 3. Insert commit string (ignore empty commit when not composing so normal selections stay intact)
-        if (hasCommit) {
-            val composingNow = (simComp?.collapsed == false)
-            if (update.commitText.isNotEmpty() || composingNow) {
-                steps.add(EditStep.Commit(update.commitText))
-                val sb = simText
-                if (sb != null) {
-                    val start = (simComp?.min ?: simSel.min).coerceIn(0, sb.length)
-                    val end = (simComp?.max ?: simSel.max).coerceIn(start, sb.length)
-                    sb.replace(start, end, update.commitText)
-                    val caret = start + update.commitText.length
-                    simSel = TextRange(caret, caret)
-                }
-                simComp = null
-                session.hasActivePreedit = false
-            }
-        }
-
-        // 4a. Insert new preedit text (or clear active composition if preedit is empty; never touch normal selection)
-        if (hasPreedit) {
-            if (update.preeditText.isEmpty()) {
-                emitClearIfComposing()
-            } else {
-                val baseStart = simText?.let { sb -> (simComp?.min ?: simSel.min).coerceIn(0, sb.length) }
-                steps.add(EditStep.SetPreedit(update.preeditText))
-                val sb = simText
-                if (sb != null && baseStart != null) {
-                    val end = (simComp?.max ?: simSel.max).coerceIn(baseStart, sb.length)
-                    sb.replace(baseStart, end, update.preeditText)
-                    simComp = TextRange(baseStart, baseStart + update.preeditText.length)
-                    val defaultCaret = baseStart + update.preeditText.length
-                    simSel = TextRange(defaultCaret, defaultCaret)
-                    if (hasPreeditCursor && update.preeditCursorStart in 0..update.preeditText.length) {
-                        val selStart = baseStart + update.preeditCursorStart
-                        val selEnd = baseStart + (
-                            if (update.preeditCursorEnd in 0..update.preeditText.length) {
-                                update.preeditCursorEnd
-                            } else {
-                                update.preeditCursorStart
-                            }
-                        )
-                        if (selStart != defaultCaret || selEnd != defaultCaret) {
-                            steps.add(EditStep.SetSelection(selStart, selEnd))
-                            simSel = TextRange(selStart, selEnd)
-                        }
-                    }
-                } else {
-                    simComp = TextRange(0, update.preeditText.length)
-                }
-                session.hasActivePreedit = true
-            }
-        } else if (hasPreeditCursor && !session.isSecure) {
-            // 4b. Cursor-only update (e.g. Windows GCS_CURSORPOS without GCS_COMPSTR): move inline caret
-            // inside the active composition without replacing the composing string.
-            val activeComp = simComp?.takeUnless { it.collapsed }
-            if (activeComp != null && update.preeditCursorStart >= 0) {
-                val compLen = activeComp.length
-                val relStart = update.preeditCursorStart.coerceIn(0, compLen)
-                val relEnd = (if (update.preeditCursorEnd >= 0) update.preeditCursorEnd else relStart).coerceIn(0, compLen)
-                val selStart = activeComp.min + relStart
-                val selEnd = activeComp.min + relEnd
-                if (selStart != simSel.start || selEnd != simSel.end) {
-                    steps.add(EditStep.SetSelection(selStart, selEnd))
-                    simSel = TextRange(selStart, selEnd)
-                }
-            }
-        }
-
-        if (steps.isEmpty()) {
-            session.hasActivePreedit = (simComp?.collapsed == false)
-            return
-        }
-
-        session.inImeEdit = true
-        if (session is ActiveSession.Legacy) {
-            session.updatedDuringImeEdit = false
-        }
-        try {
-            session.applyBatch(steps)
-        } finally {
-            session.inImeEdit = false
-        }
-
-        // 5. Reconcile post-edit composition range (all fields) and publish collapsed surrounding
-        //    text once with fromIme = true (non-secure fields only).
-        if (activeSession === session) {
-            if (session.isSecure) {
-                when (session) {
-                    is ActiveSession.Modern -> {
-                        val postComp = session.request.state.composition
-                        session.hasActivePreedit = postComp?.let { !it.collapsed } ?: false
-                    }
-                    is ActiveSession.Legacy -> {
-                        if (session.updatedDuringImeEdit) {
-                            session.hasActivePreedit = session.secureCompositionRange?.let { !it.collapsed } ?: false
-                        } else {
-                            session.secureCompositionRange = simComp
-                            session.hasActivePreedit = simComp?.let { !it.collapsed } ?: false
-                        }
-                    }
-                }
-            } else {
-                val postSnippet = when (session) {
-                    is ActiveSession.Modern -> {
-                        val st = session.request.state
-                        session.hasActivePreedit = st.composition?.let { !it.collapsed } ?: false
-                        extractSurroundingSnippet(st.text, st.selection, st.composition)
-                    }
-                    is ActiveSession.Legacy -> {
-                        val updatedVal = if (session.updatedDuringImeEdit) session.value else null
-                        if (updatedVal != null) {
-                            session.hasActivePreedit = updatedVal.composition?.let { !it.collapsed } ?: false
-                            extractSurroundingSnippet(updatedVal.text, updatedVal.selection, updatedVal.composition)
-                        } else {
-                            val sb = simText
-                            if (sb != null) {
-                                val predictedText = sb.toString()
-                                session.value = TextFieldValue(predictedText, simSel, simComp)
-                                extractSurroundingSnippet(predictedText, simSel, simComp)
-                            } else {
-                                null
-                            }
-                        }
-                    }
-                }
-                if (postSnippet != null) {
-                    pushSurrounding(session, postSnippet, fromIme = true)
-                }
-            }
-        }
-
-        onCompositionDirty()
+    private fun TextEditingScope.deleteRange(start: Int, end: Int) {
+        setComposingRegion(start, end)
+        commitText("", 1)
     }
+
+    /**
+     * Ends the composition on both sides if the editor changed since the last native update. The
+     * composition range alone does not tell: Compose keeps it when a click moves the caret, and still
+     * reports it after dropping it internally because `onValueChange` rewrote the text.
+     */
+    private fun endDivergedComposition(session: Session, fromIme: Boolean = false): Boolean {
+        val expected = session.composingState ?: return false
+        val actual = session.readEditor()
+        if (actual.composition != null && actual == expected) return false
+        session.composingState = null
+        if (actual.composition != null) session.request.editText { finishComposingText() }
+        pushSurroundingText(session, fromIme)
+        backend.resetIme(session.id)
+        return true
+    }
+
+    /** Null when the platform IME does not use it, and for password fields. */
+    private fun surroundingText(session: Session): SurroundingSnippet? {
+        if (!backend.usesSurroundingText) return null
+        val editor = session.readEditor()
+        val text = editor.text ?: return null
+        // Outside a native composition, leftover composing text is ordinary text to the IME.
+        return extractSurroundingSnippet(text, editor.selection, session.composingState?.composition)
+    }
+
+    private fun pushSurroundingText(session: Session, fromIme: Boolean) {
+        val snippet = surroundingText(session) ?: return
+        if (snippet == session.lastSurrounding) return
+        session.lastSurrounding = snippet
+        pushState(session, rect = null, snippet, fromIme)
+    }
+
+    private fun pushState(
+        session: Session,
+        rect: IntRect?,
+        surrounding: SurroundingSnippet?,
+        fromIme: Boolean = false,
+    ) {
+        backend.setImeState(
+            NativeImeStateData(
+                enabled = true,
+                sessionId = session.id,
+                purpose = session.purpose,
+                hasCursorRect = rect != null,
+                cursorXPx = rect?.left ?: 0,
+                cursorYPx = rect?.top ?: 0,
+                cursorWPx = rect?.width ?: 0,
+                cursorHPx = rect?.height ?: 0,
+                hasSurrounding = surrounding != null,
+                surroundingText = surrounding?.text ?: "",
+                surroundingCursor = surrounding?.cursorUtf16 ?: 0,
+                surroundingAnchor = surrounding?.anchorUtf16 ?: 0,
+                fromIme = fromIme,
+            )
+        )
+    }
+
+    // TextFieldValue fields report Rect.Zero until their first layout.
+    private fun cursorRect(request: PlatformTextInputMethodRequest): IntRect? =
+        (request.focusedRectInRoot() ?: request.textFieldRectInRoot())
+            ?.takeIf { it.isFinite && it != Rect.Zero }
+            ?.roundToIntRect()
 }

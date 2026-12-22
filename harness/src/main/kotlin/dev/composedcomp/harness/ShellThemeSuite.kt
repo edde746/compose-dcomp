@@ -3,14 +3,11 @@ package dev.composedcomp.harness
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
-import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.WindowSystemTheme
-import dev.composedcomp.runDirectCompositionWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -26,7 +23,6 @@ import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import java.time.Instant
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -40,8 +36,6 @@ private const val SETTINGS_PROCESS = "settings-process"
 private const val WM_SETTINGCHANGE = 0x001A
 private const val LIGHT_SCHEME = "BreezeLight"
 private const val DARK_SCHEME = "BreezeDark"
-
-private val isWindows = System.getProperty("os.name", "").lowercase(Locale.ROOT).contains("win")
 
 /**
  * `shelltheme` (opt-in, not in `all`): `shellTheme` and `systemTheme` follow a live change of the desktop's colour
@@ -101,47 +95,33 @@ private fun restoreShellThemeLeftover(): Boolean {
 private fun runWindowsShellTheme() {
     println("[shelltheme] Testing that shellTheme follows SystemUsesLightTheme live, apart from systemTheme...")
     val original = journalShellValue()
-    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme")
-    val failure = AtomicReference<String?>("the suite didn't run")
     try {
-        runDirectCompositionWindow(
-            state = state,
-            config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
-            onCloseRequest = { state.close() },
+        harnessWindow(
+            state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme"),
+            config = harnessConfig(widthDp = 480, heightDp = 320),
         ) {
-            Box(Modifier.fillMaxSize())
-            LaunchedEffect(Unit) {
-                try {
-                    // Unset reads as Unknown, as compose-dcomp has no value to read.
-                    val expected = shellThemeOf(original)
-                    check(state.shellTheme == expected) { "shellTheme ${state.shellTheme} at start, $SHELL_VALUE ${original ?: UNSET}" }
-                    val apps = state.systemTheme
-                    val flipped = RegistryValue.dword(if (original?.dword == 0) 1 else 0)
-                    Win32Registry.set(PERSONALIZE, SHELL_VALUE, flipped)
-                    notifyImmersiveColorSet(hwnd)
-                    val want = shellThemeOf(flipped)
-                    check(awaitThemes(state, shell = want)) { "shellTheme ${state.shellTheme} after $SHELL_VALUE $flipped, want $want" }
-                    // Held a moment: systemTheme stays the apps' through it.
-                    delay(300L)
-                    check(state.systemTheme == apps) { "systemTheme moved to ${state.systemTheme} with the shell's value alone" }
-                    println("[shelltheme] $SHELL_VALUE $flipped -> shellTheme=${state.shellTheme}, systemTheme=${state.systemTheme}")
-                    Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
-                    notifyImmersiveColorSet(hwnd)
-                    check(awaitThemes(state, shell = expected)) { "shellTheme ${state.shellTheme} after restoring, want $expected" }
-                    println("[shelltheme] $SHELL_VALUE ${original ?: UNSET} again -> shellTheme=${state.shellTheme}")
-                    failure.set(null)
-                } catch (e: Throwable) {
-                    failure.set(e.message ?: e.toString())
-                } finally {
-                    state.close()
-                }
-            }
+            val state = windowState
+            // Unset reads as Unknown, as compose-dcomp has no value to read.
+            val expected = shellThemeOf(original)
+            check(state.shellTheme == expected) { "shellTheme ${state.shellTheme} at start, $SHELL_VALUE ${original ?: UNSET}" }
+            val apps = state.systemTheme
+            val flipped = RegistryValue.dword(if (original?.dword == 0) 1 else 0)
+            Win32Registry.set(PERSONALIZE, SHELL_VALUE, flipped)
+            notifyImmersiveColorSet(nativeSurfaceHandle)
+            val want = shellThemeOf(flipped)
+            check(awaitThemes(state, shell = want)) { "shellTheme ${state.shellTheme} after $SHELL_VALUE $flipped, want $want" }
+            // Held a moment: systemTheme stays the apps' through it.
+            delay(300L)
+            check(state.systemTheme == apps) { "systemTheme moved to ${state.systemTheme} with the shell's value alone" }
+            println("[shelltheme] $SHELL_VALUE $flipped -> shellTheme=${state.shellTheme}, systemTheme=${state.systemTheme}")
+            Win32Registry.set(PERSONALIZE, SHELL_VALUE, original)
+            notifyImmersiveColorSet(nativeSurfaceHandle)
+            check(awaitThemes(state, shell = expected)) { "shellTheme ${state.shellTheme} after restoring, want $expected" }
+            println("[shelltheme] $SHELL_VALUE ${original ?: UNSET} again -> shellTheme=${state.shellTheme}")
         }
     } finally {
         putBackShellValue(original)
     }
-    failure.get()?.let { error("[shelltheme] failed: $it") }
-    println("[shelltheme] PASSED")
 }
 
 /**
@@ -155,62 +135,52 @@ private fun runWindowsShellTheme() {
  * `Custom.theme` and point `CurrentTheme` there). The script refuses to start while Settings is running, and closes
  * or stops only the Settings it started.
  */
+internal fun runShellThemeSettingsSuite() {
+    windowsOnly()
+    ShellThemeLock.hold(::runWindowsSettings)
+}
+
 @OptIn(UnsafeNativeHandleApi::class)
-internal fun runShellThemeSettingsSuite() = ShellThemeLock.hold {
-    check(isWindows) { "shelltheme-settings is Windows' Settings app" }
+private fun runWindowsSettings() {
     restoreShellThemeLeftover()
     println("[shelltheme-settings] Testing that shellTheme follows Settings' \"Choose your default Windows mode\"...")
     val script = Path.of("scripts", "settings_windows_mode.ps1").toAbsolutePath()
     check(Files.isRegularFile(script)) { "$script is missing: run from the repository's root" }
     val original = journalShellValue(withSettingsSideEffects = true)
     val apps = Win32Registry.read(PERSONALIZE, APPS_VALUE)
-    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme (Settings)")
-    val failure = AtomicReference<String?>("the suite didn't run")
     try {
-        runDirectCompositionWindow(
-            state = state,
-            config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
-            onCloseRequest = { state.close() },
+        harnessWindow(
+            state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme (Settings)"),
+            config = harnessConfig(widthDp = 480, heightDp = 320),
         ) {
-            Box(Modifier.fillMaxSize())
-            LaunchedEffect(Unit) {
-                val trace = Win32MessageTrace.install(hwnd)
-                try {
-                    val start = state.shellTheme
-                    val appsTheme = state.systemTheme
-                    val (mode, want) = if (start == WindowSystemTheme.Dark) "Light" to WindowSystemTheme.Light else "Dark" to WindowSystemTheme.Dark
-                    val back = if (start == WindowSystemTheme.Dark) "Dark" else "Light"
-                    for ((step, expected) in listOf(mode to want, back to (if (start == WindowSystemTheme.Unknown) WindowSystemTheme.Light else start))) {
-                        trace.messages.clear()
-                        val out = withContext(Dispatchers.IO) { setWindowsModeInSettings(script, step) }
-                        out.lineSequence().filter { it.isNotBlank() }.forEach { println("  [settings] $it") }
-                        check(awaitThemes(state, shell = expected, tries = 200)) {
-                            "shellTheme ${state.shellTheme} after Settings set the Windows mode to $step, want $expected; the window received ${trace.messages.toList()}"
-                        }
-                        delay(500L)
-                        val received = trace.messages.toList()
-                        println("[shelltheme-settings] Windows mode $step: $SHELL_VALUE ${Win32Registry.read(PERSONALIZE, SHELL_VALUE) ?: UNSET} -> shellTheme=${state.shellTheme}, systemTheme=${state.systemTheme}")
-                        println("[shelltheme-settings] the window received: ${received.joinToString()}")
-                        check(received.any { it.name == "WM_SETTINGCHANGE" && it.text == "ImmersiveColorSet" }) {
-                            "the window received no WM_SETTINGCHANGE \"ImmersiveColorSet\" from Settings: $received"
-                        }
-                        check(state.systemTheme == appsTheme) { "systemTheme moved to ${state.systemTheme} with the Windows mode alone" }
-                        check(Win32Registry.read(PERSONALIZE, APPS_VALUE) == apps) { "$APPS_VALUE changed: Settings changed more than the Windows mode" }
+            val state = windowState
+            Win32MessageTrace.install(nativeSurfaceHandle).use { trace ->
+                val start = state.shellTheme
+                val appsTheme = state.systemTheme
+                val (mode, want) = if (start == WindowSystemTheme.Dark) "Light" to WindowSystemTheme.Light else "Dark" to WindowSystemTheme.Dark
+                val back = if (start == WindowSystemTheme.Dark) "Dark" else "Light"
+                for ((step, expected) in listOf(mode to want, back to (if (start == WindowSystemTheme.Unknown) WindowSystemTheme.Light else start))) {
+                    trace.messages.clear()
+                    val out = withContext(Dispatchers.IO) { setWindowsModeInSettings(script, step) }
+                    out.lineSequence().filter { it.isNotBlank() }.forEach { println("  [settings] $it") }
+                    check(awaitThemes(state, shell = expected, tries = 200)) {
+                        "shellTheme ${state.shellTheme} after Settings set the Windows mode to $step, want $expected; the window received ${trace.messages.toList()}"
                     }
-                    failure.set(null)
-                } catch (e: Throwable) {
-                    failure.set(e.message ?: e.toString())
-                } finally {
-                    trace.close()
-                    state.close()
+                    delay(500L)
+                    val received = trace.messages.toList()
+                    println("[shelltheme-settings] Windows mode $step: $SHELL_VALUE ${Win32Registry.read(PERSONALIZE, SHELL_VALUE) ?: UNSET} -> shellTheme=${state.shellTheme}, systemTheme=${state.systemTheme}")
+                    println("[shelltheme-settings] the window received: ${received.joinToString()}")
+                    check(received.any { it.name == "WM_SETTINGCHANGE" && it.text == "ImmersiveColorSet" }) {
+                        "the window received no WM_SETTINGCHANGE \"ImmersiveColorSet\" from Settings: $received"
+                    }
+                    check(state.systemTheme == appsTheme) { "systemTheme moved to ${state.systemTheme} with the Windows mode alone" }
+                    check(Win32Registry.read(PERSONALIZE, APPS_VALUE) == apps) { "$APPS_VALUE changed: Settings changed more than the Windows mode" }
                 }
             }
         }
     } finally {
         putBackShellValue(original)
     }
-    failure.get()?.let { error("[shelltheme-settings] failed: $it") }
-    println("[shelltheme-settings] PASSED")
 }
 
 /** Runs the UI Automation script that sets Settings' "Choose your default Windows mode" to [mode]; its output. */
@@ -468,7 +438,7 @@ private fun checkSettingsGone() {
 /** What Windows sends every top-level window as the colour settings change. */
 private fun notifyImmersiveColorSet(hwnd: Long) = Arena.ofConfined().use { a ->
     val area = a.allocateFrom("ImmersiveColorSet", Charsets.UTF_16LE)
-    Win32TestBridge.sendMessage(hwnd, WM_SETTINGCHANGE, 0L, area.address())
+    Win32.sendMessage(hwnd, WM_SETTINGCHANGE, 0L, area.address())
 }
 
 // Linux (KDE Plasma)
@@ -521,14 +491,14 @@ private fun runLinuxShellTheme() {
             put("QT_QPA_PLATFORMTHEME", "kde")
             put("WAYLAND_DISPLAY", if (display.startsWith("/")) display else Path.of(runtime, display).toString())
         }
-        val r = runSubprocess(
-            mainClass = "dev.composedcomp.harness.HarnessMainKt",
-            extraJvmArgs = emptyList(),
-            appArgs = listOf("shelltheme-session"),
+        val r = runHarnessChild(
+            "probe-shelltheme",
             timeoutSeconds = 180L,
             wrapper = listOf("unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child", "dbus-run-session", "--"),
-            environment = environment,
-        )
+        ) {
+            it.clear()
+            it.putAll(environment)
+        }
         r.output.lineSequence().filter { it.startsWith("[shelltheme") }.forEach { println("  $it") }
         check(r.exitCode == 0) { "[shelltheme] the session's run failed (exit ${r.exitCode}):\n${r.output.takeLast(3000)}" }
     } finally {
@@ -537,7 +507,6 @@ private fun runLinuxShellTheme() {
         check(changed.isEmpty()) { "[shelltheme] the account's colour files changed during the run: $changed" }
         println("[shelltheme] the account's ${account.size} colour files are byte for byte as before (${account.count { it.value != null }} present, the rest absent)")
     }
-    println("[shelltheme] PASSED")
 }
 
 private const val SESSION_PREFIX = "session-"
@@ -578,7 +547,7 @@ private fun deleteKilledSessions(root: Path) {
     }
 }
 
-/** `shelltheme-session`: the Linux check proper, in the session [runLinuxShellTheme] made for it. */
+/** `probe-shelltheme`: the Linux check proper, in the session [runLinuxShellTheme] made for it. */
 internal fun runShellThemeSession() {
     // Ends with the run that started it: its stdin is a pipe from that JVM, which closes when it ends, however it ends,
     // and this JVM's end ends the session (dbus-run-session, the PID namespace's first process).
@@ -587,47 +556,37 @@ internal fun runShellThemeSession() {
         Runtime.getRuntime().halt(3)
     }, "shelltheme-parent-watch").apply { isDaemon = true }.start()
     check(System.getenv("XDG_CONFIG_HOME")?.contains("compose-dcomp-shelltheme") == true) {
-        "shelltheme-session runs only in the session the shelltheme suite makes for it"
+        "probe-shelltheme runs only in the session the shelltheme suite makes for it"
     }
     val schemes = colorSchemes()
     val original = checkNotNull(schemes.current) { "[shelltheme] plasma-apply-colorscheme names no current colour scheme" }
     check(LIGHT_SCHEME in schemes.all && DARK_SCHEME in schemes.all) { "[shelltheme] $LIGHT_SCHEME or $DARK_SCHEME isn't installed (${schemes.all})" }
     println("[shelltheme] the session's colour scheme is $original")
-    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme")
     val composedDark = AtomicReference<Boolean?>(null)
-    val failure = AtomicReference<String?>("the suite didn't run")
-    runDirectCompositionWindow(
-        state = state,
-        config = DirectCompositionConfig(title = state.title, widthDp = 480, heightDp = 320),
-        onCloseRequest = { state.close() },
+    harnessWindow(
+        state = DirectCompositionWindowState(initialTitle = "compose-dcomp shell theme"),
+        config = harnessConfig(widthDp = 480, heightDp = 320),
+        content = {
+            val dark = isSystemInDarkTheme()
+            SideEffect { composedDark.set(dark) }
+            Box(Modifier.fillMaxSize())
+        },
     ) {
-        val dark = isSystemInDarkTheme()
-        SideEffect { composedDark.set(dark) }
-        Box(Modifier.fillMaxSize())
-        LaunchedEffect(Unit) {
-            try {
-                // The portal's first read is asynchronous, and the portal is D-Bus activated on it.
-                repeat(200) { if (state.systemTheme == WindowSystemTheme.Unknown) delay(50L) }
-                val start = state.systemTheme
-                check(start != WindowSystemTheme.Unknown) { "the portal reports no colour-scheme preference (systemTheme Unknown)" }
-                check(state.shellTheme == start) { "shellTheme ${state.shellTheme} at start, systemTheme $start" }
-                val (target, want) = if (start == WindowSystemTheme.Dark) LIGHT_SCHEME to WindowSystemTheme.Light else DARK_SCHEME to WindowSystemTheme.Dark
-                for ((scheme, expected) in listOf(target to want, original to start)) {
-                    withContext(Dispatchers.IO) { plasmaApplyColorScheme(scheme) }
-                    check(awaitThemes(state, shell = expected, system = expected, composedDark = composedDark, tries = 200)) {
-                        "after $scheme: systemTheme ${state.systemTheme}, shellTheme ${state.shellTheme}, isSystemInDarkTheme() ${composedDark.get()}; want $expected"
-                    }
-                    println("[shelltheme] $scheme -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}, isSystemInDarkTheme()=${composedDark.get()}")
-                }
-                failure.set(null)
-            } catch (e: Throwable) {
-                failure.set(e.message ?: e.toString())
-            } finally {
-                state.close()
+        val state = windowState
+        // The portal's first read is asynchronous, and the portal is D-Bus activated on it.
+        repeat(200) { if (state.systemTheme == WindowSystemTheme.Unknown) delay(50L) }
+        val start = state.systemTheme
+        check(start != WindowSystemTheme.Unknown) { "the portal reports no colour-scheme preference (systemTheme Unknown)" }
+        check(state.shellTheme == start) { "shellTheme ${state.shellTheme} at start, systemTheme $start" }
+        val (target, want) = if (start == WindowSystemTheme.Dark) LIGHT_SCHEME to WindowSystemTheme.Light else DARK_SCHEME to WindowSystemTheme.Dark
+        for ((scheme, expected) in listOf(target to want, original to start)) {
+            withContext(Dispatchers.IO) { plasmaApplyColorScheme(scheme) }
+            check(awaitThemes(state, shell = expected, system = expected, composedDark = composedDark, tries = 200)) {
+                "after $scheme: systemTheme ${state.systemTheme}, shellTheme ${state.shellTheme}, isSystemInDarkTheme() ${composedDark.get()}; want $expected"
             }
+            println("[shelltheme] $scheme -> systemTheme=${state.systemTheme}, shellTheme=${state.shellTheme}, isSystemInDarkTheme()=${composedDark.get()}")
         }
     }
-    failure.get()?.let { error("[shelltheme] failed: $it") }
 }
 
 private class ColorSchemes(val all: List<String>, val current: String?)
@@ -641,7 +600,7 @@ private fun colorSchemes(): ColorSchemes {
 
 /** Runs plasma-apply-colorscheme with [arg] (no display connection: it writes kdeglobals and notifies over D-Bus). */
 private fun plasmaApplyColorScheme(arg: String): String {
-    val r = runCommand(listOf("plasma-apply-colorscheme", arg), timeoutSeconds = 30L, environment = mapOf("QT_QPA_PLATFORM" to "offscreen"))
+    val r = runCommand(listOf("plasma-apply-colorscheme", arg), timeoutSeconds = 30L) { it["QT_QPA_PLATFORM"] = "offscreen" }
     check(r.exitCode == 0) { "plasma-apply-colorscheme $arg failed (exit ${r.exitCode}): ${r.output}" }
     return r.output
 }

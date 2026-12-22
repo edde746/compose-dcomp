@@ -58,6 +58,7 @@ internal class SkikoD3D12SurfaceHost(
         private set
 
     init {
+        // Waits for the prewarm thread's load if it is still running.
         Library.load()
         try {
             createContextAndSurfaces()
@@ -151,19 +152,15 @@ internal class SkikoD3D12SurfaceHost(
                         sampleCnt = 1,
                         levelCnt = 1,
                     )
-                    val surface = Surface.makeFromBackendRenderTarget(
+                    renderTargets[i] = rt
+                    surfaces[i] = Surface.makeFromBackendRenderTarget(
                         context = ctx,
                         rt = rt,
                         origin = SurfaceOrigin.TOP_LEFT,
                         colorFormat = SurfaceColorFormat.BGRA_8888,
                         colorSpace = ColorSpace.sRGB,
                         surfaceProps = props,
-                    ) ?: run {
-                        rt.close()
-                        error("Surface.makeFromBackendRenderTarget returned null for D3D12 backbuffer $i (${width}x${height})")
-                    }
-                    renderTargets[i] = rt
-                    surfaces[i] = surface
+                    ) ?: error("Surface.makeFromBackendRenderTarget returned null for D3D12 backbuffer $i (${width}x${height})")
                 }
             } else {
                 val rt = BackendRenderTarget.makeGL(
@@ -174,19 +171,15 @@ internal class SkikoD3D12SurfaceHost(
                     fbId = glFboId,
                     fbFormat = glFormat,
                 )
-                val surface = Surface.makeFromBackendRenderTarget(
+                renderTargets[0] = rt
+                surfaces[0] = Surface.makeFromBackendRenderTarget(
                     context = ctx,
                     rt = rt,
                     origin = SurfaceOrigin.BOTTOM_LEFT,
                     colorFormat = SurfaceColorFormat.RGBA_8888,
                     colorSpace = ColorSpace.sRGB,
                     surfaceProps = props,
-                ) ?: run {
-                    rt.close()
-                    error("Surface.makeFromBackendRenderTarget returned null for Wayland EGL FBO $glFboId (${width}x${height})")
-                }
-                renderTargets[0] = rt
-                surfaces[0] = surface
+                ) ?: error("Surface.makeFromBackendRenderTarget returned null for Wayland EGL FBO $glFboId (${width}x${height})")
             }
             widthPx = width
             heightPx = height
@@ -231,12 +224,10 @@ internal class SkikoD3D12SurfaceHost(
         return DcompAbi.OK
     }
 
-    fun hasValidSurfaces(): Boolean =
-        surfaces.isNotEmpty() && surfaces.all { it != null }
-
     fun surfaceForBackbuffer(index: Int): Surface =
         checkNotNull(surfaces[index]) { "Surface for backbuffer $index is not initialized" }
 
+    /** May be called again after a failed or throwing attempt. */
     fun recreateAfterDeviceLost(preferWarp: Boolean): Int {
         // Abandon context so Skia does not attempt GPU calls on a removed device / lost EGL context
         directContext?.abandon()

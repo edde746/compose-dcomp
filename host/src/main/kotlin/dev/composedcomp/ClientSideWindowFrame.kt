@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,7 +84,7 @@ public fun ClientSideWindowFrame(
     val isNormal = (mode == WindowPlacementMode.Normal)
     val isMaximized = (mode == WindowPlacementMode.Maximized)
 
-    val useDark = windowState.darkTitleBar || isSystemInDarkTheme()
+    val useDark = windowState.darkTitleBar
     val barBg = if (useDark) Color(0xFF1E222B) else Color(0xFFF2F3F5)
     val barFg = if (useDark) Color(0xFFE6EAF0) else Color(0xFF1F2329)
     val barMuted = if (useDark) Color(0xFF9EA6B2) else Color(0xFF5A6270)

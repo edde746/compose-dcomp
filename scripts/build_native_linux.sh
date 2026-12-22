@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
+# Builds and tests libdcomp_host.so and libdcomp_testkit.so into native/build/<x64|arm64>/.
 set -euo pipefail
 
 CONFIG="${1:-Release}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-NATIVE_DIR="$REPO_ROOT/native"
-BUILD_DIR="$NATIVE_DIR/build"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "$(uname -m)" in
+    x86_64) ARCH=x64 ;;
+    aarch64) ARCH=arm64 ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+BUILD_DIR="$REPO_ROOT/native/build/$ARCH"
 
-# Window icons need xdg-toplevel-icon-v1 (wayland-protocols >= 1.37): this build, CI's and the harness's, requires it.
-cmake -S "$NATIVE_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" -DDCOMP_REQUIRE_XDG_TOPLEVEL_ICON=ON
-cmake --build "$BUILD_DIR" --config "$CONFIG"
+cmake -S "$REPO_ROOT/native" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" \
+    -DDCOMP_REQUIRE_XDG_TOPLEVEL_ICON=ON
+cmake --build "$BUILD_DIR"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
-ls -lh "$BUILD_DIR/libdcomp_host.so"
+ls -lh "$BUILD_DIR"/*.so

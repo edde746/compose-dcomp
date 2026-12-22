@@ -1,18 +1,14 @@
+# Runs a script in the logged-on user's desktop session through a one-shot scheduled task, so that an SSH session can
+# open real windows. Prints the script's output and returns its exit code.
 param(
     [Parameter(Mandatory=$true)][string]$ScriptPath,
-    [string]$LogPath = "",
+    [Parameter(Mandatory=$true)][string]$LogPath,
     [int]$TimeoutSec = 180
 )
 $ErrorActionPreference = "Stop"
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if ([string]::IsNullOrWhiteSpace($LogPath)) {
-    $LogPath = Join-Path $env:TEMP "compose-dcomp-run.log"
-}
 $logDir = Split-Path -Parent $LogPath
-if ($logDir -and -not (Test-Path $logDir)) {
-    New-Item -ItemType Directory -Force $logDir | Out-Null
-}
+New-Item -ItemType Directory -Force $logDir | Out-Null
 
 $taskName = "ComposeDcompRun_" + ([Guid]::NewGuid().ToString("N").Substring(0, 8))
 $exitFile = "$LogPath.exit"
@@ -21,14 +17,14 @@ if (Test-Path $LogPath) { Remove-Item $LogPath -Force }
 if (Test-Path $exitFile) { Remove-Item $exitFile -Force }
 if (Test-Path $pidFile) { Remove-Item $pidFile -Force }
 
-# Ending the task (schtasks /End) stops its wrapper alone: what the wrapper started (the JVM) would run on.
+# schtasks /End stops only the wrapper and would leave the JVM it started running.
 function Stop-ProcessTree([int]$ProcessId) {
     Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" | ForEach-Object { Stop-ProcessTree $_.ProcessId }
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
 }
 
 $wrapper = Join-Path $logDir "_wrapper_$taskName.ps1"
-@"
+$wrapperText = @"
 `$ErrorActionPreference = "Continue"
 Set-Content -Path "$pidFile" -Value `$PID -NoNewline
 try {
@@ -39,8 +35,12 @@ try {
     `$_ | Out-String | Add-Content "$LogPath"
     `$code = 1
 }
-Set-Content -Path "$exitFile" -Value `$code -NoNewline
-"@ | Set-Content -Path $wrapper -Encoding ascii
+# Renamed into place so the waiting process never reads a half-written file
+Set-Content -Path "$exitFile.tmp" -Value `$code -NoNewline
+Move-Item "$exitFile.tmp" "$exitFile"
+"@
+# Windows PowerShell reads scripts as ANSI unless they carry a BOM
+[System.IO.File]::WriteAllText($wrapper, $wrapperText, [System.Text.UTF8Encoding]::new($true))
 
 $psExe = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 $tr = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$wrapper`""

@@ -4,23 +4,23 @@
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-extern char** environ;
+// libwayland's default per-message limit is 4096 bytes including the header; exceeding it kills the connection.
+constexpr size_t kMaxWireStringBytes = 4000;
 
-// ---- Monotonic time & UTF-16 <-> UTF-8 helpers ----
+// ---- Monotonic time, event & string helpers ----
 
 uint64_t wl_now_ms() {
     struct timespec ts{};
@@ -37,7 +37,41 @@ void wl_emit_event(DcompWindow* win, const DcompEvent& ev) {
     win->on_event(win->user_data, &copy);
 }
 
-// ---- XKB key identity & modifier helpers live in wl_keymap.h ----
+// Widens a compositor timestamp (32-bit ms, undefined base) onto our 64-bit monotonic clock. A compositor
+// using another clock yields an implausible age; delivery time is used then.
+static uint64_t event_time_ms(uint32_t time_ms) {
+    const uint64_t now = wl_now_ms();
+    const uint32_t age = static_cast<uint32_t>(now) - time_ms;
+    return (age < 60000u) ? now - age : now;
+}
+
+static DcompEvent input_event(const DcompWindow* win, DcompEventType type, uint64_t time_ms) {
+    DcompEvent ev{};
+    ev.type = type;
+    ev.modifiers = win->modifiers;
+    ev.buttons_mask = win->active_mouse_buttons;
+    ev.f0 = win->pointer_x_px;
+    ev.f1 = win->pointer_y_px;
+    ev.timestamp_ms = time_ms;
+    return ev;
+}
+
+static void emit_state_changed(DcompWindow* win, int32_t mode) {
+    DcompEvent ev{};
+    ev.type = DCOMP_EVENT_STATE_CHANGED;
+    ev.i0 = mode;
+    wl_emit_event(win, ev);
+}
+
+static std::string wire_string(const uint16_t* utf16) {
+    std::string s = wl_utf16_to_utf8(utf16);
+    if (s.size() > kMaxWireStringBytes) {
+        size_t end = kMaxWireStringBytes;
+        while (end > 0 && (static_cast<uint8_t>(s[end]) & 0xC0u) == 0x80u) --end;
+        s.resize(end);
+    }
+    return s;
+}
 
 // ---- Cursor helper ----
 
@@ -73,7 +107,7 @@ static const char* cursor_id_to_theme_name(int32_t cursor_id) {
     }
 }
 
-void wl_window_update_cursor(DcompWindow* win) {
+static void update_cursor(DcompWindow* win) {
     if (!win || !win->pointer || !win->pointer_inside) return;
 
     if (win->cursor_id == DCOMP_CURSOR_NONE) {
@@ -91,13 +125,19 @@ void wl_window_update_cursor(DcompWindow* win) {
         return;
     }
 
-    const int32_t int_scale = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(win->dpi_scale)));
+    const int32_t int_scale = static_cast<int32_t>((win->scale120 + 119u) / 120u);
     if ((!win->cursor_theme || win->cursor_theme_scale != int_scale) && win->shm) {
         if (win->cursor_theme) {
             wl_cursor_theme_destroy(win->cursor_theme);
             win->cursor_theme = nullptr;
         }
-        win->cursor_theme = wl_cursor_theme_load(nullptr, 24 * int_scale, win->shm);
+        int size = 24;
+        if (const char* env_size = std::getenv("XCURSOR_SIZE")) {
+            int parsed = 0;
+            const auto res = std::from_chars(env_size, env_size + std::strlen(env_size), parsed);
+            if (res.ec == std::errc() && parsed > 0 && parsed <= 256) size = parsed;
+        }
+        win->cursor_theme = wl_cursor_theme_load(std::getenv("XCURSOR_THEME"), size * int_scale, win->shm);
         win->cursor_theme_scale = int_scale;
     }
     if (!win->cursor_surface && win->compositor) {
@@ -113,71 +153,132 @@ void wl_window_update_cursor(DcompWindow* win) {
     wl_buffer* buf = wl_cursor_image_get_buffer(img);
     if (!buf) return;
 
+    // Themes return the nearest size they have; a buffer not divisible by its scale is a protocol error.
+    int32_t buffer_scale = int_scale;
+    while (img->width % static_cast<uint32_t>(buffer_scale) != 0 ||
+           img->height % static_cast<uint32_t>(buffer_scale) != 0) {
+        --buffer_scale;
+    }
     wl_pointer_set_cursor(
         win->pointer,
         win->pointer_enter_serial,
         win->cursor_surface,
-        static_cast<int32_t>(img->hotspot_x) / int_scale,
-        static_cast<int32_t>(img->hotspot_y) / int_scale
+        static_cast<int32_t>(img->hotspot_x) / buffer_scale,
+        static_cast<int32_t>(img->hotspot_y) / buffer_scale
     );
-    wl_surface_set_buffer_scale(win->cursor_surface, int_scale);
+    wl_surface_set_buffer_scale(win->cursor_surface, buffer_scale);
     wl_surface_attach(win->cursor_surface, buf, 0, 0);
     wl_surface_damage_buffer(win->cursor_surface, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
     wl_surface_commit(win->cursor_surface);
 }
 
-// ---- Scale / Resize reconciliation ----
+// ---- Size & scale ----
 
-static void update_surface_scale_and_size(DcompWindow* win, float new_scale, bool emit_dpi) {
-    if (!win || new_scale <= 0.0f) return;
-    const bool scale_changed = std::fabs(win->dpi_scale - new_scale) > 0.001f;
-    win->dpi_scale = new_scale;
+// fractional-scale-v1 defines the buffer size as round_half_up(logical * scale120 / 120); float math is off by one
+// for some sizes, which makes the compositor resample the window.
+static uint32_t to_px(const DcompWindow* win, uint32_t logical) {
+    return std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(logical) * win->scale120 + 60u) / 120u));
+}
 
-    const uint32_t new_w_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_width * win->dpi_scale)));
-    const uint32_t new_h_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_height * win->dpi_scale)));
-    const bool px_changed = (new_w_px != win->width_px || new_h_px != win->height_px);
-    win->width_px = new_w_px;
-    win->height_px = new_h_px;
+static uint32_t to_logical(const DcompWindow* win, uint32_t px) {
+    return std::max<uint32_t>(
+        1u, static_cast<uint32_t>((static_cast<uint64_t>(px) * 120u + win->scale120 / 2u) / win->scale120)
+    );
+}
 
-    if (scale_changed && emit_dpi) {
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_DPI_CHANGED;
-        ev.i0 = static_cast<int32_t>(new_w_px);
-        ev.i1 = static_cast<int32_t>(new_h_px);
-        ev.i2 = static_cast<int32_t>(std::lround(96.0f * win->dpi_scale));
-        ev.i3 = ev.i2;
-        ev.f0 = win->dpi_scale;
-        wl_emit_event(win, ev);
-    }
+static bool is_normal_mode(const DcompWindow* win) {
+    return !win->maximized && !win->fullscreen;
+}
 
-    if ((px_changed || scale_changed) && win->configured && win->egl_valid) {
-        win->last_notified_width_px = win->width_px;
-        win->last_notified_height_px = win->height_px;
-        win->last_notified_dpi_scale = win->dpi_scale;
-        if (win->on_sync_resize) {
-            win->on_sync_resize(win->user_data, win->width_px, win->height_px, win->dpi_scale);
-        } else {
-            DcompEvent ev{};
-            ev.type = DCOMP_EVENT_RESIZED;
-            ev.i0 = static_cast<int32_t>(win->width_px);
-            ev.i1 = static_cast<int32_t>(win->height_px);
-            ev.f0 = win->dpi_scale;
-            wl_emit_event(win, ev);
-        }
+static void set_normal_size(DcompWindow* win, uint32_t logical_w, uint32_t logical_h) {
+    win->normal_logical_w = logical_w;
+    win->normal_logical_h = logical_h;
+    if (is_normal_mode(win)) {
+        win->logical_width = logical_w;
+        win->logical_height = logical_h;
     }
 }
 
-static void refresh_fallback_integer_scale(DcompWindow* win) {
-    if (!win || win->has_fractional_scale) return;
-    int32_t max_scale = 1;
-    for (wl_output* entered : win->entered_outputs) {
-        for (const auto& info : win->outputs) {
-            if (info.output == entered && info.scale > max_scale) {
-                max_scale = info.scale;
-            }
-        }
+static uint32_t clamp_px(uint32_t v, uint32_t min_px, uint32_t max_px) {
+    v = std::max(v, min_px);
+    return max_px > 0 ? std::min(v, max_px) : v;
+}
+
+static void apply_size_limits(DcompWindow* win) {
+    if (!win->toplevel) return;
+    auto limit = [win](uint32_t px) {
+        return px == 0 ? 0 : static_cast<int32_t>(std::min<uint32_t>(to_logical(win, px), INT32_MAX));
+    };
+    int32_t min_w = limit(win->min_width_px);
+    int32_t min_h = limit(win->min_height_px);
+    int32_t max_w = limit(win->max_width_px);
+    int32_t max_h = limit(win->max_height_px);
+    if (!win->resizable) {
+        min_w = max_w = static_cast<int32_t>(win->normal_logical_w);
+        min_h = max_h = static_cast<int32_t>(win->normal_logical_h);
     }
-    update_surface_scale_and_size(win, static_cast<float>(max_scale), true);
+    xdg_toplevel_set_min_size(win->toplevel, min_w, min_h);
+    xdg_toplevel_set_max_size(win->toplevel, max_w, max_h);
+}
+
+static void apply_window_geometry(DcompWindow* win) {
+    if (!win->xdg_surf) return;
+    xdg_surface_set_window_geometry(
+        win->xdg_surf, 0, 0,
+        static_cast<int32_t>(win->logical_width),
+        static_cast<int32_t>(win->logical_height)
+    );
+}
+
+// Re-derives *_px and dpi_scale; returns whether the host has to be told.
+static bool update_metrics(DcompWindow* win) {
+    const uint32_t w = to_px(win, win->logical_width);
+    const uint32_t h = to_px(win, win->logical_height);
+    const float scale = static_cast<float>(win->scale120) / 120.0f;
+    const bool changed = w != win->width_px || h != win->height_px || scale != win->dpi_scale;
+    win->width_px = w;
+    win->height_px = h;
+    win->dpi_scale = scale;
+    return changed;
+}
+
+static void emit_resized(DcompWindow* win) {
+    DcompEvent ev{};
+    ev.type = DCOMP_EVENT_RESIZED;
+    ev.i0 = static_cast<int32_t>(win->width_px);
+    ev.i1 = static_cast<int32_t>(win->height_px);
+    ev.f0 = win->dpi_scale;
+    wl_emit_event(win, ev);
+}
+
+static void set_scale(DcompWindow* win, uint32_t scale120) {
+    win->scale_known = true;
+    const bool resolve_initial = win->initial_px_w != 0 || win->initial_px_h != 0;
+    if (scale120 == win->scale120 && !resolve_initial) return;
+    win->scale120 = scale120;
+    if (resolve_initial) {
+        set_normal_size(
+            win,
+            win->initial_px_w ? to_logical(win, win->initial_px_w) : win->normal_logical_w,
+            win->initial_px_h ? to_logical(win, win->initial_px_h) : win->normal_logical_h
+        );
+        win->initial_px_w = 0;
+        win->initial_px_h = 0;
+        apply_window_geometry(win);
+    }
+    apply_size_limits(win);
+    if (update_metrics(win)) emit_resized(win);
+}
+
+// Integer scale from wl_output for compositors without fractional-scale-v1. Keeps the last scale while the
+// surface is on no output (hidden, or its monitor was unplugged).
+static void refresh_output_scale(DcompWindow* win) {
+    if (win->fractional_scale) return;
+    int32_t max_scale = 0;
+    for (const auto& info : win->outputs) {
+        if (info.entered) max_scale = std::max(max_scale, info.scale);
+    }
+    if (max_scale > 0) set_scale(win, static_cast<uint32_t>(max_scale) * 120u);
 }
 
 // ---- Wayland output listener ----
@@ -185,7 +286,7 @@ static void refresh_fallback_integer_scale(DcompWindow* win) {
 static void output_geometry(void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {}
 static void output_mode(void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {}
 static void output_done(void* data, wl_output*) {
-    refresh_fallback_integer_scale(static_cast<DcompWindow*>(data));
+    refresh_output_scale(static_cast<DcompWindow*>(data));
 }
 static void output_scale(void* data, wl_output* output, int32_t factor) {
     auto* win = static_cast<DcompWindow*>(data);
@@ -211,30 +312,20 @@ static const wl_output_listener kOutputListener = {
 
 // ---- wl_surface enter/leave ----
 
-static void surface_enter(void* data, wl_surface*, wl_output* output) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !output) return;
-    if (std::find(win->entered_outputs.begin(), win->entered_outputs.end(), output) == win->entered_outputs.end()) {
-        win->entered_outputs.push_back(output);
+static void set_output_entered(DcompWindow* win, wl_output* output, bool entered) {
+    for (auto& info : win->outputs) {
+        if (info.output == output) info.entered = entered;
     }
-    refresh_fallback_integer_scale(win);
+    refresh_output_scale(win);
+}
+static void surface_enter(void* data, wl_surface*, wl_output* output) {
+    set_output_entered(static_cast<DcompWindow*>(data), output, true);
 }
 static void surface_leave(void* data, wl_surface*, wl_output* output) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !output) return;
-    win->entered_outputs.erase(
-        std::remove(win->entered_outputs.begin(), win->entered_outputs.end(), output),
-        win->entered_outputs.end()
-    );
-    refresh_fallback_integer_scale(win);
+    set_output_entered(static_cast<DcompWindow*>(data), output, false);
 }
-static void surface_preferred_buffer_scale(void* data, wl_surface*, int32_t factor) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || win->has_fractional_scale) return;
-    if (factor > 0) {
-        update_surface_scale_and_size(win, static_cast<float>(factor), true);
-    }
-}
+// Since wl_surface v6; we bind v5 so that wl_output is the only integer scale source.
+static void surface_preferred_buffer_scale(void*, wl_surface*, int32_t) {}
 static void surface_preferred_buffer_transform(void*, wl_surface*, uint32_t) {}
 
 static const wl_surface_listener kSurfaceListener = {
@@ -248,10 +339,7 @@ static const wl_surface_listener kSurfaceListener = {
 
 static void fractional_scale_preferred(void* data, wp_fractional_scale_v1*, uint32_t scale120) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || scale120 == 0) return;
-    win->has_fractional_scale = true;
-    const float scale = static_cast<float>(scale120) / 120.0f;
-    update_surface_scale_and_size(win, scale, true);
+    if (scale120 != 0) set_scale(win, scale120);
 }
 
 static const wp_fractional_scale_v1_listener kFractionalScaleListener = {
@@ -275,7 +363,7 @@ static void xdg_toplevel_configure(void* data, xdg_toplevel*, int32_t width, int
     win->pending_h = height;
     win->pending_maximized = false;
     win->pending_fullscreen = false;
-    win->pending_resizing = false;
+    win->pending_tiled = false;
     win->pending_activated = false;
 
     if (states) {
@@ -285,8 +373,13 @@ static void xdg_toplevel_configure(void* data, xdg_toplevel*, int32_t width, int
             switch (p[i]) {
                 case XDG_TOPLEVEL_STATE_MAXIMIZED:  win->pending_maximized = true; break;
                 case XDG_TOPLEVEL_STATE_FULLSCREEN: win->pending_fullscreen = true; break;
-                case XDG_TOPLEVEL_STATE_RESIZING:   win->pending_resizing = true; break;
                 case XDG_TOPLEVEL_STATE_ACTIVATED:  win->pending_activated = true; break;
+                case XDG_TOPLEVEL_STATE_TILED_LEFT:
+                case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+                case XDG_TOPLEVEL_STATE_TILED_TOP:
+                case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+                    win->pending_tiled = true;
+                    break;
                 default: break;
             }
         }
@@ -311,8 +404,7 @@ static const xdg_toplevel_listener kXdgToplevelListener = {
     .wm_capabilities = xdg_toplevel_wm_capabilities,
 };
 
-static int32_t wl_current_confirmed_mode(const DcompWindow* win) {
-    if (!win) return DCOMP_PLACEMENT_NORMAL;
+static int32_t confirmed_mode(const DcompWindow* win) {
     if (win->fullscreen) return DCOMP_PLACEMENT_FULLSCREEN;
     if (win->maximized) return DCOMP_PLACEMENT_MAXIMIZED;
     return DCOMP_PLACEMENT_NORMAL;
@@ -321,123 +413,55 @@ static int32_t wl_current_confirmed_mode(const DcompWindow* win) {
 static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t serial) {
     auto* win = static_cast<DcompWindow*>(data);
     xdg_surface_ack_configure(xdg_surf, serial);
-    if (!win) return;
-
-    const bool was_configured = win->configured;
-    const bool was_awaiting_remap = win->awaiting_remap_configure;
     win->configured = true;
-    win->awaiting_remap_configure = false;
-    const bool live_transition = was_configured || was_awaiting_remap;
 
-    // Apply pending zxdg_toplevel_decoration_v1 mode atomically with xdg_surface.configure
-    if (win->has_pending_decoration) {
-        win->has_pending_decoration = false;
-        if (win->decorated && win->decoration_mode != win->pending_decoration_mode) {
-            win->decoration_mode = win->pending_decoration_mode;
-            if (live_transition) {
-                DcompEvent ev{};
-                ev.type = DCOMP_EVENT_DECORATION_CHANGED;
-                ev.i0 = win->decoration_mode;
-                wl_emit_event(win, ev);
-            }
-        }
-    }
-
-    const bool was_resizing = win->in_resize;
-    win->in_resize = win->pending_resizing;
-    if (!was_resizing && win->in_resize) {
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_ENTER_SIZE_MOVE;
-        wl_emit_event(win, ev);
-    } else if (was_resizing && !win->in_resize) {
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_EXIT_SIZE_MOVE;
-        wl_emit_event(win, ev);
-    }
-
-    // Only reconcile an already-issued minimize request (win->minimized); do not clear a pending
-    // pre-map minimize before Frame 0 maps and issues xdg_toplevel_set_minimized.
-    const bool was_minimized = win->minimized;
-    const bool was_maximized = win->maximized;
-    const bool was_fullscreen = win->fullscreen;
-    const bool min_restored = was_minimized && (win->pending_activated || win->pending_maximized || win->pending_fullscreen);
-    const bool state_changed =
-        (was_maximized != win->pending_maximized) ||
-        (was_fullscreen != win->pending_fullscreen) ||
-        min_restored;
-
-    // Preserve normal logical size right before entering maximized/fullscreen so exiting back to
-    // Normal when the compositor sends 0x0 ("client decides") restores the exact saved normal size.
-    if (!was_maximized && !was_fullscreen && (win->pending_maximized || win->pending_fullscreen) &&
-        win->logical_width > 0 && win->logical_height > 0) {
-        win->saved_normal_logical_w = win->logical_width;
-        win->saved_normal_logical_h = win->logical_height;
-    }
-
+    const int32_t old_mode = confirmed_mode(win);
+    // set_minimized is never confirmed; becoming active again is the only sign that the window was restored.
+    const bool restored_from_minimize = win->minimized && win->pending_activated;
+    if (restored_from_minimize) win->minimized = false;
     win->maximized = win->pending_maximized;
     win->fullscreen = win->pending_fullscreen;
-    if (min_restored) {
-        win->minimized = false;
+    const int32_t new_mode = confirmed_mode(win);
+    win->desired_mode = new_mode;
+
+    const bool has_size = win->pending_w > 0 && win->pending_h > 0;
+    const bool leaving = old_mode != DCOMP_PLACEMENT_NORMAL && new_mode == DCOMP_PLACEMENT_NORMAL;
+    if (leaving && (!has_size || (win->normal_size_requested && !win->pending_tiled))) {
+        win->logical_width = win->normal_logical_w;
+        win->logical_height = win->normal_logical_h;
+    } else if (has_size) {
+        const uint32_t w = static_cast<uint32_t>(win->pending_w);
+        const uint32_t h = static_cast<uint32_t>(win->pending_h);
+        if (new_mode == DCOMP_PLACEMENT_NORMAL) {
+            // A compositor echoing our own provisional size has not chosen one; keep waiting for the real scale.
+            if (w != win->normal_logical_w || h != win->normal_logical_h) {
+                win->initial_px_w = 0;
+                win->initial_px_h = 0;
+            }
+            win->normal_logical_w = w;
+            win->normal_logical_h = h;
+        }
+        win->logical_width = w;
+        win->logical_height = h;
     }
-    if (state_changed && live_transition) {
+    if (new_mode == DCOMP_PLACEMENT_NORMAL) win->normal_size_requested = false;
+    const bool metrics_changed = update_metrics(win);
+    apply_window_geometry(win);
+
+    // State first, then size: the host renders synchronously from RESIZED and must draw with the new chrome.
+    if (win->decorated && win->decoration_mode != win->pending_decoration_mode) {
+        win->decoration_mode = win->pending_decoration_mode;
         DcompEvent ev{};
-        ev.type = DCOMP_EVENT_STATE_CHANGED;
-        ev.i0 = wl_current_confirmed_mode(win);
+        ev.type = DCOMP_EVENT_DECORATION_CHANGED;
+        ev.i0 = win->decoration_mode;
         wl_emit_event(win, ev);
     }
-
-    if (win->pending_w > 0 && win->pending_h > 0) {
-        win->logical_width = static_cast<uint32_t>(win->pending_w);
-        win->logical_height = static_cast<uint32_t>(win->pending_h);
-        if (!win->maximized && !win->fullscreen) {
-            win->saved_normal_logical_w = win->logical_width;
-            win->saved_normal_logical_h = win->logical_height;
-        }
-    } else if ((was_maximized || was_fullscreen) && !win->maximized && !win->fullscreen &&
-               win->saved_normal_logical_w > 0 && win->saved_normal_logical_h > 0) {
-        // Compositor returned 0x0 on exit from maximized/fullscreen -> restore saved normal size.
-        win->logical_width = win->saved_normal_logical_w;
-        win->logical_height = win->saved_normal_logical_h;
-    }
-
-    const uint32_t new_px_w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_width * win->dpi_scale)));
-    const uint32_t new_px_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_height * win->dpi_scale)));
-    win->width_px = new_px_w;
-    win->height_px = new_px_h;
-    xdg_surface_set_window_geometry(
-        xdg_surf, 0, 0,
-        static_cast<int32_t>(win->logical_width),
-        static_cast<int32_t>(win->logical_height)
-    );
-
-    // Reconcile both pixel dimensions AND any scale change that occurred while unconfigured/hidden.
-    const bool metrics_changed =
-        (win->width_px != win->last_notified_width_px) ||
-        (win->height_px != win->last_notified_height_px) ||
-        (std::fabs(win->dpi_scale - win->last_notified_dpi_scale) > 0.001f);
-
-    bool notified_resize = false;
-    if (metrics_changed && live_transition && win->egl_valid) {
-        win->last_notified_width_px = win->width_px;
-        win->last_notified_height_px = win->height_px;
-        win->last_notified_dpi_scale = win->dpi_scale;
-        notified_resize = true;
-        if (win->on_sync_resize) {
-            win->on_sync_resize(win->user_data, win->width_px, win->height_px, win->dpi_scale);
-        } else {
-            DcompEvent ev{};
-            ev.type = DCOMP_EVENT_RESIZED;
-            ev.i0 = static_cast<int32_t>(win->width_px);
-            ev.i1 = static_cast<int32_t>(win->height_px);
-            ev.f0 = win->dpi_scale;
-            wl_emit_event(win, ev);
-        }
-    }
-
-    if (was_awaiting_remap && !notified_resize) {
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_WAKE;
-        wl_emit_event(win, ev);
+    if (new_mode != old_mode || restored_from_minimize) emit_state_changed(win, new_mode);
+    if (metrics_changed) {
+        emit_resized(win);
+    } else if (win->mapped) {
+        // The ack takes effect with a commit, and no frame may follow. Sway holds back its layout until then.
+        wl_surface_commit(win->surface);
     }
 }
 
@@ -452,7 +476,6 @@ static void decoration_configure(void* data, zxdg_toplevel_decoration_v1*, uint3
     win->pending_decoration_mode = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE)
         ? DCOMP_DECORATION_CLIENT_SIDE
         : DCOMP_DECORATION_SERVER_SIDE;
-    win->has_pending_decoration = true;
 }
 static const zxdg_toplevel_decoration_v1_listener kDecorationListener = {
     .configure = decoration_configure,
@@ -460,150 +483,126 @@ static const zxdg_toplevel_decoration_v1_listener kDecorationListener = {
 
 // ---- wl_pointer listener ----
 
+static void set_pointer_position(DcompWindow* win, wl_fixed_t sx, wl_fixed_t sy) {
+    win->pointer_x_px = static_cast<float>(wl_fixed_to_double(sx)) * win->dpi_scale;
+    win->pointer_y_px = static_cast<float>(wl_fixed_to_double(sy)) * win->dpi_scale;
+}
+
+static void release_all_buttons(DcompWindow* win) {
+    win->active_mouse_buttons = 0;
+    std::fill(std::begin(win->button_serials), std::end(win->button_serials), 0u);
+    if (!win->press_is_touch) win->press_serial = 0;
+}
+
+static void end_pointer_focus(DcompWindow* win) {
+    if (!win->pointer_inside) return;
+    win->pointer_inside = false;
+    release_all_buttons(win);
+    wl_emit_event(win, input_event(win, DCOMP_EVENT_MOUSE_LEAVE, wl_now_ms()));
+}
+
 static void pointer_enter(void* data, wl_pointer*, uint32_t serial, wl_surface* surface, wl_fixed_t sx, wl_fixed_t sy) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
+    if (surface != win->surface) return;
     win->pointer_enter_serial = serial;
     win->last_input_serial = serial;
     win->pointer_inside = true;
-    win->pointer_x_px = static_cast<float>(wl_fixed_to_double(sx)) * win->dpi_scale;
-    win->pointer_y_px = static_cast<float>(wl_fixed_to_double(sy)) * win->dpi_scale;
-    wl_window_update_cursor(win);
-
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_MOUSE_MOVE;
-    ev.modifiers = win->modifiers;
-    ev.buttons_mask = win->active_mouse_buttons;
-    ev.f0 = win->pointer_x_px;
-    ev.f1 = win->pointer_y_px;
-    wl_emit_event(win, ev);
+    set_pointer_position(win, sx, sy);
+    update_cursor(win);
+    wl_emit_event(win, input_event(win, DCOMP_EVENT_MOUSE_MOVE, wl_now_ms()));
 }
 
-static void pointer_leave(void* data, wl_pointer*, uint32_t serial, wl_surface* surface) {
+static void pointer_leave(void* data, wl_pointer*, uint32_t, wl_surface* surface) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    (void)serial;
-    win->pointer_inside = false;
-    win->active_pointer_button_serials.clear();
-    if (!win->active_gesture_is_touch) {
-        win->active_gesture_serial = 0;
-    }
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_MOUSE_LEAVE;
-    ev.modifiers = win->modifiers;
-    ev.buttons_mask = win->active_mouse_buttons;
-    ev.f0 = win->pointer_x_px;
-    ev.f1 = win->pointer_y_px;
-    wl_emit_event(win, ev);
+    if (surface == win->surface) end_pointer_focus(win);
 }
 
 static void pointer_motion(void* data, wl_pointer*, uint32_t time_ms, wl_fixed_t sx, wl_fixed_t sy) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->pointer_x_px = static_cast<float>(wl_fixed_to_double(sx)) * win->dpi_scale;
-    win->pointer_y_px = static_cast<float>(wl_fixed_to_double(sy)) * win->dpi_scale;
-
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_MOUSE_MOVE;
-    ev.modifiers = win->modifiers;
-    ev.buttons_mask = win->active_mouse_buttons;
-    ev.f0 = win->pointer_x_px;
-    ev.f1 = win->pointer_y_px;
-    ev.timestamp_ms = time_ms;
-    wl_emit_event(win, ev);
+    set_pointer_position(win, sx, sy);
+    wl_emit_event(win, input_event(win, DCOMP_EVENT_MOUSE_MOVE, event_time_ms(time_ms)));
 }
 
 static void pointer_button(void* data, wl_pointer*, uint32_t serial, uint32_t time_ms, uint32_t button, uint32_t state) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
     win->last_input_serial = serial;
 
     int32_t btn_id = -1;
     uint32_t mask = 0;
     switch (button) {
-        case BTN_LEFT:   btn_id = DCOMP_MOUSE_BUTTON_PRIMARY;   mask = DCOMP_BTN_PRIMARY;   break;
-        case BTN_RIGHT:  btn_id = DCOMP_MOUSE_BUTTON_SECONDARY; mask = DCOMP_BTN_SECONDARY; break;
-        case BTN_MIDDLE: btn_id = DCOMP_MOUSE_BUTTON_TERTIARY;  mask = DCOMP_BTN_TERTIARY;  break;
-        case BTN_SIDE:   btn_id = DCOMP_MOUSE_BUTTON_BACK;      mask = DCOMP_BTN_BACK;      break;
-        case BTN_EXTRA:  btn_id = DCOMP_MOUSE_BUTTON_FORWARD;   mask = DCOMP_BTN_FORWARD;   break;
+        case BTN_LEFT:    btn_id = DCOMP_MOUSE_BUTTON_PRIMARY;   mask = DCOMP_BTN_PRIMARY;   break;
+        case BTN_RIGHT:   btn_id = DCOMP_MOUSE_BUTTON_SECONDARY; mask = DCOMP_BTN_SECONDARY; break;
+        case BTN_MIDDLE:  btn_id = DCOMP_MOUSE_BUTTON_TERTIARY;  mask = DCOMP_BTN_TERTIARY;  break;
+        case BTN_BACK:
+        case BTN_SIDE:    btn_id = DCOMP_MOUSE_BUTTON_BACK;      mask = DCOMP_BTN_BACK;      break;
+        case BTN_FORWARD:
+        case BTN_EXTRA:   btn_id = DCOMP_MOUSE_BUTTON_FORWARD;   mask = DCOMP_BTN_FORWARD;   break;
         default: return;
     }
 
     const bool down = (state == WL_POINTER_BUTTON_STATE_PRESSED);
     if (down) {
         win->active_mouse_buttons |= mask;
-        // The gesture serial is taken only once the host accepts this press (dcomp_window_set_active_gesture):
-        // a press the host drops (another pointer source owns the scene) must not steal a title drag.
-        win->active_pointer_button_serials[button] = serial;
+        win->button_serials[btn_id] = serial;
     } else {
         win->active_mouse_buttons &= ~mask;
-        win->active_pointer_button_serials.erase(button);
-        if (!win->active_gesture_is_touch && win->active_gesture_id == static_cast<int32_t>(button)) {
-            win->active_gesture_serial = 0;
-        }
+        win->button_serials[btn_id] = 0;
+        if (!win->press_is_touch && win->press_id == btn_id) win->press_serial = 0;
     }
 
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_MOUSE_BUTTON;
-    ev.modifiers = win->modifiers;
-    ev.buttons_mask = win->active_mouse_buttons;
+    DcompEvent ev = input_event(win, DCOMP_EVENT_MOUSE_BUTTON, event_time_ms(time_ms));
     ev.i0 = btn_id;
     ev.i1 = down ? 1 : 0;
-    ev.f0 = win->pointer_x_px;
-    ev.f1 = win->pointer_y_px;
-    ev.timestamp_ms = time_ms;
     wl_emit_event(win, ev);
 }
 
-static void pointer_axis(void* data, wl_pointer*, uint32_t time_ms, uint32_t axis, wl_fixed_t value) {
-    (void)time_ms;
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || win->wheel_has_v120) return;
-    // Wayland vertical positive = scroll down; normalize ~15 logical units per notch (matching Win32)
-    const float notches = static_cast<float>(wl_fixed_to_double(value)) / 15.0f;
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-        win->wheel_accum_y += notches;
-    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-        win->wheel_accum_x += notches;
+static void reset_axis_frame(DcompWindow* win) {
+    for (int axis = 0; axis < 2; ++axis) {
+        win->axis_value[axis] = 0.0f;
+        win->axis_v120[axis] = 0;
     }
-    win->wheel_pending = true;
+    win->axis_source = WL_POINTER_AXIS_SOURCE_WHEEL;
+    win->axis_time_ms = 0;
+}
+
+static void pointer_axis(void* data, wl_pointer*, uint32_t time_ms, uint32_t axis, wl_fixed_t value) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (axis > WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
+    win->axis_value[axis] += static_cast<float>(wl_fixed_to_double(value));
+    win->axis_time_ms = time_ms;
 }
 
 static void pointer_frame(void* data, wl_pointer*) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    if (win->wheel_pending && (win->wheel_accum_x != 0.0f || win->wheel_accum_y != 0.0f)) {
-        DcompEvent ev{};
-        ev.type = DCOMP_EVENT_MOUSE_WHEEL;
-        ev.modifiers = win->modifiers;
-        ev.buttons_mask = win->active_mouse_buttons;
-        ev.i1 = 3; // 3 lines per notch default
-        ev.f0 = win->pointer_x_px;
-        ev.f1 = win->pointer_y_px;
-        ev.f2 = win->wheel_accum_x;
-        ev.f3 = win->wheel_accum_y;
+    const bool has_v120 = win->axis_v120[0] != 0 || win->axis_v120[1] != 0;
+    if (has_v120 || win->axis_value[0] != 0.0f || win->axis_value[1] != 0.0f) {
+        DcompEvent ev = input_event(win, DCOMP_EVENT_MOUSE_WHEEL, event_time_ms(win->axis_time_ms));
+        const bool precise = !has_v120 && (win->axis_source == WL_POINTER_AXIS_SOURCE_FINGER ||
+                                           win->axis_source == WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+        // Wheel notches come from v120; without it, compositors send about 15 logical units per notch.
+        auto delta = [&](uint32_t axis) {
+            if (precise) return win->axis_value[axis] * win->dpi_scale;
+            return has_v120 ? static_cast<float>(win->axis_v120[axis]) / 120.0f : win->axis_value[axis] / 15.0f;
+        };
+        ev.i1 = 3; // lines per notch
+        ev.flags = precise ? DCOMP_WHEEL_FLAG_PRECISE : 0u;
+        ev.f2 = delta(WL_POINTER_AXIS_HORIZONTAL_SCROLL);
+        ev.f3 = delta(WL_POINTER_AXIS_VERTICAL_SCROLL);
         wl_emit_event(win, ev);
     }
-    win->wheel_accum_x = 0.0f;
-    win->wheel_accum_y = 0.0f;
-    win->wheel_has_v120 = false;
-    win->wheel_pending = false;
+    reset_axis_frame(win);
 }
 
-static void pointer_axis_source(void*, wl_pointer*, uint32_t) {}
+static void pointer_axis_source(void* data, wl_pointer*, uint32_t source) {
+    static_cast<DcompWindow*>(data)->axis_source = source;
+}
 static void pointer_axis_stop(void*, wl_pointer*, uint32_t, uint32_t) {}
-static void pointer_axis_discrete(void*, wl_pointer*, uint32_t, int32_t) {}
 static void pointer_axis_value120(void* data, wl_pointer*, uint32_t axis, int32_t value120) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->wheel_has_v120 = true;
-    const float notches = static_cast<float>(value120) / 120.0f;
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
-        win->wheel_accum_y += notches;
-    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
-        win->wheel_accum_x += notches;
-    }
-    win->wheel_pending = true;
+    if (axis <= WL_POINTER_AXIS_HORIZONTAL_SCROLL) win->axis_v120[axis] += value120;
+}
+static void pointer_axis_discrete(void* data, wl_pointer* pointer, uint32_t axis, int32_t steps) {
+    pointer_axis_value120(data, pointer, axis, steps * 120);
 }
 static void pointer_axis_relative_direction(void*, wl_pointer*, uint32_t, uint32_t) {}
 
@@ -639,6 +638,14 @@ static void keyboard_keymap(void* data, wl_keyboard*, uint32_t format, int32_t f
 
     if (!win->xkb_ctx) {
         win->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        const char* locale = std::getenv("LC_ALL");
+        if (!locale || !*locale) locale = std::getenv("LC_CTYPE");
+        if (!locale || !*locale) locale = std::getenv("LANG");
+        if (!locale || !*locale) locale = "C";
+        win->xkb_compose_tbl = xkb_compose_table_new_from_locale(win->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+        if (win->xkb_compose_tbl) {
+            win->xkb_compose_st = xkb_compose_state_new(win->xkb_compose_tbl, XKB_COMPOSE_STATE_NO_FLAGS);
+        }
     }
     xkb_keymap* km = xkb_keymap_new_from_string(
         win->xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS
@@ -648,73 +655,63 @@ static void keyboard_keymap(void* data, wl_keyboard*, uint32_t format, int32_t f
 
     if (win->xkb_st) { xkb_state_unref(win->xkb_st); win->xkb_st = nullptr; }
     if (win->xkb_km) { xkb_keymap_unref(win->xkb_km); win->xkb_km = nullptr; }
-    if (win->xkb_compose_st) { xkb_compose_state_unref(win->xkb_compose_st); win->xkb_compose_st = nullptr; }
-    if (win->xkb_compose_tbl) { xkb_compose_table_unref(win->xkb_compose_tbl); win->xkb_compose_tbl = nullptr; }
     win->xkb_km = km;
     win->xkb_st = xkb_state_new(km);
     win->pressed_keys.clear();
-
-    const char* locale = std::getenv("LC_ALL");
-    if (!locale || !*locale) locale = std::getenv("LC_CTYPE");
-    if (!locale || !*locale) locale = std::getenv("LANG");
-    if (!locale || !*locale) locale = "C";
-    win->xkb_compose_tbl = xkb_compose_table_new_from_locale(win->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
-    if (win->xkb_compose_tbl) {
-        win->xkb_compose_st = xkb_compose_state_new(win->xkb_compose_tbl, XKB_COMPOSE_STATE_NO_FLAGS);
-    }
+    if (win->xkb_compose_st) xkb_compose_state_reset(win->xkb_compose_st);
 }
 
-static void keyboard_enter(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface, wl_array*) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    win->last_input_serial = serial;
-    win->focused = true;
-    if (win->minimized) {
-        win->minimized = false;
-        DcompEvent st{};
-        st.type = DCOMP_EVENT_STATE_CHANGED;
-        st.i0 = wl_current_confirmed_mode(win);
-        wl_emit_event(win, st);
-    }
+static void emit_focus_changed(DcompWindow* win) {
     DcompEvent ev{};
     ev.type = DCOMP_EVENT_FOCUS_CHANGED;
-    ev.i0 = 1;
+    ev.i0 = win->focused ? 1 : 0;
     ev.modifiers = win->modifiers;
     wl_emit_event(win, ev);
 }
 
-static void keyboard_leave(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    (void)serial;
+// wl_keyboard.leave resets the whole logical keyboard state; no key-up or modifiers event follows.
+static void end_keyboard_focus(DcompWindow* win) {
+    if (!win->focused) return;
     win->focused = false;
     win->repeat_key = 0;
     win->next_repeat_ms = 0;
     win->pressed_keys.clear();
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_FOCUS_CHANGED;
-    ev.i0 = 0;
-    ev.modifiers = win->modifiers;
-    wl_emit_event(win, ev);
+    win->modifiers = 0;
+    if (win->xkb_st) xkb_state_update_mask(win->xkb_st, 0, 0, 0, 0, 0, 0);
+    if (win->xkb_compose_st) xkb_compose_state_reset(win->xkb_compose_st);
+    emit_focus_changed(win);
 }
 
-static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool is_repeat, uint32_t time_ms) {
-    if (!win || !win->xkb_st) return;
+static void keyboard_enter(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface, wl_array*) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (surface != win->surface) return;
+    win->last_input_serial = serial;
+    win->focused = true;
+    emit_focus_changed(win);
+}
+
+static void keyboard_leave(void* data, wl_keyboard*, uint32_t, wl_surface* surface) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (surface == win->surface) end_keyboard_focus(win);
+}
+
+// Returns false if the key was spent here and did not reach the host.
+static bool emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64_t time_ms) {
+    if (!win->xkb_st) return false;
     const xkb_keycode_t kc = evdev_key + 8u;
-    xkb_keysym_t sym = XKB_KEY_NoSymbol;
-    int32_t loc = DCOMP_KEY_LOC_STANDARD;
-    int32_t vk = 0;
-    wl_resolve_xkb_key_identity(win->xkb_st, win->pressed_keys, evdev_key, down, is_repeat, sym, vk, loc);
+    const WlPressedKey key = wl_resolve_key(win->xkb_st, win->pressed_keys, evdev_key, down);
 
     const bool is_ctrl_or_meta = (win->modifiers & (DCOMP_MOD_CTRL | DCOMP_MOD_META)) != 0;
     const bool is_plain_alt = ((win->modifiers & DCOMP_MOD_ALT) != 0) && ((win->modifiers & DCOMP_MOD_ALT_GRAPH) == 0);
 
     // Resolve typed Unicode character(s) BEFORE emitting DCOMP_EVENT_KEY so key-down events carry the
-    // typed codepoint in `reserved` (matching AWT, fixing AltGr layouts like '[' / ']' on AltGr+8/9).
+    // typed codepoint in `reserved`; the key itself is reported without modifiers (AltGr+8 on a German layout is
+    // key 8 typing '[').
     std::vector<uint32_t> typed_cps;
     if (down && !is_ctrl_or_meta && !is_plain_alt) {
         bool handled_by_compose = false;
         if (win->xkb_compose_st) {
+            const xkb_keysym_t sym = xkb_state_key_get_one_sym(win->xkb_st, kc);
             if (xkb_compose_state_feed(win->xkb_compose_st, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
                 const xkb_compose_status st = xkb_compose_state_get_status(win->xkb_compose_st);
                 if (st == XKB_COMPOSE_COMPOSING) {
@@ -724,25 +721,17 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
                     char utf8_buf[64]{};
                     const int len = xkb_compose_state_get_utf8(win->xkb_compose_st, utf8_buf, sizeof(utf8_buf));
                     xkb_compose_state_reset(win->xkb_compose_st);
-                    if (len > 0) {
-                        std::vector<uint16_t> u16 = wl_utf8_to_utf16(std::string(utf8_buf, static_cast<size_t>(len)));
-                        for (size_t i = 0; i < u16.size(); ++i) {
-                            uint32_t cp = u16[i];
-                            if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u16.size() &&
-                                u16[i + 1] >= 0xDC00u && u16[i + 1] <= 0xDFFFu) {
-                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (u16[++i] - 0xDC00u));
-                            }
-                            if (cp >= 0x20u && cp != 0x7Fu) {
-                                typed_cps.push_back(cp);
-                            }
-                        }
+                    const std::string composed(utf8_buf, static_cast<size_t>(std::clamp(len, 0, 63)));
+                    uint32_t cp = 0;
+                    for (size_t i = 0; i < composed.size();) {
+                        i += wl_decode_utf8(composed, i, cp);
+                        if (cp >= 0x20u && cp != 0x7Fu) typed_cps.push_back(cp);
                     }
                 } else if (st == XKB_COMPOSE_CANCELLED) {
                     handled_by_compose = true;
                     xkb_compose_state_reset(win->xkb_compose_st);
-                    // An Escape that cancels a dead-key sequence is spent on the cancellation (as GTK/Qt do):
-                    // forwarding it would also reach the app (and dismiss popups through back navigation).
-                    if (sym == XKB_KEY_Escape) return;
+                    // Escape is spent on cancelling the dead key (as in GTK and Qt) and must not dismiss a popup too.
+                    if (sym == XKB_KEY_Escape) return false;
                 }
             }
         }
@@ -757,11 +746,9 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
     DcompEvent ev{};
     ev.type = DCOMP_EVENT_KEY;
     ev.modifiers = win->modifiers;
-    ev.i0 = vk;
-    ev.i1 = static_cast<int32_t>(evdev_key);
-    ev.i2 = loc;
+    ev.i0 = key.vk;
+    ev.i2 = key.loc;
     ev.i3 = down ? 1 : 0;
-    ev.flags = is_repeat ? 1u : 0u;
     ev.timestamp_ms = time_ms;
     ev.reserved = (!typed_cps.empty()) ? static_cast<uint64_t>(typed_cps[0]) : 0ull;
     wl_emit_event(win, ev);
@@ -774,6 +761,7 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, bool i
         cev.timestamp_ms = time_ms;
         wl_emit_event(win, cev);
     }
+    return true;
 }
 
 static void keyboard_key(void* data, wl_keyboard*, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
@@ -781,9 +769,9 @@ static void keyboard_key(void* data, wl_keyboard*, uint32_t serial, uint32_t tim
     if (!win) return;
     win->last_input_serial = serial;
     const bool down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
-    emit_xkb_key(win, key, down, false, time_ms);
+    const bool delivered = emit_xkb_key(win, key, down, event_time_ms(time_ms));
 
-    if (down && win->xkb_km && win->repeat_rate > 0 && xkb_keymap_key_repeats(win->xkb_km, key + 8u)) {
+    if (down && delivered && win->xkb_km && win->repeat_rate > 0 && xkb_keymap_key_repeats(win->xkb_km, key + 8u)) {
         win->repeat_key = key;
         win->next_repeat_ms = wl_now_ms() + static_cast<uint64_t>(std::max<int32_t>(50, win->repeat_delay_ms));
     } else if (!down && win->repeat_key == key) {
@@ -802,9 +790,9 @@ static void keyboard_modifiers(void* data, wl_keyboard*, uint32_t serial, uint32
 
 static void keyboard_repeat_info(void* data, wl_keyboard*, int32_t rate, int32_t delay) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
     win->repeat_rate = rate;
     win->repeat_delay_ms = delay;
+    if (rate <= 0) win->repeat_key = 0;
 }
 
 static const wl_keyboard_listener kKeyboardListener = {
@@ -818,88 +806,61 @@ static const wl_keyboard_listener kKeyboardListener = {
 
 // ---- wl_touch listener ----
 
-static void touch_down(void* data, wl_touch*, uint32_t serial, uint32_t time_ms, wl_surface* surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    win->last_input_serial = serial;
-    win->active_touch_serials[id] = serial; // gesture serial: see dcomp_window_set_active_gesture
-    const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
-    const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
-    win->active_touches[id] = {px, py};
-
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_POINTER_TOUCH;
-    ev.modifiers = win->modifiers;
+static void emit_touch(DcompWindow* win, int32_t id, int32_t phase, float px, float py, uint32_t time_ms) {
+    DcompEvent ev = input_event(win, DCOMP_EVENT_POINTER_TOUCH, event_time_ms(time_ms));
     ev.i0 = id;
-    ev.i1 = 1; // down
+    ev.i1 = phase; // 1 = down, 2 = move, 3 = up
     ev.f0 = px;
     ev.f1 = py;
-    ev.f2 = 1.0f;
-    ev.timestamp_ms = time_ms;
+    ev.f2 = (phase == 3) ? 0.0f : 1.0f;
     wl_emit_event(win, ev);
+}
+
+static void touch_down(void* data, wl_touch*, uint32_t serial, uint32_t time_ms, wl_surface* surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    auto* win = static_cast<DcompWindow*>(data);
+    if (surface != win->surface) return;
+    win->last_input_serial = serial;
+    const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
+    const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
+    win->active_touches[id] = {px, py, serial};
+    emit_touch(win, id, 1, px, py, time_ms);
 }
 
 static void touch_up(void* data, wl_touch*, uint32_t serial, uint32_t time_ms, int32_t id) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->last_input_serial = serial;
-    float px = 0.0f, py = 0.0f;
     auto it = win->active_touches.find(id);
-    if (it != win->active_touches.end()) {
-        px = it->second.first;
-        py = it->second.second;
-        win->active_touches.erase(it);
-    }
-    win->active_touch_serials.erase(id);
-    if (win->active_gesture_is_touch && win->active_gesture_id == id) {
-        win->active_gesture_serial = 0;
-    }
-
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_POINTER_TOUCH;
-    ev.modifiers = win->modifiers;
-    ev.i0 = id;
-    ev.i1 = 3; // up
-    ev.f0 = px;
-    ev.f1 = py;
-    ev.f2 = 0.0f;
-    ev.timestamp_ms = time_ms;
-    wl_emit_event(win, ev);
+    if (it == win->active_touches.end()) return;
+    const WlTouchContact contact = it->second;
+    win->active_touches.erase(it);
+    win->last_input_serial = serial;
+    if (win->press_is_touch && win->press_id == id) win->press_serial = 0;
+    emit_touch(win, id, 3, contact.x_px, contact.y_px, time_ms);
 }
 
 static void touch_motion(void* data, wl_touch*, uint32_t time_ms, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
+    auto it = win->active_touches.find(id);
+    if (it == win->active_touches.end()) return;
     const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
     const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
-    win->active_touches[id] = {px, py};
-
-    DcompEvent ev{};
-    ev.type = DCOMP_EVENT_POINTER_TOUCH;
-    ev.modifiers = win->modifiers;
-    ev.i0 = id;
-    ev.i1 = 2; // move
-    ev.f0 = px;
-    ev.f1 = py;
-    ev.f2 = 1.0f;
-    ev.timestamp_ms = time_ms;
-    wl_emit_event(win, ev);
+    it->second.x_px = px;
+    it->second.y_px = py;
+    emit_touch(win, id, 2, px, py, time_ms);
 }
 
 static void touch_frame(void*, wl_touch*) {}
 
-static void touch_cancel(void* data, wl_touch*) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
+static void cancel_touches(DcompWindow* win) {
+    if (win->active_touches.empty()) return;
     win->active_touches.clear();
-    win->active_touch_serials.clear();
-    if (win->active_gesture_is_touch) {
-        win->active_gesture_serial = 0;
-    }
+    if (win->press_is_touch) win->press_serial = 0;
     DcompEvent ev{};
     ev.type = DCOMP_EVENT_POINTER_CANCEL;
-    ev.flags = 1u; // touch
     wl_emit_event(win, ev);
+}
+
+static void touch_cancel(void* data, wl_touch*) {
+    cancel_touches(static_cast<DcompWindow*>(data));
 }
 
 static void touch_shape(void*, wl_touch*, int32_t, wl_fixed_t, wl_fixed_t) {}
@@ -917,39 +878,61 @@ static const wl_touch_listener kTouchListener = {
 
 // ---- wl_seat listener ----
 
+// Losing a device does not guarantee a preceding leave/up/cancel, so end its focus here.
+static void release_pointer(DcompWindow* win) {
+    if (!win->pointer) return;
+    if (win->cursor_shape_dev) {
+        wp_cursor_shape_device_v1_destroy(win->cursor_shape_dev);
+        win->cursor_shape_dev = nullptr;
+    }
+    if (wl_pointer_get_version(win->pointer) >= WL_POINTER_RELEASE_SINCE_VERSION) wl_pointer_release(win->pointer);
+    else wl_pointer_destroy(win->pointer);
+    win->pointer = nullptr;
+    reset_axis_frame(win);
+    end_pointer_focus(win);
+}
+
+static void release_keyboard(DcompWindow* win) {
+    if (!win->keyboard) return;
+    if (wl_keyboard_get_version(win->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(win->keyboard);
+    else wl_keyboard_destroy(win->keyboard);
+    win->keyboard = nullptr;
+    end_keyboard_focus(win);
+}
+
+static void release_touch(DcompWindow* win) {
+    if (!win->touch) return;
+    if (wl_touch_get_version(win->touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(win->touch);
+    else wl_touch_destroy(win->touch);
+    win->touch = nullptr;
+    cancel_touches(win);
+}
+
 static void seat_capabilities(void* data, wl_seat* seat, uint32_t caps) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
 
-    const bool has_ptr = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
-    if (has_ptr && !win->pointer) {
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) == 0) {
+        release_pointer(win);
+    } else if (!win->pointer) {
         win->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(win->pointer, &kPointerListener, win);
-        if (win->cursor_shape_mgr && !win->cursor_shape_dev) {
+        if (win->cursor_shape_mgr) {
             win->cursor_shape_dev = wp_cursor_shape_manager_v1_get_pointer(win->cursor_shape_mgr, win->pointer);
         }
-    } else if (!has_ptr && win->pointer) {
-        if (win->cursor_shape_dev) { wp_cursor_shape_device_v1_destroy(win->cursor_shape_dev); win->cursor_shape_dev = nullptr; }
-        wl_pointer_destroy(win->pointer);
-        win->pointer = nullptr;
     }
 
-    const bool has_kbd = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
-    if (has_kbd && !win->keyboard) {
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) == 0) {
+        release_keyboard(win);
+    } else if (!win->keyboard) {
         win->keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(win->keyboard, &kKeyboardListener, win);
-    } else if (!has_kbd && win->keyboard) {
-        wl_keyboard_destroy(win->keyboard);
-        win->keyboard = nullptr;
     }
 
-    const bool has_touch = (caps & WL_SEAT_CAPABILITY_TOUCH) != 0;
-    if (has_touch && !win->touch) {
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) == 0) {
+        release_touch(win);
+    } else if (!win->touch) {
         win->touch = wl_seat_get_touch(seat);
         wl_touch_add_listener(win->touch, &kTouchListener, win);
-    } else if (!has_touch && win->touch) {
-        wl_touch_destroy(win->touch);
-        win->touch = nullptr;
     }
 }
 
@@ -962,28 +945,18 @@ static const wl_seat_listener kSeatListener = {
 
 // ---- wl_data_device / wl_data_offer / wl_data_source (Wayland Clipboard) ----
 
+static int text_mime_rank(const DcompWindow* win, const char* mime) {
+    if (!win->owned_mime.empty() && win->owned_mime == mime) return 4;
+    if (std::strcmp(mime, "text/plain;charset=utf-8") == 0) return 3;
+    if (std::strcmp(mime, "UTF8_STRING") == 0) return 2;
+    if (std::strcmp(mime, "text/plain") == 0) return 1;
+    return 0;
+}
+
 static void data_offer_offer(void* data, wl_data_offer* offer, const char* mime_type) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !offer || !mime_type) return;
-    auto it = win->pending_offers.find(offer);
-    if (it == win->pending_offers.end()) return;
-    WlOfferFormats& fmt = it->second;
-    if (std::strcmp(mime_type, "text/plain;charset=utf-8") == 0) {
-        fmt.has_utf8 = true;
-        fmt.preferred_mime = "text/plain;charset=utf-8";
-    } else if (std::strcmp(mime_type, "UTF8_STRING") == 0 && !fmt.has_utf8) {
-        fmt.has_utf8 = true;
-        fmt.preferred_mime = "UTF8_STRING";
-    } else if (std::strcmp(mime_type, "text/plain") == 0 && !fmt.has_utf8) {
-        fmt.has_plain = true;
-        if (fmt.preferred_mime.empty()) fmt.preferred_mime = "text/plain";
-    }
-    // If compositor adds a format after selection() already bound this offer, sync live state too
-    if (win->current_selection_offer == offer) {
-        win->offer_has_utf8 = fmt.has_utf8;
-        win->offer_has_plain = fmt.has_plain;
-        win->offer_preferred_mime = fmt.preferred_mime;
-    }
+    std::string& best = win->offer_mimes[offer];
+    if (text_mime_rank(win, mime_type) > text_mime_rank(win, best.c_str())) best = mime_type;
 }
 
 static void data_offer_source_actions(void*, wl_data_offer*, uint32_t) {}
@@ -995,50 +968,40 @@ static const wl_data_offer_listener kDataOfferListener = {
     .action = data_offer_action,
 };
 
+static void destroy_offer(DcompWindow* win, wl_data_offer* offer) {
+    if (!offer) return;
+    win->offer_mimes.erase(offer);
+    wl_data_offer_destroy(offer);
+}
+
+static void set_selection_offer(DcompWindow* win, wl_data_offer* offer) {
+    if (win->selection_offer != offer) destroy_offer(win, win->selection_offer);
+    win->selection_offer = offer;
+    win->selection_fetched = false;
+    win->selection_utf16.clear();
+}
+
 static void data_device_data_offer(void* data, wl_data_device*, wl_data_offer* id) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || !id) return;
-    win->pending_offers[id] = WlOfferFormats{};
+    win->offer_mimes[id];
     wl_data_offer_add_listener(id, &kDataOfferListener, win);
 }
 static void data_device_enter(void* data, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t, wl_data_offer* id) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (id) {
-        if (win) win->pending_offers.erase(id);
-        wl_data_offer_destroy(id);
-    }
+    destroy_offer(static_cast<DcompWindow*>(data), id); // drag-and-drop is not supported
 }
 static void data_device_leave(void*, wl_data_device*) {}
 static void data_device_motion(void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) {}
 static void data_device_drop(void*, wl_data_device*) {}
 static void data_device_selection(void* data, wl_data_device*, wl_data_offer* id) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    if (win->current_selection_offer && win->current_selection_offer != id) {
-        win->pending_offers.erase(win->current_selection_offer);
-        wl_data_offer_destroy(win->current_selection_offer);
-    }
-    win->current_selection_offer = id;
-    win->cached_clip_valid = false;
-    win->cached_clip_offer = nullptr;
-    win->cached_clip_utf16.clear();
+    set_selection_offer(win, id);
+    win->selection_is_own = id && !win->owned_mime.empty() && win->offer_mimes[id] == win->owned_mime;
+}
 
-    if (!id) {
-        win->offer_has_utf8 = false;
-        win->offer_has_plain = false;
-        win->offer_preferred_mime.clear();
-        return;
-    }
-    auto it = win->pending_offers.find(id);
-    if (it != win->pending_offers.end()) {
-        win->offer_has_utf8 = it->second.has_utf8;
-        win->offer_has_plain = it->second.has_plain;
-        win->offer_preferred_mime = it->second.preferred_mime;
-    } else {
-        win->offer_has_utf8 = false;
-        win->offer_has_plain = false;
-        win->offer_preferred_mime.clear();
-    }
+// Compositors silently reject a selection whose input serial is older than the current selection's, without
+// cancelling the source. So holding a source does not prove that the clipboard is ours.
+static bool owns_selection(const DcompWindow* win) {
+    return win->owned_selection_source && win->selection_is_own;
 }
 
 static const wl_data_device_listener kDataDeviceListener = {
@@ -1051,36 +1014,33 @@ static const wl_data_device_listener kDataDeviceListener = {
 };
 
 static void data_source_target(void*, wl_data_source*, const char*) {}
-static void data_source_send(void* data, wl_data_source*, const char* mime_type, int32_t fd) {
-    (void)mime_type;
-    auto* win = static_cast<DcompWindow*>(data);
-    if (win && fd >= 0 && !win->owned_clipboard_utf8.empty()) {
-        // Non-blocking bounded write so a slow or hung clipboard receiver can never freeze the UI thread
-        const int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        const char* p = win->owned_clipboard_utf8.data();
-        size_t rem = win->owned_clipboard_utf8.size();
-        const uint64_t deadline = wl_now_ms() + 250ull;
-        while (rem > 0) {
-            ssize_t w = write(fd, p, rem);
-            if (w > 0) {
-                p += w;
-                rem -= static_cast<size_t>(w);
-            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                const uint64_t now = wl_now_ms();
-                if (now >= deadline) break;
-                struct pollfd pfd{};
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-                if (poll(&pfd, 1, static_cast<int>(deadline - now)) <= 0) break;
-            } else if (w < 0 && errno == EINTR) {
-                continue;
-            } else {
-                break;
-            }
+
+// Writes what the pipe accepts right now; returns true when finished (everything sent, or the reader is gone).
+static bool advance_clipboard_write(WlClipboardWrite& w) {
+    while (w.offset < w.text->size()) {
+        const ssize_t n = write(w.fd, w.text->data() + w.offset, w.text->size() - w.offset);
+        if (n > 0) {
+            w.offset += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && errno == EAGAIN) {
+            return false;
+        } else {
+            break;
         }
     }
-    if (fd >= 0) close(fd);
+    return true;
+}
+
+static void data_source_send(void* data, wl_data_source*, const char*, int32_t fd) {
+    auto* win = static_cast<DcompWindow*>(data);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    WlClipboardWrite w{fd, win->owned_clipboard_utf8, 0};
+    if (advance_clipboard_write(w)) {
+        close(fd);
+    } else {
+        win->clipboard_writes.push_back(std::move(w)); // continued from dcomp_window_wait_events
+    }
 }
 static void data_source_cancelled(void* data, wl_data_source* src) {
     auto* win = static_cast<DcompWindow*>(data);
@@ -1104,97 +1064,63 @@ static const wl_data_source_listener kDataSourceListener = {
 
 // ---- zwp_text_input_v3 (Wayland CJK / IME) ----
 
-static WlImeProtocolOps wl_ime_make_ops(DcompWindow* win) {
-    WlImeProtocolOps ops{};
-    ops.ctx = win;
-    ops.enable = [](void* ctx) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_enable(w->text_input);
-    };
-    ops.disable = [](void* ctx) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_disable(w->text_input);
-    };
-    ops.set_content_type = [](void* ctx, uint32_t hint, uint32_t purpose) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_set_content_type(w->text_input, hint, purpose);
-    };
-    ops.set_cursor_rectangle = [](void* ctx, int32_t x, int32_t y, int32_t width, int32_t height) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_set_cursor_rectangle(w->text_input, x, y, width, height);
-    };
-    ops.set_surrounding_text = [](void* ctx, const char* utf8, int32_t cursor_byte, int32_t anchor_byte) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_set_surrounding_text(w->text_input, utf8, cursor_byte, anchor_byte);
-    };
-    ops.set_text_change_cause = [](void* ctx, uint32_t cause) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_set_text_change_cause(w->text_input, cause);
-    };
-    ops.commit = [](void* ctx) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->text_input) zwp_text_input_v3_commit(w->text_input);
-    };
-    ops.flush = [](void* ctx) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (w && w->display) wl_display_flush(w->display);
-    };
-    ops.emit_update = [](void* ctx, const DcompImeUpdate& update) {
-        auto* w = static_cast<DcompWindow*>(ctx);
-        if (!w || w->closing || !w->on_ime) return;
-        w->on_ime(w->ime_user_data, &update);
-    };
-    return ops;
-}
+struct WlTextInputSink final : WlImeSink {
+    explicit WlTextInputSink(DcompWindow* w) : win(w) {}
+
+    void enable() override { zwp_text_input_v3_enable(win->text_input); }
+    void disable() override { zwp_text_input_v3_disable(win->text_input); }
+    void set_content_type(uint32_t hint, uint32_t purpose) override {
+        zwp_text_input_v3_set_content_type(win->text_input, hint, purpose);
+    }
+    void set_cursor_rectangle(int32_t x, int32_t y, int32_t w, int32_t h) override {
+        zwp_text_input_v3_set_cursor_rectangle(win->text_input, x, y, w, h);
+    }
+    void set_surrounding_text(const char* utf8, int32_t cursor_byte, int32_t anchor_byte) override {
+        zwp_text_input_v3_set_surrounding_text(win->text_input, utf8, cursor_byte, anchor_byte);
+    }
+    void set_text_change_cause(uint32_t cause) override {
+        zwp_text_input_v3_set_text_change_cause(win->text_input, cause);
+    }
+    void commit() override { zwp_text_input_v3_commit(win->text_input); }
+    void emit_update(const DcompImeUpdate& update) override {
+        if (win->on_ime) win->on_ime(win->ime_user_data, &update);
+    }
+
+    DcompWindow* win;
+};
 
 static void text_input_enter(void* data, zwp_text_input_v3*, wl_surface* surface) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    const WlImeProtocolOps ops = wl_ime_make_ops(win);
-    win->ime.on_enter(ops, win->dpi_scale);
+    if (surface != win->surface) return;
+    WlTextInputSink sink(win);
+    win->ime.on_enter(sink, win->dpi_scale);
 }
 
 static void text_input_leave(void* data, zwp_text_input_v3*, wl_surface* surface) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win || surface != win->surface) return;
-    const WlImeProtocolOps ops = wl_ime_make_ops(win);
-    win->ime.on_leave(ops);
+    if (surface != win->surface) return;
+    WlTextInputSink sink(win);
+    win->ime.on_leave(sink);
 }
 
 static void text_input_preedit_string(
-    void* data,
-    zwp_text_input_v3*,
-    const char* text,
-    int32_t cursor_begin,
-    int32_t cursor_end
+    void* data, zwp_text_input_v3*, const char* text, int32_t cursor_begin, int32_t cursor_end
 ) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->ime.on_preedit(text, cursor_begin, cursor_end);
+    static_cast<DcompWindow*>(data)->ime.on_preedit(text, cursor_begin, cursor_end);
 }
 
 static void text_input_commit_string(void* data, zwp_text_input_v3*, const char* text) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->ime.on_commit_string(text);
+    static_cast<DcompWindow*>(data)->ime.on_commit_string(text);
 }
 
-static void text_input_delete_surrounding_text(
-    void* data,
-    zwp_text_input_v3*,
-    uint32_t before_length,
-    uint32_t after_length
-) {
-    auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    win->ime.on_delete_surrounding(before_length, after_length);
+static void text_input_delete_surrounding_text(void* data, zwp_text_input_v3*, uint32_t before_length, uint32_t after_length) {
+    static_cast<DcompWindow*>(data)->ime.on_delete_surrounding(before_length, after_length);
 }
 
 static void text_input_done(void* data, zwp_text_input_v3*, uint32_t serial) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
-    const WlImeProtocolOps ops = wl_ime_make_ops(win);
-    win->ime.on_done(ops, serial, win->dpi_scale);
+    WlTextInputSink sink(win);
+    win->ime.on_done(sink, serial, win->dpi_scale);
 }
 
 static const zwp_text_input_v3_listener kTextInputListener = {
@@ -1207,11 +1133,61 @@ static const zwp_text_input_v3_listener kTextInputListener = {
 };
 
 static void wl_ime_try_create(DcompWindow* win) {
-    if (!win || win->text_input || !win->text_input_mgr || !win->seat) return;
+    if (win->text_input || !win->text_input_mgr || !win->seat) return;
     win->text_input = zwp_text_input_manager_v3_get_text_input(win->text_input_mgr, win->seat);
-    if (win->text_input) {
-        zwp_text_input_v3_add_listener(win->text_input, &kTextInputListener, win);
+    zwp_text_input_v3_add_listener(win->text_input, &kTextInputListener, win);
+}
+
+static void wl_ime_release(DcompWindow* win) {
+    if (!win->text_input) return;
+    WlTextInputSink sink(win);
+    win->ime.on_text_input_destroyed(sink);
+    zwp_text_input_v3_destroy(win->text_input);
+    win->text_input = nullptr;
+}
+
+// ---- Seat-bound objects ----
+
+// Seat and managers can be announced in any order, and a seat can come back after being removed.
+static void bind_seat_objects(DcompWindow* win) {
+    if (!win->seat) return;
+    if (!win->data_device && win->data_device_manager) {
+        win->data_device = wl_data_device_manager_get_data_device(win->data_device_manager, win->seat);
+        wl_data_device_add_listener(win->data_device, &kDataDeviceListener, win);
     }
+    wl_ime_try_create(win);
+}
+
+static void release_seat(DcompWindow* win) {
+    if (!win->seat) return;
+    wl_ime_release(win);
+    release_pointer(win);
+    release_keyboard(win);
+    release_touch(win);
+    set_selection_offer(win, nullptr);
+    for (auto& entry : win->offer_mimes) wl_data_offer_destroy(entry.first);
+    win->offer_mimes.clear();
+    if (win->owned_selection_source) {
+        wl_data_source_destroy(win->owned_selection_source);
+        win->owned_selection_source = nullptr;
+    }
+    if (win->data_device) {
+        if (wl_data_device_get_version(win->data_device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION) {
+            wl_data_device_release(win->data_device);
+        } else {
+            wl_data_device_destroy(win->data_device);
+        }
+        win->data_device = nullptr;
+    }
+    if (wl_seat_get_version(win->seat) >= WL_SEAT_RELEASE_SINCE_VERSION) wl_seat_release(win->seat);
+    else wl_seat_destroy(win->seat);
+    win->seat = nullptr;
+    win->last_input_serial = 0;
+}
+
+static void release_output(wl_output* output) {
+    if (wl_output_get_version(output) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(output);
+    else wl_output_destroy(output);
 }
 
 // ---- wl_registry listener ----
@@ -1222,7 +1198,7 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
 
     if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
         win->compositor = static_cast<wl_compositor*>(
-            wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 6u))
+            wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 5u))
         );
     } else if (std::strcmp(iface, wl_subcompositor_interface.name) == 0) {
         win->subcompositor = static_cast<wl_subcompositor*>(
@@ -1234,12 +1210,14 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
         win->seat = static_cast<wl_seat*>(
             wl_registry_bind(reg, name, &wl_seat_interface, std::min<uint32_t>(ver, 8u))
         );
+        win->seat_name = name;
         wl_seat_add_listener(win->seat, &kSeatListener, win);
-        wl_ime_try_create(win);
+        bind_seat_objects(win);
     } else if (std::strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         win->data_device_manager = static_cast<wl_data_device_manager*>(
             wl_registry_bind(reg, name, &wl_data_device_manager_interface, std::min<uint32_t>(ver, 3u))
         );
+        bind_seat_objects(win);
     } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
         win->xdg_wm_base_obj = static_cast<xdg_wm_base*>(
             wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min<uint32_t>(ver, 5u))
@@ -1269,7 +1247,7 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
         win->text_input_mgr = static_cast<zwp_text_input_manager_v3*>(
             wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u)
         );
-        wl_ime_try_create(win);
+        bind_seat_objects(win);
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     } else if (std::strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name) == 0) {
         win->icon_mgr = static_cast<xdg_toplevel_icon_manager_v1*>(
@@ -1281,7 +1259,7 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
             wl_registry_bind(reg, name, &wl_output_interface, std::min<uint32_t>(ver, 4u))
         );
         if (out) {
-            win->outputs.push_back(WlOutputInfo{name, out, 1});
+            win->outputs.push_back(WlOutputInfo{name, out});
             wl_output_add_listener(out, &kOutputListener, win);
         }
     }
@@ -1289,16 +1267,16 @@ static void registry_global(void* data, wl_registry* reg, uint32_t name, const c
 
 static void registry_global_remove(void* data, wl_registry*, uint32_t name) {
     auto* win = static_cast<DcompWindow*>(data);
-    if (!win) return;
+    if (win->seat && win->seat_name == name) {
+        release_seat(win);
+        return;
+    }
     for (auto it = win->outputs.begin(); it != win->outputs.end(); ++it) {
         if (it->name == name) {
-            win->entered_outputs.erase(
-                std::remove(win->entered_outputs.begin(), win->entered_outputs.end(), it->output),
-                win->entered_outputs.end()
-            );
-            if (it->output) wl_output_destroy(it->output);
+            release_output(it->output);
             win->outputs.erase(it);
-            break;
+            refresh_output_scale(win);
+            return;
         }
     }
 }
@@ -1308,32 +1286,49 @@ static const wl_registry_listener kRegistryListener = {
     .global_remove = registry_global_remove,
 };
 
-static void wl_apply_toplevel_properties(DcompWindow* win) {
-    if (!win || !win->toplevel) return;
-    xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
-    xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
+// ---- xdg_toplevel state ----
 
-    const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
-    if (!win->resizable) {
-        xdg_toplevel_set_min_size(win->toplevel, static_cast<int32_t>(win->logical_width), static_cast<int32_t>(win->logical_height));
-        xdg_toplevel_set_max_size(win->toplevel, static_cast<int32_t>(win->logical_width), static_cast<int32_t>(win->logical_height));
-    } else {
-        if (win->min_width_px > 0 || win->min_height_px > 0) {
-            xdg_toplevel_set_min_size(
-                win->toplevel,
-                static_cast<int32_t>(std::lround(win->min_width_px / s)),
-                static_cast<int32_t>(std::lround(win->min_height_px / s))
-            );
-        }
-        if (win->max_width_px > 0 || win->max_height_px > 0) {
-            xdg_toplevel_set_max_size(
-                win->toplevel,
-                static_cast<int32_t>(std::lround(win->max_width_px / s)),
-                static_cast<int32_t>(std::lround(win->max_height_px / s))
-            );
-        }
+static void request_desired_mode(DcompWindow* win) {
+    // Always sent: the confirmed flags lag behind requests that are still in flight.
+    switch (win->desired_mode) {
+        case DCOMP_PLACEMENT_FULLSCREEN:
+            xdg_toplevel_set_fullscreen(win->toplevel, nullptr);
+            break;
+        case DCOMP_PLACEMENT_MAXIMIZED:
+            xdg_toplevel_unset_fullscreen(win->toplevel);
+            xdg_toplevel_set_maximized(win->toplevel);
+            break;
+        default:
+            xdg_toplevel_unset_fullscreen(win->toplevel);
+            xdg_toplevel_unset_maximized(win->toplevel);
+            break;
+    }
+}
+
+// Hiding destroys the xdg role and showing creates a new one. Remapping the old role is legal but fragile: acking a
+// configure that was in flight during the unmap is fatal on wlroots, and Weston never configures the role again.
+static void destroy_role(DcompWindow* win) {
+    if (win->decoration) zxdg_toplevel_decoration_v1_destroy(win->decoration);
+    if (win->toplevel) xdg_toplevel_destroy(win->toplevel);
+    if (win->xdg_surf) xdg_surface_destroy(win->xdg_surf);
+    win->decoration = nullptr;
+    win->toplevel = nullptr;
+    win->xdg_surf = nullptr;
+}
+
+static void create_role(DcompWindow* win) {
+    win->xdg_surf = xdg_wm_base_get_xdg_surface(win->xdg_wm_base_obj, win->surface);
+    xdg_surface_add_listener(win->xdg_surf, &kXdgSurfaceListener, win);
+    win->toplevel = xdg_surface_get_toplevel(win->xdg_surf);
+    xdg_toplevel_add_listener(win->toplevel, &kXdgToplevelListener, win);
+    if (win->decoration_mgr) {
+        win->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(win->decoration_mgr, win->toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(win->decoration, &kDecorationListener, win);
     }
 
+    xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
+    xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
+    apply_size_limits(win);
     if (win->decoration) {
         zxdg_toplevel_decoration_v1_set_mode(
             win->decoration,
@@ -1342,91 +1337,102 @@ static void wl_apply_toplevel_properties(DcompWindow* win) {
                 : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
         );
     }
-
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     if (win->icon_mgr && win->current_icon) {
         xdg_toplevel_icon_manager_v1_set_icon(win->icon_mgr, win->toplevel, win->current_icon);
     }
 #endif
+    if (win->desired_mode != DCOMP_PLACEMENT_NORMAL) request_desired_mode(win);
+    wl_surface_commit(win->surface);
+}
 
-    if (win->requested_fullscreen) {
-        xdg_toplevel_set_fullscreen(win->toplevel, nullptr);
-    } else if (win->requested_maximized) {
-        xdg_toplevel_set_maximized(win->toplevel);
+static void destroy_activation_tokens(DcompWindow* win) {
+    for (xdg_activation_token_v1* tok : win->pending_activation_tokens) xdg_activation_token_v1_destroy(tok);
+    win->pending_activation_tokens.clear();
+}
+
+void wl_window_on_presented(DcompWindow* win) {
+    if (win->mapped) return;
+    win->mapped = true;
+    if (!win->pending_activation_token.empty() && win->activation_mgr) {
+        xdg_activation_v1_activate(win->activation_mgr, win->pending_activation_token.c_str(), win->surface);
+        win->pending_activation_token.clear();
+    }
+    if (win->pending_minimize_after_map) {
+        win->pending_minimize_after_map = false;
+        win->minimized = true;
+        xdg_toplevel_set_minimized(win->toplevel);
     }
 }
 
 // ---- Window Create & Destroy ----
 
+static bool wait_until(DcompWindow* win, const bool& flag, uint64_t deadline_ms) {
+    while (!flag) {
+        const uint64_t now = wl_now_ms();
+        if (now >= deadline_ms) return false;
+        if (dcomp_window_wait_events(win, static_cast<uint32_t>(deadline_ms - now), 0, nullptr) != DCOMP_OK) return false;
+    }
+    return true;
+}
+
+static void roundtrip_done(void* data, wl_callback*, uint32_t) {
+    *static_cast<bool*>(data) = true;
+}
+static const wl_callback_listener kRoundtripListener = { .done = roundtrip_done };
+
+static bool roundtrip(DcompWindow* win, uint64_t deadline_ms) {
+    bool done = false;
+    wl_callback* cb = wl_display_sync(win->display);
+    wl_callback_add_listener(cb, &kRoundtripListener, &done);
+    const bool ok = wait_until(win, done, deadline_ms);
+    wl_callback_destroy(cb);
+    return ok;
+}
+
 DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWindow** out_win) {
-    if (!cfg || !out_win || cfg->struct_size < sizeof(DcompWindowConfig)) {
+    if (!cfg || !out_win || cfg->struct_size < sizeof(DcompWindowConfig) || !g_wl_state.initialized) {
+        return DCOMP_ERR_INVALID_ARG;
+    }
+    const DcompWindowPlacement* placement = cfg->initial_placement;
+    if (placement && (placement->struct_size < sizeof(DcompWindowPlacement) ||
+                      placement->width <= 0 || placement->height <= 0)) {
         return DCOMP_ERR_INVALID_ARG;
     }
     *out_win = nullptr;
 
-    if (!g_wl_state.initialized.load(std::memory_order_acquire)) {
-        DcompResult ir = dcomp_global_init(
-            DCOMP_HOST_ABI_VERSION,
-            (cfg->debug_layer ? DCOMP_INIT_FLAG_DEBUG_LAYER : 0u) |
-            (cfg->prefer_warp ? DCOMP_INIT_FLAG_PREFER_WARP : 0u)
-        );
-        if (ir != DCOMP_OK) return ir;
-    }
-
     auto* win = new (std::nothrow) DcompWindow();
     if (!win) return DCOMP_ERR_OUT_OF_MEMORY;
+    ++g_wl_state.live_windows;
 
     win->resizable = (cfg->resizable != 0);
     win->decorated = (cfg->decorated != 0);
-    win->debug_layer = (cfg->debug_layer != 0);
-    win->prefer_software = (cfg->prefer_warp != 0) || g_wl_state.prefer_software.load(std::memory_order_relaxed);
-    win->logical_width = std::max<uint32_t>(1u, cfg->width_dp);
-    win->logical_height = std::max<uint32_t>(1u, cfg->height_dp);
-    if (cfg->initial_placement) {
-        if (cfg->initial_placement->struct_size < sizeof(DcompWindowPlacement) ||
-            cfg->initial_placement->width <= 0 ||
-            cfg->initial_placement->height <= 0) {
-            delete win;
-            return DCOMP_ERR_INVALID_ARG;
-        }
-        win->logical_width = static_cast<uint32_t>(cfg->initial_placement->width);
-        win->logical_height = static_cast<uint32_t>(cfg->initial_placement->height);
-        win->requested_maximized = (cfg->initial_placement->mode == DCOMP_PLACEMENT_MAXIMIZED);
-        win->requested_fullscreen = (cfg->initial_placement->mode == DCOMP_PLACEMENT_FULLSCREEN);
-    }
-    win->saved_normal_logical_w = win->logical_width;
-    win->saved_normal_logical_h = win->logical_height;
-    win->width_px = win->logical_width;
-    win->height_px = win->logical_height;
-    win->dpi_scale = 1.0f;
-    win->title_utf8 = cfg->title_utf16 ? wl_utf16_to_utf8(cfg->title_utf16) : "Compose Wayland";
+    if (cfg->title_utf16) win->title_utf8 = wire_string(cfg->title_utf16);
 
-    // Consume XDG_ACTIVATION_TOKEN once (never treat DESKTOP_STARTUP_ID as an XDG activation token;
-    // unsetenv prevents child processes from inheriting a stale token).
-    if (const char* env_tok = std::getenv("XDG_ACTIVATION_TOKEN"); env_tok && *env_tok) {
-        win->pending_activation_token = env_tok;
-        unsetenv("XDG_ACTIVATION_TOKEN");
+    // The launcher's token is single-use. The environment is left alone: other threads read it concurrently.
+    static bool launch_token_consumed = false;
+    if (const char* token = std::getenv("XDG_ACTIVATION_TOKEN"); token && !launch_token_consumed) {
+        win->pending_activation_token = token;
     }
+    launch_token_consumed = true;
 
     win->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (win->wake_fd < 0) {
-        delete win;
-        return DCOMP_ERR_WIN32;
-    }
-
     win->display = wl_display_connect(nullptr);
-    if (!win->display) {
+    if (win->wake_fd < 0 || !win->display) {
         std::fprintf(stderr, "[dcomp_host][wl] wl_display_connect failed (is WAYLAND_DISPLAY set?)\n");
-        close(win->wake_fd);
-        delete win;
+        dcomp_window_destroy(win);
         return DCOMP_ERR_WIN32;
     }
 
+    const uint64_t deadline_ms = wl_now_ms() + 10000ull;
     win->registry = wl_display_get_registry(win->display);
     wl_registry_add_listener(win->registry, &kRegistryListener, win);
-    wl_display_roundtrip(win->display);
-    // Second roundtrip to receive wl_seat capabilities, output scales, and xdg_wm_base events
-    wl_display_roundtrip(win->display);
+    // The first roundtrip delivers the globals, the second the initial events of what we bound.
+    if (!roundtrip(win, deadline_ms) || !roundtrip(win, deadline_ms)) {
+        std::fprintf(stderr, "[dcomp_host][wl] Compositor did not answer the registry roundtrip\n");
+        dcomp_window_destroy(win);
+        return DCOMP_ERR_WIN32;
+    }
 
     if (!win->compositor || !win->xdg_wm_base_obj) {
         std::fprintf(stderr, "[dcomp_host][wl] Missing mandatory Wayland globals (wl_compositor or xdg_wm_base)\n");
@@ -1434,174 +1440,56 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         return DCOMP_ERR_WIN32;
     }
 
-    if (win->data_device_manager && win->seat) {
-        win->data_device = wl_data_device_manager_get_data_device(win->data_device_manager, win->seat);
-        if (win->data_device) {
-            wl_data_device_add_listener(win->data_device, &kDataDeviceListener, win);
-        }
+    // Best guess until the compositor reports the surface's scale: the one all outputs agree on.
+    if (!win->outputs.empty() &&
+        std::all_of(win->outputs.begin(), win->outputs.end(), [win](const WlOutputInfo& o) {
+            return o.scale == win->outputs.front().scale;
+        })) {
+        win->scale120 = static_cast<uint32_t>(win->outputs.front().scale) * 120u;
     }
-
-    if (win->pointer && win->cursor_shape_mgr && !win->cursor_shape_dev) {
-        win->cursor_shape_dev = wp_cursor_shape_manager_v1_get_pointer(win->cursor_shape_mgr, win->pointer);
+    if (placement) {
+        win->initial_px_w = static_cast<uint32_t>(placement->width);
+        win->initial_px_h = static_cast<uint32_t>(placement->height);
+        set_normal_size(win, to_logical(win, win->initial_px_w), to_logical(win, win->initial_px_h));
+        if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED || placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
+            win->desired_mode = placement->mode;
+        }
+        win->pending_minimize_after_map = placement->mode == DCOMP_PLACEMENT_MINIMIZED;
+    } else {
+        set_normal_size(win, std::max<uint32_t>(1u, cfg->width_dp), std::max<uint32_t>(1u, cfg->height_dp));
     }
 
     win->surface = wl_compositor_create_surface(win->compositor);
-    if (!win->surface) {
-        dcomp_window_destroy(win);
-        return DCOMP_ERR_WIN32;
-    }
     wl_surface_add_listener(win->surface, &kSurfaceListener, win);
-
     if (win->viewporter) {
         win->viewport = wp_viewporter_get_viewport(win->viewporter, win->surface);
-    }
-    if (win->fractional_scale_mgr) {
-        win->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
-            win->fractional_scale_mgr, win->surface
-        );
-        if (win->fractional_scale) {
+        if (win->fractional_scale_mgr) {
+            win->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
+                win->fractional_scale_mgr, win->surface
+            );
             wp_fractional_scale_v1_add_listener(win->fractional_scale, &kFractionalScaleListener, win);
         }
     }
 
-    win->xdg_surf = xdg_wm_base_get_xdg_surface(win->xdg_wm_base_obj, win->surface);
-    xdg_surface_add_listener(win->xdg_surf, &kXdgSurfaceListener, win);
+    if (win->decorated) {
+        // Without zxdg_decoration_manager_v1 (e.g. GNOME) the frame has to be drawn client-side.
+        win->decoration_mode = win->decoration_mgr ? DCOMP_DECORATION_SERVER_SIDE : DCOMP_DECORATION_CLIENT_SIDE;
+    }
+    win->pending_decoration_mode = win->decoration_mode;
 
-    win->toplevel = xdg_surface_get_toplevel(win->xdg_surf);
-    xdg_toplevel_add_listener(win->toplevel, &kXdgToplevelListener, win);
-
-    if (!win->decorated) {
-        win->decoration_mode = DCOMP_DECORATION_NONE;
-    } else if (win->decoration_mgr) {
-        win->decoration_mode = DCOMP_DECORATION_SERVER_SIDE;
-    } else {
-        // Compositor does not expose zxdg_decoration_manager_v1 (e.g. GNOME/Mutter): use client-side frame
-        win->decoration_mode = DCOMP_DECORATION_CLIENT_SIDE;
+    create_role(win);
+    if (!wait_until(win, win->configured, deadline_ms)) {
+        std::fprintf(stderr, "[dcomp_host][wl] No initial xdg_surface.configure from the compositor\n");
+        dcomp_window_destroy(win);
+        return DCOMP_ERR_WIN32;
     }
 
-    if (win->decoration_mgr) {
-        win->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(win->decoration_mgr, win->toplevel);
-        if (win->decoration) {
-            zxdg_toplevel_decoration_v1_add_listener(win->decoration, &kDecorationListener, win);
-        }
-    }
-
-    wl_apply_toplevel_properties(win);
-
-    // Initial role commit (empty buffer -> window stays invisible/flash-free) and wait on the real
-    // Wayland display socket with a single failure deadline so a broken compositor never hangs startup.
-    wl_surface_commit(win->surface);
-    const uint64_t configure_deadline_ms = wl_now_ms() + 10000ull;
-    const int wl_fd = wl_display_get_fd(win->display);
-    while (!win->configured) {
-        while (wl_display_prepare_read(win->display) != 0) {
-            if (wl_display_dispatch_pending(win->display) < 0) {
-                dcomp_window_destroy(win);
-                return DCOMP_ERR_WIN32;
-            }
-            if (win->configured) break;
-        }
-        if (win->configured) break;
-
-        bool need_pollout = false;
-        if (wl_display_flush(win->display) < 0) {
-            if (errno == EAGAIN) {
-                need_pollout = true;
-            } else {
-                wl_display_cancel_read(win->display);
-                dcomp_window_destroy(win);
-                return DCOMP_ERR_WIN32;
-            }
-        }
-
-        struct pollfd pfd{};
-        pfd.fd = wl_fd;
-        pfd.events = static_cast<short>(POLLIN | (need_pollout ? POLLOUT : 0));
-        int prc = 0;
-        while (true) {
-            const uint64_t now_ms = wl_now_ms();
-            if (now_ms >= configure_deadline_ms) {
-                prc = 0;
-                break;
-            }
-            const int rem_ms = static_cast<int>(std::min<uint64_t>(configure_deadline_ms - now_ms, 60000ull));
-            prc = poll(&pfd, 1, rem_ms);
-            if (prc < 0 && errno == EINTR) continue;
-            break;
-        }
-
-        if (prc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-            wl_display_cancel_read(win->display);
-            if (prc == 0) {
-                std::fprintf(stderr, "[dcomp_host][wl] Timed out waiting for initial xdg_surface.configure\n");
-            }
-            dcomp_window_destroy(win);
-            return DCOMP_ERR_WIN32;
-        }
-
-        if (pfd.revents & POLLIN) {
-            if (wl_display_read_events(win->display) < 0 || wl_display_dispatch_pending(win->display) < 0) {
-                dcomp_window_destroy(win);
-                return DCOMP_ERR_WIN32;
-            }
-        } else {
-            wl_display_cancel_read(win->display);
-        }
-    }
-
-    // Reconcile initial_placement pixel dimensions & saved normal geometry
-    if (cfg->initial_placement &&
-        cfg->initial_placement->struct_size >= sizeof(DcompWindowPlacement) &&
-        cfg->initial_placement->width > 0 &&
-        cfg->initial_placement->height > 0) {
-        const uint32_t req_norm_lw = std::max<uint32_t>(
-            1u, static_cast<uint32_t>(std::lround(cfg->initial_placement->width / win->dpi_scale))
-        );
-        const uint32_t req_norm_lh = std::max<uint32_t>(
-            1u, static_cast<uint32_t>(std::lround(cfg->initial_placement->height / win->dpi_scale))
-        );
-        win->saved_normal_logical_w = req_norm_lw;
-        win->saved_normal_logical_h = req_norm_lh;
-        if (win->pending_w == 0 && win->pending_h == 0 && !win->maximized && !win->fullscreen) {
-            win->width_px = static_cast<uint32_t>(cfg->initial_placement->width);
-            win->height_px = static_cast<uint32_t>(cfg->initial_placement->height);
-            win->logical_width = req_norm_lw;
-            win->logical_height = req_norm_lh;
-        } else {
-            win->width_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_width * win->dpi_scale)));
-            win->height_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_height * win->dpi_scale)));
-        }
-    } else {
-        win->width_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_width * win->dpi_scale)));
-        win->height_px = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(win->logical_height * win->dpi_scale)));
-        if (!win->maximized && !win->fullscreen) {
-            win->saved_normal_logical_w = win->logical_width;
-            win->saved_normal_logical_h = win->logical_height;
-        }
-    }
-    win->last_notified_width_px = win->width_px;
-    win->last_notified_height_px = win->height_px;
-    win->last_notified_dpi_scale = win->dpi_scale;
-    xdg_surface_set_window_geometry(
-        win->xdg_surf, 0, 0,
-        static_cast<int32_t>(win->logical_width),
-        static_cast<int32_t>(win->logical_height)
-    );
-
-    DcompResult egl_res = wl_egl_init(win);
+    const DcompResult egl_res = wl_egl_init(win);
     if (egl_res != DCOMP_OK) {
         dcomp_window_destroy(win);
         return egl_res;
     }
-
     wl_portal_init(win);
-
-    win->visible = (cfg->visible != 0);
-    g_wl_state.live_windows.fetch_add(1, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(g_wl_state.mutex);
-        g_wl_state.active_windows.push_back(win);
-    }
 
     *out_win = win;
     return DCOMP_OK;
@@ -1609,198 +1497,106 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
 
 DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     if (!win) return;
-    win->closing = true;
     win->on_event = nullptr;
-    win->on_sync_resize = nullptr;
     win->on_ime = nullptr;
-    win->ime_user_data = nullptr;
-
-    bool was_registered = false;
-    {
-        std::lock_guard<std::mutex> lock(g_wl_state.mutex);
-        auto it = std::find(g_wl_state.active_windows.begin(), g_wl_state.active_windows.end(), win);
-        if (it != g_wl_state.active_windows.end()) {
-            g_wl_state.active_windows.erase(it);
-            was_registered = true;
-        }
-    }
 
     wl_portal_destroy(win);
-    for (xdg_activation_token_v1* tok : win->pending_activation_tokens) {
-        if (tok) xdg_activation_token_v1_destroy(tok);
-    }
-    win->pending_activation_tokens.clear();
-
+    destroy_activation_tokens(win);
     wl_planes_orphan_all(win);
     wl_egl_destroy(win);
-
-    if (win->owned_selection_source) {
-        wl_data_source_destroy(win->owned_selection_source);
-        win->owned_selection_source = nullptr;
-    }
-    for (auto& kv : win->pending_offers) {
-        if (kv.first && kv.first != win->current_selection_offer) {
-            wl_data_offer_destroy(kv.first);
-        }
-    }
-    win->pending_offers.clear();
-    if (win->current_selection_offer) {
-        wl_data_offer_destroy(win->current_selection_offer);
-        win->current_selection_offer = nullptr;
-    }
-    if (win->data_device) { wl_data_device_destroy(win->data_device); win->data_device = nullptr; }
+    release_seat(win);
+    for (const WlClipboardWrite& w : win->clipboard_writes) close(w.fd);
 
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
-    if (win->current_icon) { xdg_toplevel_icon_v1_destroy(win->current_icon); win->current_icon = nullptr; }
+    if (win->current_icon) xdg_toplevel_icon_v1_destroy(win->current_icon);
     wl_shm_destroy_buffer(win->icon_buffer);
-    if (win->icon_mgr) { xdg_toplevel_icon_manager_v1_destroy(win->icon_mgr); win->icon_mgr = nullptr; }
+    if (win->icon_mgr) xdg_toplevel_icon_manager_v1_destroy(win->icon_mgr);
 #endif
 
-    if (win->decoration) { zxdg_toplevel_decoration_v1_destroy(win->decoration); win->decoration = nullptr; }
-    if (win->toplevel) { xdg_toplevel_destroy(win->toplevel); win->toplevel = nullptr; }
-    if (win->xdg_surf) { xdg_surface_destroy(win->xdg_surf); win->xdg_surf = nullptr; }
-    if (win->fractional_scale) { wp_fractional_scale_v1_destroy(win->fractional_scale); win->fractional_scale = nullptr; }
-    if (win->viewport) { wp_viewport_destroy(win->viewport); win->viewport = nullptr; }
-    if (win->surface) { wl_surface_destroy(win->surface); win->surface = nullptr; }
+    destroy_role(win);
+    if (win->fractional_scale) wp_fractional_scale_v1_destroy(win->fractional_scale);
+    if (win->viewport) wp_viewport_destroy(win->viewport);
+    if (win->surface) wl_surface_destroy(win->surface);
+    if (win->cursor_surface) wl_surface_destroy(win->cursor_surface);
+    if (win->cursor_theme) wl_cursor_theme_destroy(win->cursor_theme);
 
-    if (win->cursor_surface) { wl_surface_destroy(win->cursor_surface); win->cursor_surface = nullptr; }
-    if (win->cursor_theme) { wl_cursor_theme_destroy(win->cursor_theme); win->cursor_theme = nullptr; }
-    if (win->cursor_shape_dev) { wp_cursor_shape_device_v1_destroy(win->cursor_shape_dev); win->cursor_shape_dev = nullptr; }
-    if (win->pointer) { wl_pointer_destroy(win->pointer); win->pointer = nullptr; }
-    if (win->keyboard) { wl_keyboard_destroy(win->keyboard); win->keyboard = nullptr; }
-    if (win->touch) { wl_touch_destroy(win->touch); win->touch = nullptr; }
+    xkb_compose_state_unref(win->xkb_compose_st);
+    xkb_compose_table_unref(win->xkb_compose_tbl);
+    xkb_state_unref(win->xkb_st);
+    xkb_keymap_unref(win->xkb_km);
+    xkb_context_unref(win->xkb_ctx);
 
-    if (win->xkb_compose_st) { xkb_compose_state_unref(win->xkb_compose_st); win->xkb_compose_st = nullptr; }
-    if (win->xkb_compose_tbl) { xkb_compose_table_unref(win->xkb_compose_tbl); win->xkb_compose_tbl = nullptr; }
-    if (win->xkb_st) { xkb_state_unref(win->xkb_st); win->xkb_st = nullptr; }
-    if (win->xkb_km) { xkb_keymap_unref(win->xkb_km); win->xkb_km = nullptr; }
-    if (win->xkb_ctx) { xkb_context_unref(win->xkb_ctx); win->xkb_ctx = nullptr; }
+    for (const WlOutputInfo& o : win->outputs) release_output(o.output);
 
-    for (auto& o : win->outputs) {
-        if (o.output) wl_output_destroy(o.output);
-    }
-    win->outputs.clear();
-    win->entered_outputs.clear();
+    if (win->text_input_mgr) zwp_text_input_manager_v3_destroy(win->text_input_mgr);
+    if (win->activation_mgr) xdg_activation_v1_destroy(win->activation_mgr);
+    if (win->decoration_mgr) zxdg_decoration_manager_v1_destroy(win->decoration_mgr);
+    if (win->cursor_shape_mgr) wp_cursor_shape_manager_v1_destroy(win->cursor_shape_mgr);
+    if (win->fractional_scale_mgr) wp_fractional_scale_manager_v1_destroy(win->fractional_scale_mgr);
+    if (win->viewporter) wp_viewporter_destroy(win->viewporter);
+    if (win->xdg_wm_base_obj) xdg_wm_base_destroy(win->xdg_wm_base_obj);
+    if (win->data_device_manager) wl_data_device_manager_destroy(win->data_device_manager);
+    if (win->shm) wl_shm_destroy(win->shm);
+    if (win->subcompositor) wl_subcompositor_destroy(win->subcompositor);
+    if (win->compositor) wl_compositor_destroy(win->compositor);
+    if (win->registry) wl_registry_destroy(win->registry);
+    if (win->display) wl_display_disconnect(win->display);
+    if (win->wake_fd >= 0) close(win->wake_fd);
 
-    if (win->text_input) { zwp_text_input_v3_destroy(win->text_input); win->text_input = nullptr; }
-    if (win->text_input_mgr) { zwp_text_input_manager_v3_destroy(win->text_input_mgr); win->text_input_mgr = nullptr; }
-    if (win->activation_mgr) { xdg_activation_v1_destroy(win->activation_mgr); win->activation_mgr = nullptr; }
-    if (win->decoration_mgr) { zxdg_decoration_manager_v1_destroy(win->decoration_mgr); win->decoration_mgr = nullptr; }
-    if (win->cursor_shape_mgr) { wp_cursor_shape_manager_v1_destroy(win->cursor_shape_mgr); win->cursor_shape_mgr = nullptr; }
-    if (win->fractional_scale_mgr) { wp_fractional_scale_manager_v1_destroy(win->fractional_scale_mgr); win->fractional_scale_mgr = nullptr; }
-    if (win->viewporter) { wp_viewporter_destroy(win->viewporter); win->viewporter = nullptr; }
-    if (win->xdg_wm_base_obj) { xdg_wm_base_destroy(win->xdg_wm_base_obj); win->xdg_wm_base_obj = nullptr; }
-    if (win->data_device_manager) { wl_data_device_manager_destroy(win->data_device_manager); win->data_device_manager = nullptr; }
-    if (win->seat) { wl_seat_destroy(win->seat); win->seat = nullptr; }
-    if (win->shm) { wl_shm_destroy(win->shm); win->shm = nullptr; }
-    if (win->subcompositor) { wl_subcompositor_destroy(win->subcompositor); win->subcompositor = nullptr; }
-    if (win->compositor) { wl_compositor_destroy(win->compositor); win->compositor = nullptr; }
-    if (win->registry) { wl_registry_destroy(win->registry); win->registry = nullptr; }
-
-    if (win->display) {
-        wl_display_disconnect(win->display);
-        win->display = nullptr;
-    }
-    if (win->wake_fd >= 0) {
-        close(win->wake_fd);
-        win->wake_fd = -1;
-    }
-
-    if (was_registered) {
-        g_wl_state.live_windows.fetch_sub(1, std::memory_order_relaxed);
-    }
+    --g_wl_state.live_windows;
     delete win;
 }
 
 DCOMP_API void dcomp_window_show(DcompWindow* win, int32_t visible) {
-    if (!win || !win->surface || !win->display) return;
-    const bool want_visible = (visible != 0);
-    win->visible = want_visible;
-    if (!want_visible) {
-        win->awaiting_remap_configure = false;
-        win->pending_minimize_after_map = false;
+    if (!win) return;
+    if (!visible) {
+        if (win->minimized) win->pending_minimize_after_map = true;
         win->minimized = false;
         win->pending_activation_token.clear();
-        for (auto* tok : win->pending_activation_tokens) {
-            if (tok) xdg_activation_token_v1_destroy(tok);
-        }
-        win->pending_activation_tokens.clear();
-        const WlImeProtocolOps ime_ops = wl_ime_make_ops(win);
-        win->ime.on_unmap(ime_ops);
+        destroy_activation_tokens(win);
         if (win->mapped) {
             wl_surface_attach(win->surface, nullptr, 0, 0);
             wl_surface_commit(win->surface);
+            wl_egl_cancel_frame_callback(win);
+            destroy_role(win);
             win->mapped = false;
             win->configured = false;
-            win->was_ever_mapped = true;
+            win->press_serial = 0;
         }
-    } else if (!win->mapped && win->was_ever_mapped) {
-        // Per xdg-shell spec, unmapping resets xdg_toplevel role state: re-apply all toplevel
-        // properties and issue an empty role commit; presentation waits asynchronously on the
-        // real xdg_surface::configure event (checked via dcomp_window_is_configured).
-        wl_apply_toplevel_properties(win);
-        win->configured = false;
-        win->awaiting_remap_configure = true;
-        wl_surface_commit(win->surface);
+    } else if (!win->toplevel) {
+        // The host presents once dcomp_window_is_configured() reports the resulting configure.
+        create_role(win);
     }
     wl_display_flush(win->display);
 }
 
-DCOMP_API void dcomp_window_set_callbacks(
-    DcompWindow* win,
-    DcompEventCallback on_event,
-    DcompSyncResizeCallback on_sync_resize,
-    void* user_data
-) {
+DCOMP_API void dcomp_window_set_callbacks(DcompWindow* win, DcompEventCallback on_event, void* user_data) {
     if (!win) return;
     win->on_event = on_event;
-    win->on_sync_resize = on_sync_resize;
     win->user_data = user_data;
 }
 
 // ---- Event Loop & Cross-Thread Wakeup ----
 
 static void drain_wake_fd(DcompWindow* win) {
-    if (!win || win->wake_fd < 0) return;
     uint64_t val = 0;
-    while (read(win->wake_fd, &val, sizeof(val)) > 0) {}
-    win->wake_pending.store(false, std::memory_order_release);
+    const ssize_t r = read(win->wake_fd, &val, sizeof(val));
+    (void)r;
+    // After the read: clearing first could swallow a wake written in between and leave the flag set forever.
+    win->wake_pending.exchange(false, std::memory_order_acq_rel);
 }
 
 static void pump_key_repeat(DcompWindow* win) {
-    if (!win || win->repeat_key == 0 || win->next_repeat_ms == 0 || win->repeat_rate <= 0) return;
+    if (win->repeat_key == 0) return;
     const uint64_t now = wl_now_ms();
-    if (now >= win->next_repeat_ms) {
-        emit_xkb_key(win, win->repeat_key, true, true, static_cast<uint32_t>(now));
-        const uint64_t interval_ms = std::max<uint64_t>(10ull, 1000ull / static_cast<uint64_t>(win->repeat_rate));
-        win->next_repeat_ms = now + interval_ms;
-    }
+    if (now < win->next_repeat_ms) return;
+    emit_xkb_key(win, win->repeat_key, true, now);
+    win->next_repeat_ms = now + std::max<uint64_t>(10ull, 1000ull / static_cast<uint64_t>(win->repeat_rate));
 }
 
 DCOMP_API DcompResult dcomp_window_poll_events(DcompWindow* win, int32_t* out_quit) {
-    if (!win || !win->display) return DCOMP_ERR_INVALID_ARG;
     if (out_quit) *out_quit = 0;
-
-    drain_wake_fd(win);
-
-    wl_display_flush(win->display);
-    if (wl_display_prepare_read(win->display) == 0) {
-        struct pollfd pfd{};
-        pfd.fd = wl_display_get_fd(win->display);
-        pfd.events = POLLIN;
-        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-            wl_display_read_events(win->display);
-        } else {
-            wl_display_cancel_read(win->display);
-        }
-    }
-    if (wl_display_dispatch_pending(win->display) < 0) {
-        if (out_quit) *out_quit = 1;
-        return DCOMP_ERR_DISCONNECTED;
-    }
-
-    pump_key_repeat(win);
-    return DCOMP_OK;
+    return dcomp_window_wait_events(win, 0, 0, nullptr);
 }
 
 DCOMP_API DcompResult dcomp_window_wait_events(
@@ -1811,93 +1607,69 @@ DCOMP_API DcompResult dcomp_window_wait_events(
 ) {
     if (!win || !win->display) return DCOMP_ERR_INVALID_ARG;
     if (out_frame_ready) *out_frame_ready = 0;
-
-    if (wait_for_frame_latency && win->frame_ready.load(std::memory_order_acquire)) {
+    auto frame_slot_ready = [&] {
+        if (!wait_for_frame_latency || !win->frame_ready) return false;
         if (out_frame_ready) *out_frame_ready = 1;
-        return DCOMP_OK;
-    }
+        return true;
+    };
+    if (frame_slot_ready()) return DCOMP_OK;
 
-    int effective_timeout = static_cast<int>(std::min<uint32_t>(timeout_ms, 60000u));
-    if (win->repeat_key != 0 && win->next_repeat_ms > 0) {
-        const uint64_t now = wl_now_ms();
-        const int rem = (win->next_repeat_ms > now) ? static_cast<int>(win->next_repeat_ms - now) : 0;
-        effective_timeout = std::min(effective_timeout, rem);
-    }
-
-    // Textbook race-free Wayland poll loop
+    int timeout = static_cast<int>(std::min<uint32_t>(timeout_ms, 60000u));
     while (wl_display_prepare_read(win->display) != 0) {
-        if (wl_display_dispatch_pending(win->display) < 0) {
-            return DCOMP_ERR_DISCONNECTED;
-        }
-        if (wait_for_frame_latency && win->frame_ready.load(std::memory_order_acquire)) {
-            if (out_frame_ready) *out_frame_ready = 1;
-            return DCOMP_OK;
-        }
+        if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_DISCONNECTED;
+        if (frame_slot_ready()) return DCOMP_OK;
+        timeout = 0; // the host has to react to what was just dispatched before it may sleep
     }
-
-    wl_display_flush(win->display);
-
-    struct pollfd pfds[3]{};
-    pfds[0].fd = wl_display_get_fd(win->display);
-    pfds[0].events = POLLIN;
-    nfds_t nfds = 1;
-    int wake_idx = -1;
-    if (win->wake_fd >= 0) {
-        wake_idx = static_cast<int>(nfds);
-        pfds[nfds].fd = win->wake_fd;
-        pfds[nfds].events = POLLIN;
-        ++nfds;
+    if (win->repeat_key != 0) {
+        const uint64_t now = wl_now_ms();
+        const uint64_t rem = (win->next_repeat_ms > now) ? win->next_repeat_ms - now : 0;
+        timeout = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(timeout), rem));
     }
-    int portal_idx = -1;
-    short portal_events = 0;
-    const int portal_fd = wl_portal_get_fd(win, &portal_events);
-    if (portal_fd >= 0) {
-        portal_idx = static_cast<int>(nfds);
-        pfds[nfds].fd = portal_fd;
-        pfds[nfds].events = portal_events;
-        ++nfds;
-    }
-    // A portal reply's deadline shortens the wait; reaching it isn't the caller's frame timeout.
     const int portal_timeout = wl_portal_timeout_ms(win);
-    const bool portal_bounds_wait = portal_timeout >= 0 && portal_timeout < effective_timeout;
-    if (portal_bounds_wait) effective_timeout = portal_timeout;
+    if (portal_timeout >= 0) timeout = std::min(timeout, portal_timeout);
 
-    const int pr = poll(pfds, nfds, effective_timeout);
-    if (pr > 0 && (pfds[0].revents & POLLIN)) {
+    const bool output_blocked = wl_display_flush(win->display) < 0 && errno == EAGAIN;
+
+    constexpr size_t kMaxPolledWrites = 8; // further transfers wait until an earlier one finishes
+    constexpr size_t kFirstWrite = 3;
+    const size_t polled_writes = std::min(win->clipboard_writes.size(), kMaxPolledWrites);
+    pollfd pfds[kFirstWrite + kMaxPolledWrites];
+    pfds[0] = {wl_display_get_fd(win->display), static_cast<short>(POLLIN | (output_blocked ? POLLOUT : 0)), 0};
+    pfds[1] = {win->wake_fd, POLLIN, 0};
+    short portal_events = 0;
+    const int portal_fd = wl_portal_get_fd(win, portal_events);
+    pfds[2] = {portal_fd, portal_events, 0}; // poll() ignores negative fds
+    for (size_t i = 0; i < polled_writes; ++i) {
+        pfds[kFirstWrite + i] = {win->clipboard_writes[i].fd, POLLOUT, 0};
+    }
+
+    const int pr = poll(pfds, kFirstWrite + polled_writes, timeout);
+    if (pr < 0) {
+        for (pollfd& p : pfds) p.revents = 0;
+    }
+    if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
         wl_display_read_events(win->display);
     } else {
         wl_display_cancel_read(win->display);
     }
-
-    if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
-        drain_wake_fd(win);
-    }
-    if (portal_idx >= 0) {
-        const short rev = pr > 0 ? pfds[portal_idx].revents : 0;
-        if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
-            wl_portal_retire(win);
-        } else if ((rev & (POLLIN | POLLOUT)) || wl_portal_timeout_ms(win) == 0) {
-            wl_portal_dispatch(win);
+    if (pfds[1].revents & POLLIN) drain_wake_fd(win);
+    if (pfds[2].revents || wl_portal_timeout_ms(win) == 0) wl_portal_dispatch(win);
+    for (size_t i = polled_writes; i-- > 0;) {
+        if (pfds[kFirstWrite + i].revents && advance_clipboard_write(win->clipboard_writes[i])) {
+            close(win->clipboard_writes[i].fd);
+            win->clipboard_writes.erase(win->clipboard_writes.begin() + static_cast<ptrdiff_t>(i));
         }
     }
 
-    if (wl_display_dispatch_pending(win->display) < 0) {
-        return DCOMP_ERR_DISCONNECTED;
-    }
+    if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_DISCONNECTED;
 
     pump_key_repeat(win);
-    if (out_frame_ready && wait_for_frame_latency) {
-        if (win->frame_ready.load(std::memory_order_acquire)) {
-            *out_frame_ready = 1;
-        } else if (pr == 0 && !portal_bounds_wait) {
-            *out_frame_ready = -1; // Genuine poll timeout (distinguished from input wakeup 0)
-        }
-    }
+    frame_slot_ready();
     return DCOMP_OK;
 }
 
 DCOMP_API void dcomp_window_wake(DcompWindow* win) {
-    if (!win || win->closing || win->wake_fd < 0) return;
+    if (!win) return;
     if (!win->wake_pending.exchange(true, std::memory_order_acq_rel)) {
         const uint64_t one = 1;
         const ssize_t r = write(win->wake_fd, &one, sizeof(one));
@@ -1905,90 +1677,51 @@ DCOMP_API void dcomp_window_wake(DcompWindow* win) {
     }
 }
 
-// ---- Window State, Cursors, Placement, Clipboard, URI ----
+// ---- Window State, Cursors, Placement, Clipboard ----
 
 DCOMP_API void dcomp_window_set_title(DcompWindow* win, const uint16_t* title_utf16) {
-    if (!win || !win->toplevel) return;
-    win->title_utf8 = title_utf16 ? wl_utf16_to_utf8(title_utf16) : "";
-    xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
+    if (!win) return;
+    win->title_utf8 = title_utf16 ? wire_string(title_utf16) : "";
+    if (win->toplevel) xdg_toplevel_set_title(win->toplevel, win->title_utf8.c_str());
     if (win->display) wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_app_id(DcompWindow* win, const uint16_t* app_id_utf16) {
-    if (!win || !win->toplevel) return;
-    std::string id = app_id_utf16 ? wl_utf16_to_utf8(app_id_utf16) : "";
+    if (!win) return;
+    std::string id = app_id_utf16 ? wire_string(app_id_utf16) : "";
     if (id.empty()) id = "dev.composedcomp";
     win->app_id_utf8 = id;
-    xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
-    if (win->display) wl_display_flush(win->display);
+    if (win->toplevel) xdg_toplevel_set_app_id(win->toplevel, win->app_id_utf8.c_str());
+    wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_cursor(DcompWindow* win, int32_t cursor_id) {
-    if (!win) return;
+    if (!win || win->cursor_id == cursor_id) return;
     win->cursor_id = cursor_id;
-    wl_window_update_cursor(win);
+    update_cursor(win);
     if (win->display) wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_placement_mode(DcompWindow* win, int32_t mode) {
-    if (!win || !win->toplevel) return;
-    const bool was_minimized = win->minimized || win->pending_minimize_after_map;
-    switch (mode) {
-        case DCOMP_PLACEMENT_MINIMIZED:
-            // Wayland xdg_toplevel.set_minimized is an advisory request with no compositor ack state;
-            // never emit a synthetic DCOMP_EVENT_STATE_CHANGED(MINIMIZED) or gate rendering on it.
-            if (win->mapped) {
-                win->pending_minimize_after_map = false;
-                win->minimized = true;
-                xdg_toplevel_set_minimized(win->toplevel);
-            } else {
-                // Map the first buffer before minimizing so the compositor tracks and can reactivate the toplevel.
-                win->pending_minimize_after_map = true;
-            }
-            break;
-        case DCOMP_PLACEMENT_MAXIMIZED:
-            win->pending_minimize_after_map = false;
-            win->minimized = false;
-            win->requested_maximized = true;
-            win->requested_fullscreen = false;
-            if (win->fullscreen) xdg_toplevel_unset_fullscreen(win->toplevel);
-            xdg_toplevel_set_maximized(win->toplevel);
-            if (was_minimized && win->maximized && !win->fullscreen) {
-                DcompEvent ev{};
-                ev.type = DCOMP_EVENT_STATE_CHANGED;
-                ev.i0 = DCOMP_PLACEMENT_MAXIMIZED;
-                wl_emit_event(win, ev);
-            }
-            break;
-        case DCOMP_PLACEMENT_FULLSCREEN:
-            win->pending_minimize_after_map = false;
-            win->minimized = false;
-            win->requested_fullscreen = true;
-            xdg_toplevel_set_fullscreen(win->toplevel, nullptr);
-            if (was_minimized && win->fullscreen) {
-                DcompEvent ev{};
-                ev.type = DCOMP_EVENT_STATE_CHANGED;
-                ev.i0 = DCOMP_PLACEMENT_FULLSCREEN;
-                wl_emit_event(win, ev);
-            }
-            break;
-        case DCOMP_PLACEMENT_NORMAL:
-        default:
-            win->pending_minimize_after_map = false;
-            win->minimized = false;
-            win->requested_maximized = false;
-            win->requested_fullscreen = false;
-            if (win->fullscreen) xdg_toplevel_unset_fullscreen(win->toplevel);
-            if (win->maximized) xdg_toplevel_unset_maximized(win->toplevel);
-            if (was_minimized && !win->fullscreen && !win->maximized) {
-                DcompEvent ev{};
-                ev.type = DCOMP_EVENT_STATE_CHANGED;
-                ev.i0 = DCOMP_PLACEMENT_NORMAL;
-                wl_emit_event(win, ev);
-            }
-            break;
+    if (!win) return;
+    if (mode == DCOMP_PLACEMENT_MINIMIZED) {
+        // Advisory and never confirmed by the compositor, so no STATE_CHANGED is emitted for it.
+        if (win->mapped) {
+            win->minimized = true;
+            xdg_toplevel_set_minimized(win->toplevel);
+        } else {
+            // Compositors only track, and can only reactivate, a toplevel that has been mapped.
+            win->pending_minimize_after_map = true;
+        }
+    } else {
+        const bool was_minimized = win->minimized || win->pending_minimize_after_map;
+        win->pending_minimize_after_map = false;
+        win->minimized = false;
+        win->desired_mode = mode;
+        if (win->toplevel) request_desired_mode(win);
+        if (was_minimized && confirmed_mode(win) == mode) emit_state_changed(win, mode);
     }
-    if (win->display) wl_display_flush(win->display);
+    wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_always_on_top(DcompWindow* win, int32_t enabled) {
@@ -2004,23 +1737,24 @@ DCOMP_API void dcomp_window_set_min_max_size(
     uint32_t max_w_px,
     uint32_t max_h_px
 ) {
-    if (!win || !win->toplevel) return;
+    if (!win) return;
     win->min_width_px = min_w_px;
     win->min_height_px = min_h_px;
-    win->max_width_px = max_w_px;
-    win->max_height_px = max_h_px;
-    const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
-    xdg_toplevel_set_min_size(
-        win->toplevel,
-        static_cast<int32_t>(std::lround(min_w_px / s)),
-        static_cast<int32_t>(std::lround(min_h_px / s))
-    );
-    xdg_toplevel_set_max_size(
-        win->toplevel,
-        static_cast<int32_t>(std::lround(max_w_px / s)),
-        static_cast<int32_t>(std::lround(max_h_px / s))
-    );
-    if (win->display) wl_display_flush(win->display);
+    // max < min is a fatal protocol error
+    win->max_width_px = (max_w_px == 0) ? 0 : std::max(max_w_px, min_w_px);
+    win->max_height_px = (max_h_px == 0) ? 0 : std::max(max_h_px, min_h_px);
+    apply_size_limits(win);
+    const bool width_ok = clamp_px(win->width_px, win->min_width_px, win->max_width_px) == win->width_px;
+    const bool height_ok = clamp_px(win->height_px, win->min_height_px, win->max_height_px) == win->height_px;
+    if (is_normal_mode(win) && !(width_ok && height_ok)) {
+        const uint32_t initial_w = win->initial_px_w;
+        const uint32_t initial_h = win->initial_px_h;
+        dcomp_window_set_bounds_px(win, 0, 0, win->width_px, win->height_px);
+        // A dimension the limits left alone keeps its own origin (px request or dp) for the real scale.
+        if (width_ok) win->initial_px_w = initial_w;
+        if (height_ok) win->initial_px_h = initial_h;
+    }
+    wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled) {
@@ -2031,29 +1765,19 @@ DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled)
 
 DCOMP_API DcompResult dcomp_window_set_icon_bgra(
     DcompWindow* win,
-    const uint8_t* bgra_pixels,
-    uint32_t width,
-    uint32_t height
-) {
-    return dcomp_window_set_icon_bgra_sized(win, DCOMP_ICON_SIZE_BOTH, bgra_pixels, width, height);
-}
-
-DCOMP_API DcompResult dcomp_window_set_icon_bgra_sized(
-    DcompWindow* win,
-    int32_t size,
+    int32_t icon_size,
     const uint8_t* bgra_pixels,
     uint32_t width,
     uint32_t height
 ) {
     if (!win || !bgra_pixels || width == 0 || height == 0 ||
         width > kWlMaxIconDimension || height > kWlMaxIconDimension ||
-        size < DCOMP_ICON_SIZE_BOTH || size > DCOMP_ICON_SIZE_BIG) {
+        icon_size < DCOMP_ICON_SIZE_BOTH || icon_size > DCOMP_ICON_SIZE_BIG) {
         return DCOMP_ERR_INVALID_ARG;
     }
-    // A toplevel has one icon: the small one is the title bar's on Windows alone.
-    if (size == DCOMP_ICON_SIZE_SMALL) return DCOMP_OK;
+    if (icon_size == DCOMP_ICON_SIZE_SMALL) return DCOMP_OK; // a toplevel has one icon, the big one
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
-    if (win->icon_mgr && win->toplevel && win->shm) {
+    if (win->icon_mgr && win->shm) {
         if (win->current_icon) {
             xdg_toplevel_icon_v1_destroy(win->current_icon);
             win->current_icon = nullptr;
@@ -2085,8 +1809,8 @@ DCOMP_API DcompResult dcomp_window_set_icon_bgra_sized(
         win->current_icon = xdg_toplevel_icon_manager_v1_create_icon(win->icon_mgr);
         if (win->current_icon) {
             xdg_toplevel_icon_v1_add_buffer(win->current_icon, win->icon_buffer.buffer, 1);
-            xdg_toplevel_icon_manager_v1_set_icon(win->icon_mgr, win->toplevel, win->current_icon);
-            if (win->display) wl_display_flush(win->display);
+            if (win->toplevel) xdg_toplevel_icon_manager_v1_set_icon(win->icon_mgr, win->toplevel, win->current_icon);
+            wl_display_flush(win->display);
         }
     }
 #endif
@@ -2099,37 +1823,24 @@ DCOMP_API DcompResult dcomp_window_get_placement(DcompWindow* win, DcompWindowPl
     }
     out_placement->x = 0;
     out_placement->y = 0;
-    out_placement->width = static_cast<int32_t>(win->width_px);
-    out_placement->height = static_cast<int32_t>(win->height_px);
-    out_placement->mode = win->fullscreen
-        ? DCOMP_PLACEMENT_FULLSCREEN
-        : (win->maximized ? DCOMP_PLACEMENT_MAXIMIZED : (win->minimized ? DCOMP_PLACEMENT_MINIMIZED : DCOMP_PLACEMENT_NORMAL));
+    out_placement->width = static_cast<int32_t>(to_px(win, win->normal_logical_w));
+    out_placement->height = static_cast<int32_t>(to_px(win, win->normal_logical_h));
+    out_placement->mode = win->minimized ? static_cast<int32_t>(DCOMP_PLACEMENT_MINIMIZED)
+        : win->toplevel ? confirmed_mode(win)
+        : win->desired_mode;
     return DCOMP_OK;
 }
 
 DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWindowPlacement* placement) {
-    if (!win || !placement || placement->struct_size < sizeof(DcompWindowPlacement)) {
+    if (!win || !placement || placement->struct_size < sizeof(DcompWindowPlacement) ||
+        placement->width <= 0 || placement->height <= 0) {
         return DCOMP_ERR_INVALID_ARG;
     }
-    DcompResult res = DCOMP_OK;
-    if (placement->mode == DCOMP_PLACEMENT_NORMAL && placement->width > 0 && placement->height > 0) {
-        dcomp_window_set_placement_mode(win, DCOMP_PLACEMENT_NORMAL);
-        res = dcomp_window_set_bounds_px(
-            win, placement->x, placement->y,
-            static_cast<uint32_t>(placement->width),
-            static_cast<uint32_t>(placement->height)
-        );
-    } else {
-        if (!win->mapped && placement->width > 0 && placement->height > 0) {
-            res = dcomp_window_set_bounds_px(
-                win, placement->x, placement->y,
-                static_cast<uint32_t>(placement->width),
-                static_cast<uint32_t>(placement->height)
-            );
-        }
-        dcomp_window_set_placement_mode(win, placement->mode);
-    }
-    return res;
+    dcomp_window_set_bounds_px(
+        win, 0, 0, static_cast<uint32_t>(placement->width), static_cast<uint32_t>(placement->height)
+    );
+    dcomp_window_set_placement_mode(win, placement->mode);
+    return DCOMP_OK;
 }
 
 DCOMP_API DcompResult dcomp_window_set_bounds_px(
@@ -2143,41 +1854,19 @@ DCOMP_API DcompResult dcomp_window_set_bounds_px(
     (void)y;
     if (!win || width_px == 0 || height_px == 0) return DCOMP_ERR_INVALID_ARG;
 
-    // Respect xdg-shell contract: never override compositor-enforced maximized/fullscreen geometry
-    if (win->maximized || win->fullscreen) {
+    width_px = clamp_px(width_px, win->min_width_px, win->max_width_px);
+    height_px = clamp_px(height_px, win->min_height_px, win->max_height_px);
+    win->initial_px_w = win->scale_known ? 0 : width_px;
+    win->initial_px_h = win->scale_known ? 0 : height_px;
+    set_normal_size(win, to_logical(win, width_px), to_logical(win, height_px));
+    if (!win->resizable) apply_size_limits(win);
+    if (!is_normal_mode(win)) {
+        // The compositor dictates the current size; ours applies when it returns to normal.
+        win->normal_size_requested = true;
         return DCOMP_OK;
     }
-
-    uint32_t w = width_px;
-    uint32_t h = height_px;
-    if (win->min_width_px > 0 && w < win->min_width_px) w = win->min_width_px;
-    if (win->min_height_px > 0 && h < win->min_height_px) h = win->min_height_px;
-    if (win->max_width_px > 0 && w > win->max_width_px) w = win->max_width_px;
-    if (win->max_height_px > 0 && h > win->max_height_px) h = win->max_height_px;
-
-    win->width_px = w;
-    win->height_px = h;
-    win->logical_width = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(w / win->dpi_scale)));
-    win->logical_height = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(h / win->dpi_scale)));
-    win->saved_normal_logical_w = win->logical_width;
-    win->saved_normal_logical_h = win->logical_height;
-    win->last_notified_width_px = win->width_px;
-    win->last_notified_height_px = win->height_px;
-    win->last_notified_dpi_scale = win->dpi_scale;
-
-    if (win->xdg_surf) {
-        xdg_surface_set_window_geometry(
-            win->xdg_surf, 0, 0,
-            static_cast<int32_t>(win->logical_width),
-            static_cast<int32_t>(win->logical_height)
-        );
-    }
-
-    if (win->on_sync_resize) {
-        win->on_sync_resize(win->user_data, win->width_px, win->height_px, win->dpi_scale);
-    } else {
-        dcomp_window_resize_swapchain(win, win->width_px, win->height_px);
-    }
+    apply_window_geometry(win);
+    if (update_metrics(win)) emit_resized(win);
     return DCOMP_OK;
 }
 
@@ -2197,6 +1886,51 @@ DCOMP_API DcompResult dcomp_window_get_client_rect_screen(
     return DCOMP_OK;
 }
 
+static bool selection_has_text(const DcompWindow* win) {
+    const auto it = win->offer_mimes.find(win->selection_offer);
+    return it != win->offer_mimes.end() && !it->second.empty();
+}
+
+// Transfers the current selection; blocks for at most one second if its owner is unresponsive.
+static bool fetch_selection(DcompWindow* win) {
+    int fds[2]{-1, -1};
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+    wl_data_offer_receive(win->selection_offer, win->offer_mimes[win->selection_offer].c_str(), fds[1]);
+    close(fds[1]);
+    wl_display_flush(win->display);
+
+    std::string utf8;
+    char buf[8192];
+    bool complete = false;
+    const uint64_t deadline = wl_now_ms() + 1000ull;
+    while (true) {
+        const ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n > 0) {
+            utf8.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            complete = true;
+            break;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            break;
+        }
+        const uint64_t now = wl_now_ms();
+        if (now >= deadline) break;
+        pollfd pfd{fds[0], POLLIN, 0};
+        poll(&pfd, 1, static_cast<int>(deadline - now));
+    }
+    close(fds[0]);
+    if (!complete) return false;
+    win->selection_utf16 = wl_utf8_to_utf16(utf8);
+    win->selection_fetched = true;
+    return true;
+}
+
+DCOMP_API int32_t dcomp_clipboard_has_text(DcompWindow* win) {
+    if (!win) return 0;
+    if (owns_selection(win)) return win->owned_clipboard_utf8->empty() ? 0 : 1;
+    return selection_has_text(win) ? 1 : 0;
+}
+
 DCOMP_API DcompResult dcomp_clipboard_get_text(
     DcompWindow* win,
     uint16_t* out_utf16,
@@ -2204,69 +1938,18 @@ DCOMP_API DcompResult dcomp_clipboard_get_text(
     uint32_t* out_len_chars
 ) {
     if (!win) return DCOMP_ERR_INVALID_ARG;
+    if (out_len_chars) *out_len_chars = 0;
 
-    std::vector<uint16_t> u16;
-    if (win->owned_selection_source) {
-        // Fast path: we currently own the Wayland clipboard selection (avoids self-pipe deadlock)
-        u16 = wl_utf8_to_utf16(win->owned_clipboard_utf8);
-    } else if (win->current_selection_offer && !win->offer_preferred_mime.empty() && win->display) {
-        // Reuse cached transfer from the immediately preceding length-probe call for the same offer
-        if (win->cached_clip_valid && win->cached_clip_offer == win->current_selection_offer &&
-            out_utf16 != nullptr && cap_chars > 0) {
-            u16 = win->cached_clip_utf16;
-        } else {
-            int fds[2]{-1, -1};
-            if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return DCOMP_ERR_WIN32;
-            wl_data_offer_receive(win->current_selection_offer, win->offer_preferred_mime.c_str(), fds[1]);
-            close(fds[1]);
-            wl_display_flush(win->display);
-
-            std::string utf8;
-            struct pollfd pfd{};
-            pfd.fd = fds[0];
-            pfd.events = POLLIN;
-            char buf[8192];
-            bool saw_eof = false;
-            const uint64_t deadline = wl_now_ms() + 1000ull;
-            while (true) {
-                const uint64_t now = wl_now_ms();
-                if (now >= deadline) break;
-                const int rem = static_cast<int>(deadline - now);
-                int r = poll(&pfd, 1, std::max(1, rem));
-                if (r < 0 && errno == EINTR) continue;
-                if (r <= 0) break;
-                if (pfd.revents & POLLIN) {
-                    ssize_t n = read(fds[0], buf, sizeof(buf));
-                    if (n > 0) {
-                        utf8.append(buf, static_cast<size_t>(n));
-                    } else if (n == 0) {
-                        saw_eof = true;
-                        break;
-                    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                        break;
-                    }
-                } else if (pfd.revents & POLLHUP) {
-                    saw_eof = true;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            close(fds[0]);
-            if (!saw_eof) {
-                // Do not return silently truncated text on timeout
-                if (out_len_chars) *out_len_chars = 0;
-                return DCOMP_ERR_WIN32;
-            }
-            u16 = wl_utf8_to_utf16(utf8);
-            win->cached_clip_offer = win->current_selection_offer;
-            win->cached_clip_utf16 = u16;
-            win->cached_clip_valid = true;
-        }
+    std::vector<uint16_t> own;
+    const bool is_own = owns_selection(win);
+    if (is_own) {
+        // Reading our own selection through the pipe would deadlock: we are also the writer.
+        own = wl_utf8_to_utf16(*win->owned_clipboard_utf8);
     } else {
-        if (out_len_chars) *out_len_chars = 0;
-        return DCOMP_ERR_NOT_FOUND;
+        if (!selection_has_text(win)) return DCOMP_ERR_NOT_FOUND;
+        if (!win->selection_fetched && !fetch_selection(win)) return DCOMP_ERR_WIN32;
     }
+    const std::vector<uint16_t>& u16 = is_own ? own : win->selection_utf16;
 
     const uint32_t len = static_cast<uint32_t>(u16.size());
     if (out_len_chars) *out_len_chars = len;
@@ -2283,59 +1966,29 @@ DCOMP_API DcompResult dcomp_clipboard_set_text(
     uint32_t len_chars
 ) {
     if (!win) return DCOMP_ERR_INVALID_ARG;
-    win->cached_clip_valid = false;
-    win->cached_clip_offer = nullptr;
-    win->cached_clip_utf16.clear();
-    win->owned_clipboard_utf8 = (text_utf16 && len_chars > 0)
-        ? wl_utf16_to_utf8(text_utf16, static_cast<int32_t>(len_chars))
-        : "";
+    // Compositors may silently ignore a selection without a valid input serial. Claiming ownership anyway
+    // would make get_text return our text forever, whatever other clients copy.
+    if (!win->data_device || win->last_input_serial == 0) return DCOMP_ERR_WIN32;
 
-    if (win->data_device_manager && win->data_device) {
-        if (win->owned_selection_source) {
-            wl_data_source_destroy(win->owned_selection_source);
-            win->owned_selection_source = nullptr;
-        }
-        wl_data_source* src = wl_data_device_manager_create_data_source(win->data_device_manager);
-        if (src) {
-            wl_data_source_add_listener(src, &kDataSourceListener, win);
-            wl_data_source_offer(src, "text/plain;charset=utf-8");
-            wl_data_source_offer(src, "UTF8_STRING");
-            wl_data_source_offer(src, "text/plain");
-            wl_data_device_set_selection(win->data_device, src, win->last_input_serial);
-            win->owned_selection_source = src;
-            if (win->display) wl_display_flush(win->display);
-        }
+    win->owned_clipboard_utf8 = std::make_shared<const std::string>(
+        text_utf16 ? wl_utf16_to_utf8(text_utf16, static_cast<int32_t>(len_chars)) : std::string()
+    );
+    wl_data_source* src = wl_data_device_manager_create_data_source(win->data_device_manager);
+    wl_data_source_add_listener(src, &kDataSourceListener, win);
+    wl_data_source_offer(src, "text/plain;charset=utf-8");
+    wl_data_source_offer(src, "UTF8_STRING");
+    wl_data_source_offer(src, "text/plain");
+    if (win->owned_mime.empty()) {
+        win->owned_mime =
+            "application/x-compose-dcomp." + std::to_string(getpid()) + "." + std::to_string(wl_now_ms());
     }
+    wl_data_source_offer(src, win->owned_mime.c_str());
+    wl_data_device_set_selection(win->data_device, src, win->last_input_serial);
+    win->selection_is_own = true;
+    if (win->owned_selection_source) wl_data_source_destroy(win->owned_selection_source);
+    win->owned_selection_source = src;
+    wl_display_flush(win->display);
     return DCOMP_OK;
-}
-
-static bool is_allowed_uri_scheme_utf8(const std::string& uri) {
-    auto starts_ci = [&](const char* prefix) {
-        const size_t n = std::strlen(prefix);
-        if (uri.size() < n) return false;
-        for (size_t i = 0; i < n; ++i) {
-            char a = uri[i];
-            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-            if (a != prefix[i]) return false;
-        }
-        return true;
-    };
-    return starts_ci("http://") || starts_ci("https://") || starts_ci("mailto:");
-}
-
-DCOMP_API DcompResult dcomp_open_uri(const uint16_t* uri_utf16) {
-    if (!uri_utf16) return DCOMP_ERR_INVALID_ARG;
-    std::string uri = wl_utf16_to_utf8(uri_utf16);
-    if (uri.empty() || !is_allowed_uri_scheme_utf8(uri)) return DCOMP_ERR_INVALID_ARG;
-
-    // Defense-in-depth native fallback using posix_spawn (Kotlin host prefers ProcessBuilder on Linux)
-    char prog[] = "xdg-open";
-    std::vector<char> arg_buf(uri.begin(), uri.end());
-    arg_buf.push_back('\0');
-    char* argv[] = { prog, arg_buf.data(), nullptr };
-    pid_t pid = 0;
-    const int rc = posix_spawnp(&pid, prog, nullptr, nullptr, argv, environ);
-    return (rc == 0) ? DCOMP_OK : DCOMP_ERR_WIN32;
 }
 
 DCOMP_API uint64_t dcomp_window_get_hwnd(DcompWindow* win) {
@@ -2343,16 +1996,12 @@ DCOMP_API uint64_t dcomp_window_get_hwnd(DcompWindow* win) {
     return ptr_to_u64(win->surface);
 }
 
-DCOMP_API uint32_t dcomp_get_wheel_scroll_lines(void) {
-    return 3u;
-}
-
 static void activation_token_done(void* data, xdg_activation_token_v1* token, const char* token_str) {
     auto* win = static_cast<DcompWindow*>(data);
     if (win) {
         auto& vec = win->pending_activation_tokens;
         vec.erase(std::remove(vec.begin(), vec.end(), token), vec.end());
-        if (!win->closing && win->visible && win->activation_mgr && win->surface && token_str && *token_str) {
+        if (win->activation_mgr && win->surface && token_str && *token_str) {
             if (win->mapped) {
                 xdg_activation_v1_activate(win->activation_mgr, token_str, win->surface);
                 if (win->display) wl_display_flush(win->display);
@@ -2371,12 +2020,14 @@ static const xdg_activation_token_v1_listener kActivationTokenListener = {
 };
 
 DCOMP_API int32_t dcomp_window_bring_to_front(DcompWindow* win, const uint16_t* activation_token_utf16) {
-    if (!win || !win->surface || !win->display || !win->activation_mgr) return 0;
+    if (!win) return 0;
+    win->pending_minimize_after_map = false;
+    if (!win->activation_mgr) return 0;
 
     // 1. Explicit activation token forwarded from a second instance or launcher.
     //    If the surface is not yet mapped (e.g. awaiting async remap configure), queue it until first map.
     if (activation_token_utf16) {
-        std::string token = wl_utf16_to_utf8(activation_token_utf16);
+        std::string token = wire_string(activation_token_utf16);
         if (!token.empty()) {
             if (win->mapped) {
                 win->pending_activation_token.clear();
@@ -2423,73 +2074,43 @@ DCOMP_API int32_t dcomp_window_get_decoration_mode(DcompWindow* win) {
 }
 
 DCOMP_API int32_t dcomp_window_is_configured(DcompWindow* win) {
-    return (win && win->configured && !win->awaiting_remap_configure) ? 1 : 0;
-}
-
-static uint32_t consume_active_gesture_serial(DcompWindow* win, bool& out_was_touch) {
-    out_was_touch = false;
-    if (!win || win->active_gesture_serial == 0) return 0;
-    uint32_t serial = 0;
-    if (win->active_gesture_is_touch) {
-        auto it = win->active_touch_serials.find(win->active_gesture_id);
-        if (it != win->active_touch_serials.end() && it->second == win->active_gesture_serial) {
-            serial = it->second;
-            win->active_touch_serials.erase(it);
-            out_was_touch = true;
-        }
-    } else {
-        const uint32_t btn = static_cast<uint32_t>(win->active_gesture_id);
-        auto it = win->active_pointer_button_serials.find(btn);
-        if (it != win->active_pointer_button_serials.end() && it->second == win->active_gesture_serial) {
-            serial = it->second;
-            win->active_pointer_button_serials.erase(it);
-        }
-    }
-    win->active_gesture_serial = 0;
-    return serial;
-}
-
-static uint32_t linux_button_of(int32_t dcomp_button) {
-    switch (dcomp_button) {
-        case DCOMP_MOUSE_BUTTON_PRIMARY:   return BTN_LEFT;
-        case DCOMP_MOUSE_BUTTON_SECONDARY: return BTN_RIGHT;
-        case DCOMP_MOUSE_BUTTON_TERTIARY:  return BTN_MIDDLE;
-        case DCOMP_MOUSE_BUTTON_BACK:      return BTN_SIDE;
-        case DCOMP_MOUSE_BUTTON_FORWARD:   return BTN_EXTRA;
-        default: return 0;
-    }
+    return (win && win->configured) ? 1 : 0;
 }
 
 DCOMP_API void dcomp_window_set_active_gesture(DcompWindow* win, int32_t is_touch, int32_t id) {
     if (!win) return;
+    uint32_t serial = 0;
     if (is_touch) {
-        auto it = win->active_touch_serials.find(id);
-        if (it == win->active_touch_serials.end()) return;
-        win->active_gesture_serial = it->second;
-        win->active_gesture_is_touch = true;
-        win->active_gesture_id = id;
-    } else {
-        const uint32_t button = linux_button_of(id);
-        auto it = win->active_pointer_button_serials.find(button);
-        if (it == win->active_pointer_button_serials.end()) return;
-        win->active_gesture_serial = it->second;
-        win->active_gesture_is_touch = false;
-        win->active_gesture_id = static_cast<int32_t>(button);
+        const auto it = win->active_touches.find(id);
+        if (it != win->active_touches.end()) serial = it->second.serial;
+    } else if (id >= 0 && id <= DCOMP_MOUSE_BUTTON_FORWARD) {
+        serial = win->button_serials[id];
     }
+    if (serial == 0) return; // released while the host handled the press
+    win->press_serial = serial;
+    win->press_is_touch = is_touch != 0;
+    win->press_id = id;
+}
+
+// The compositor takes over the pointer from here on, so the release will not be delivered to us.
+static uint32_t take_press_serial(DcompWindow* win) {
+    if (!win->toplevel) return 0; // hidden; a press sent before the unmap can still arrive
+    const uint32_t serial = win->press_serial;
+    win->press_serial = 0;
+    if (serial != 0 && !win->press_is_touch) release_all_buttons(win);
+    return serial;
 }
 
 DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {
-    if (!win || !win->toplevel || !win->seat || !win->display || win->fullscreen) return;
-    bool was_touch = false;
-    const uint32_t serial = consume_active_gesture_serial(win, was_touch);
+    if (!win || win->fullscreen) return;
+    const uint32_t serial = take_press_serial(win);
     if (serial == 0) return;
-    if (!was_touch) win->active_mouse_buttons = 0;
     xdg_toplevel_move(win->toplevel, win->seat, serial);
     wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_begin_resize(DcompWindow* win, int32_t edge) {
-    if (!win || !win->toplevel || !win->seat || !win->display || win->fullscreen || !win->resizable) return;
+    if (!win || win->fullscreen || !win->resizable) return;
     switch (edge) {
         case DCOMP_RESIZE_EDGE_TOP:
         case DCOMP_RESIZE_EDGE_BOTTOM:
@@ -2503,23 +2124,18 @@ DCOMP_API void dcomp_window_begin_resize(DcompWindow* win, int32_t edge) {
         default:
             return;
     }
-    bool was_touch = false;
-    const uint32_t serial = consume_active_gesture_serial(win, was_touch);
+    const uint32_t serial = take_press_serial(win);
     if (serial == 0) return;
-    if (!was_touch) win->active_mouse_buttons = 0;
     xdg_toplevel_resize(win->toplevel, win->seat, serial, static_cast<uint32_t>(edge));
     wl_display_flush(win->display);
 }
 
 DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px) {
-    if (!win || !win->toplevel || !win->seat || !win->display) return;
-    bool was_touch = false;
-    const uint32_t serial = consume_active_gesture_serial(win, was_touch);
+    if (!win) return;
+    const uint32_t serial = take_press_serial(win);
     if (serial == 0) return;
-    const float s = (win->dpi_scale > 0.0f) ? win->dpi_scale : 1.0f;
-    const int32_t lx = static_cast<int32_t>(std::lround(x_px / s));
-    const int32_t ly = static_cast<int32_t>(std::lround(y_px / s));
-    if (!was_touch) win->active_mouse_buttons = 0;
+    const int32_t lx = static_cast<int32_t>(std::lround(x_px / win->dpi_scale));
+    const int32_t ly = static_cast<int32_t>(std::lround(y_px / win->dpi_scale));
     xdg_toplevel_show_window_menu(win->toplevel, win->seat, serial, lx, ly);
     wl_display_flush(win->display);
 }
@@ -2532,12 +2148,12 @@ DCOMP_API void dcomp_window_set_ime_callback(DcompWindow* win, DcompImeCallback 
 
 DCOMP_API void dcomp_window_set_ime_state(DcompWindow* win, const DcompImeState* state) {
     if (!win || !state || state->struct_size < sizeof(DcompImeState)) return;
-    const WlImeProtocolOps ops = wl_ime_make_ops(win);
-    win->ime.on_set_state(ops, *state, win->dpi_scale);
+    WlTextInputSink sink(win);
+    win->ime.on_set_state(sink, *state, win->dpi_scale);
 }
 
 DCOMP_API void dcomp_window_reset_ime(DcompWindow* win, uint64_t session_id) {
     if (!win) return;
-    const WlImeProtocolOps ops = wl_ime_make_ops(win);
-    win->ime.on_reset(ops, session_id, win->dpi_scale);
+    WlTextInputSink sink(win);
+    win->ime.on_reset(sink, session_id, win->dpi_scale);
 }

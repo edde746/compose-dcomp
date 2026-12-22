@@ -1,0 +1,42 @@
+name: Stage and verify publications
+description: >
+  Bundles the four native libraries built by native.yml, stages the publications in a local Maven repository, checks
+  the archives, and runs consumer-check against them in a headless Wayland session.
+outputs:
+  natives:
+    description: Directory for -PprebuiltNativesDir.
+    value: ${{ steps.paths.outputs.natives }}
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      run: echo "natives=$RUNNER_TEMP/natives" >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        path: ${{ runner.temp }}/natives
+    - name: Stage the publications
+      shell: bash
+      run: ./gradlew publishToMavenLocal "-Dmaven.repo.local=$RUNNER_TEMP/m2" "-PprebuiltNativesDir=$RUNNER_TEMP/natives"
+    - name: Check archive contents
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP/m2/dev/edde746"
+        require() { unzip -Z1 "$1" | grep -Fx "$2" > /dev/null || { echo "::error::$1 lacks $2"; exit 1; }; }
+        for module in shims host; do
+          library="compose-dcomp-$module"
+          jars=("$library"/*/*.jar)
+          [[ ${#jars[@]} -eq 2 ]] || { echo "::error::expected a jar and a sources jar, got ${jars[*]}"; exit 1; }
+          for jar in "${jars[@]}"; do require "$jar" "META-INF/licenses/$library/LICENSE"; done
+          main=$(printf '%s\n' "${jars[@]}" | grep -v -- '-sources\.jar$')
+          require "$main" "META-INF/proguard/$library.pro"
+        done
+        for entry in windows-x64/dcomp_host.dll windows-arm64/dcomp_host.dll linux-x64/libdcomp_host.so linux-arm64/libdcomp_host.so; do
+          require "$main" "natives/$entry"
+        done
+    - name: Install a headless Wayland session
+      shell: bash
+      run: ./scripts/install_linux_deps.sh runtime
+    - name: Open a window from the staged publications
+      shell: bash
+      run: ./scripts/with_headless_sway.sh ./gradlew -p consumer-check run "-PdcompRepo=$RUNNER_TEMP/m2"

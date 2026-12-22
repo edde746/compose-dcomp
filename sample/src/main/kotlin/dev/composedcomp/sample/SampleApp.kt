@@ -24,7 +24,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +32,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -44,7 +42,6 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
-import androidx.compose.ui.layout.onLayoutRectChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,209 +52,30 @@ import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionWindowScope
 import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.NativeUnderlayPlane
-import dev.composedcomp.SyntheticUnderlaySurface
-import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.runDirectCompositionWindow
-import kotlinx.coroutines.delay
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
+import dev.composedcomp.testkit.SyntheticSurface
 import kotlin.math.roundToInt
 
-private data class SampleOptions(
-    val debugLayer: Boolean = false,
-    val preferWarp: Boolean = false,
-    val withUnderlay: Boolean = true,
-    val staticUi: Boolean = false,
-    val autoExitFrames: Int = 0,
-    val autoExitMs: Long = 0L,
-    val widthDp: Int = 1100,
-    val heightDp: Int = 720,
-)
-
-private fun parseOptions(args: Array<String>): SampleOptions {
-    var debugLayer = false
-    var preferWarp = false
-    var withUnderlay = true
-    var staticUi = false
-    var autoExitFrames = 0
-    var autoExitMs = 0L
-    var widthDp = 1100
-    var heightDp = 720
-
-    var i = 0
-    while (i < args.size) {
-        when (args[i]) {
-            "--debug-layer" -> debugLayer = true
-            "--prefer-warp" -> preferWarp = true
-            "--no-underlay" -> withUnderlay = false
-            "--with-underlay" -> withUnderlay = true
-            "--static-ui" -> staticUi = true
-            "--auto-exit-frames" -> autoExitFrames = args.getOrNull(++i)?.toIntOrNull() ?: 0
-            "--auto-exit-ms" -> autoExitMs = args.getOrNull(++i)?.toLongOrNull() ?: 0L
-            "--width" -> widthDp = args.getOrNull(++i)?.toIntOrNull() ?: 1100
-            "--height" -> heightDp = args.getOrNull(++i)?.toIntOrNull() ?: 720
-        }
-        i++
-    }
-    return SampleOptions(
-        debugLayer = debugLayer,
-        preferWarp = preferWarp,
-        withUnderlay = withUnderlay,
-        staticUi = staticUi,
-        autoExitFrames = autoExitFrames,
-        autoExitMs = autoExitMs,
-        widthDp = widthDp,
-        heightDp = heightDp,
-    )
-}
-
-@OptIn(UnsafeNativeHandleApi::class)
-fun main(args: Array<String>) {
-    val opts = parseOptions(args)
-    val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
-    val state = DirectCompositionWindowState(
-        initialTitle = if (isLinux) {
-            "compose-dcomp • Zero-AWT Wayland + EGL Sample"
-        } else {
-            "compose-dcomp • Zero-AWT Win32 + DirectComposition Sample"
-        },
-        initialDarkTitleBar = true,
-    )
-    val underlayPresents = AtomicLong(0L)
-
-    val result = runDirectCompositionWindow(
-        state = state,
-        config = DirectCompositionConfig(
-            title = state.title,
-            widthDp = opts.widthDp,
-            heightDp = opts.heightDp,
-            darkTitleBar = true,
-            enableDebugLayer = opts.debugLayer,
-            preferWarp = opts.preferWarp,
-            vsync = true,
-        ),
-        recordFrameTimestamps = true,
-        onFramePresented = { telemetry ->
-            if (opts.autoExitFrames > 0 && telemetry.composePresentCount >= opts.autoExitFrames.toLong()) {
-                state.close()
-            }
-        },
-        onCloseRequest = { state.close() },
+fun main() {
+    runDirectCompositionWindow(
+        state = DirectCompositionWindowState(initialTitle = "compose-dcomp sample"),
+        config = DirectCompositionConfig(widthDp = 1100, heightDp = 720),
     ) {
-        SampleRoot(opts, underlayPresents)
+        SampleContent()
     }
-
-    println(
-        "RESULT_SUMMARY " +
-            "composePresents=${result.composePresentCount} " +
-            "underlayPresents=${underlayPresents.get()} " +
-            "syncResizes=${result.syncResizeCount} " +
-            "debugErrors=${result.debugErrorCount} " +
-            "liveObjects=${result.liveObjectCount} " +
-            "debugLayerActive=${result.debugLayerActive} " +
-            "dxgiDebug=${result.dxgiDebugAvailable} " +
-            "isWarp=${result.isWarpAdapter} " +
-            "adapter=\"${result.adapterName}\""
-    )
 }
 
-@OptIn(UnsafeNativeHandleApi::class)
+/** The sample UI. The verification harness renders it too. */
 @Composable
-private fun DirectCompositionWindowScope.SampleRoot(
-    opts: SampleOptions,
-    underlayPresentsCounter: AtomicLong,
-) {
-    var animateUi by remember { mutableStateOf(!opts.staticUi) }
+fun DirectCompositionWindowScope.SampleContent() {
+    var animateUi by remember { mutableStateOf(true) }
     var clicks by remember { mutableIntStateOf(0) }
     var lastKeyLabel by remember { mutableStateOf("None") }
-    var rectCallbacks by remember { mutableIntStateOf(0) }
-    val textFieldState = rememberTextFieldState("Type here — zero AWT!")
+    val textFieldState = rememberTextFieldState("Type here")
+    val underlay = rememberVideoUnderlay()
 
-    if (opts.autoExitMs > 0L) {
-        LaunchedEffect(Unit) {
-            delay(opts.autoExitMs)
-            windowState.close()
-        }
-    }
-
-    // Native GPU resources allocated & disposed strictly inside DisposableEffect (zero leak on aborted composition;
-    // AtomicReference ensures thread-safe reads from the 60fps background underlay producer thread).
-    var underlayPlane by remember { mutableStateOf<CompositionPlane?>(null) }
-    val synthRef = remember { AtomicReference<SyntheticUnderlaySurface?>(null) }
-    val lastUnderlayBounds = remember { AtomicReference<Rect?>(null) }
-
-    DisposableEffect(opts.withUnderlay) {
-        val running = AtomicBoolean(true)
-        var producerThread: Thread? = null
-        var recreatedHandle: AutoCloseable? = null
-        var plane: CompositionPlane? = null
-
-        if (opts.withUnderlay) {
-            val createdPlane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
-            plane = createdPlane
-            underlayPlane = createdPlane
-
-            val initialBounds = lastUnderlayBounds.get()
-            val initW = initialBounds?.width?.roundToInt()?.coerceAtLeast(1) ?: 640
-            val initH = initialBounds?.height?.roundToInt()?.coerceAtLeast(1) ?: 360
-            val synth = createSyntheticUnderlay(initW, initH)
-            synthRef.set(synth)
-            createdPlane.attachDxgiSwapChain(synth.swapChainHandle)
-            synth.renderFrame(0f)
-            underlayPresentsCounter.set(synth.presentCount)
-
-            recreatedHandle = addGraphicsLifecycleListener(
-                onBeforeRelease = {
-                    createdPlane.attachDxgiSwapChain(0L)
-                    synthRef.getAndSet(null)?.close()
-                },
-                onAfterRecreate = {
-                    val b = lastUnderlayBounds.get()
-                    val rw = b?.width?.roundToInt()?.coerceAtLeast(1) ?: 640
-                    val rh = b?.height?.roundToInt()?.coerceAtLeast(1) ?: 360
-                    val fresh = createSyntheticUnderlay(rw, rh)
-                    synthRef.set(fresh)
-                    createdPlane.attachDxgiSwapChain(fresh.swapChainHandle)
-                    fresh.renderFrame(0f)
-                },
-            )
-
-            producerThread = Thread({
-                val startNs = System.nanoTime()
-                while (running.get()) {
-                    val current = synthRef.get()
-                    if (current != null) {
-                        val t = (System.nanoTime() - startNs) / 1_000_000_000f
-                        if (current.renderFrame(t)) {
-                            underlayPresentsCounter.set(current.presentCount)
-                        }
-                    }
-                    try {
-                        Thread.sleep(16L)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
-                }
-            }, "synth-underlay-60fps").apply {
-                isDaemon = true
-                start()
-            }
-        }
-
-        onDispose {
-            running.set(false)
-            producerThread?.interrupt()
-            producerThread?.join(1000L)
-            recreatedHandle?.close()
-            synthRef.getAndSet(null)?.close()
-            underlayPlane = null
-            plane?.close()
-        }
-    }
-
-    // Animated pulse (disabled when staticUi=true so idle frame rate drops to 0 Compose presents/sec!)
+    // Static UI costs nothing: with the animation paused the underlay keeps playing and Compose draws no frames.
     val pulse = if (animateUi) {
         val transition = rememberInfiniteTransition(label = "pulse")
         transition.animateFloat(
@@ -308,26 +126,22 @@ private fun DirectCompositionWindowScope.SampleRoot(
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(12.dp))
                     .border(1.5.dp, Color(0x804FC3F7), RoundedCornerShape(12.dp))
-                    .onLayoutRectChanged(debounceMillis = 16L) {
-                        rectCallbacks++
-                    }
             ) {
-                val activePlane = underlayPlane
-                if (activePlane != null) {
+                if (underlay != null) {
                     NativeUnderlayPlane(
-                        plane = activePlane,
+                        plane = underlay.plane,
                         modifier = Modifier.fillMaxSize(),
-                        punchTransparentHole = true,
+                        // Render at the slot's pixel size, so the content is never scaled.
                         onBoundsPxChanged = { rect ->
-                            lastUnderlayBounds.set(rect)
-                            val w = rect.width.roundToInt().coerceAtLeast(1)
-                            val h = rect.height.roundToInt().coerceAtLeast(1)
-                            synthRef.get()?.resize(w, h)
+                            underlay.surface.resize(
+                                rect.width.roundToInt().coerceAtLeast(1),
+                                rect.height.roundToInt().coerceAtLeast(1),
+                            )
                         },
                     )
                 }
 
-                // Translucent OSD header composited in hardware over the live 60fps underlay
+                // Translucent OSD composited over the live underlay
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -339,7 +153,7 @@ private fun DirectCompositionWindowScope.SampleRoot(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         BasicText(
-                            text = "DirectComposition 2-Plane Hardware Compositing",
+                            text = "Compose over a separate hardware plane",
                             style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
                         )
                         BasicText(
@@ -363,7 +177,7 @@ private fun DirectCompositionWindowScope.SampleRoot(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BasicText(
-                        text = if (animateUi) "Compose: Animated (pulse=${(pulse * 100).roundToInt()}%)" else "Compose: STATIC (0 redraws while underlay runs 60fps)",
+                        text = if (animateUi) "Compose: Animated (pulse=${(pulse * 100).roundToInt()}%)" else "Compose: static (no redraws)",
                         style = TextStyle(color = Color(0xFFE0F7FA), fontSize = 12.sp),
                     )
                     OsdButton(
@@ -386,7 +200,7 @@ private fun DirectCompositionWindowScope.SampleRoot(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 BasicText(
-                    text = "Zero-AWT Compose Controls",
+                    text = "Compose controls",
                     style = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold),
                 )
 
@@ -414,11 +228,10 @@ private fun DirectCompositionWindowScope.SampleRoot(
                 }
 
                 BasicText(
-                    text = "Last Key: $lastKeyLabel • RectCallbacks: $rectCallbacks • Resizes: ${windowState.syncResizeCount}",
+                    text = "Last key: $lastKeyLabel",
                     style = TextStyle(color = Color(0xFFB0BEC5), fontSize = 12.sp),
                 )
 
-                // BasicTextField verifying cursor (IBEAM), typing (WM_CHAR), and Win32 clipboard
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -436,7 +249,7 @@ private fun DirectCompositionWindowScope.SampleRoot(
                 }
 
                 BasicText(
-                    text = "Scrollable List (Mouse Wheel + Zero-AWT ScrollConfig)",
+                    text = "Scrollable list",
                     style = TextStyle(color = Color(0xFF90A4AE), fontSize = 12.sp, fontWeight = FontWeight.Medium),
                 )
 
@@ -458,15 +271,10 @@ private fun DirectCompositionWindowScope.SampleRoot(
                                 .pointerHoverIcon(PointerIcon.Hand)
                                 .clickable { clicks++ }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             BasicText(
-                                text = "DirectComposition Row #$index",
+                                text = "Row #$index",
                                 style = TextStyle(color = Color(0xFFECEFF1), fontSize = 13.sp),
-                            )
-                            BasicText(
-                                text = "BGRA8 Premul",
-                                style = TextStyle(color = Color(0xFF80CBC4), fontSize = 11.sp),
                             )
                         }
                     }
@@ -474,6 +282,51 @@ private fun DirectCompositionWindowScope.SampleRoot(
             }
         }
     }
+}
+
+private class VideoUnderlay(val plane: CompositionPlane, val surface: SyntheticSurface)
+
+/**
+ * Creates a plane with a producer thread behind it, as a video player would. Native resources belong in a
+ * [DisposableEffect], never in `remember`: a composition that is abandoned would leak them.
+ */
+@Composable
+private fun DirectCompositionWindowScope.rememberVideoUnderlay(): VideoUnderlay? {
+    var underlay by remember { mutableStateOf<VideoUnderlay?>(null) }
+
+    DisposableEffect(Unit) {
+        val plane = createPlane(CompositionPlaneLayer.Underlay)
+        // Real renderers must do what SyntheticSurface does internally: release every GPU object in
+        // addGraphicsLifecycleListener(onBeforeRelease) and rebuild it in onAfterRecreate.
+        val surface = SyntheticSurface.create(this@rememberVideoUnderlay, plane, 640, 360)
+        surface.renderFrame(0f)
+        underlay = VideoUnderlay(plane, surface)
+
+        val producer = Thread({
+            val start = System.nanoTime()
+            try {
+                while (true) {
+                    surface.renderFrame((System.nanoTime() - start) / 1e9f)
+                    Thread.sleep(16L)
+                }
+            } catch (_: InterruptedException) {
+                // Disposed.
+            }
+        }, "sample-video").apply {
+            isDaemon = true
+            start()
+        }
+
+        onDispose {
+            producer.interrupt()
+            producer.join()
+            underlay = null
+            // Content first, then the plane that shows it.
+            surface.close()
+            plane.close()
+        }
+    }
+    return underlay
 }
 
 @Composable

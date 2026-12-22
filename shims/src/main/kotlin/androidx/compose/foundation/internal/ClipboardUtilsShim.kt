@@ -7,28 +7,23 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.text.AnnotatedString
 import dev.composedcomp.shims.Win32ClipText
 import dev.composedcomp.shims.Win32RuntimeHooks
+import dev.composedcomp.shims.plainTextOrNull
 
-private fun extractText(clipEntry: ClipEntry): String? = when (val native = clipEntry.nativeClipEntry) {
-    is Win32ClipText -> native.text
-    is CharSequence -> native.toString()
-    else -> null
-}
-
-public suspend fun ClipEntry.readText(): String? = extractText(this)
+public suspend fun ClipEntry.readText(): String? = plainTextOrNull()
 
 public suspend fun ClipEntry.readAnnotatedString(): AnnotatedString? =
-    extractText(this)?.let { AnnotatedString(it) }
+    plainTextOrNull()?.let { AnnotatedString(it) }
 
 public fun AnnotatedString?.toClipEntry(): ClipEntry? =
     this?.let { ClipEntry(Win32ClipText(it.text)) }
 
-public fun ClipEntry?.hasAnnotatedString(): Boolean = this != null && extractText(this) != null
+public fun ClipEntry?.hasAnnotatedString(): Boolean = hasText()
 
-public fun ClipEntry?.hasText(): Boolean = this != null && extractText(this) != null
+public fun ClipEntry?.hasText(): Boolean = this?.plainTextOrNull() != null
 
 public fun Clipboard.isReadSupported(): Boolean = true
 
 public fun Clipboard.isWriteSupported(): Boolean = true
 
 public fun Clipboard.nativeClipboardHasText(): Boolean =
-    !Win32RuntimeHooks.clipboardGetText?.invoke().isNullOrEmpty()
+    Win32RuntimeHooks.clipboardHasText?.invoke() == true

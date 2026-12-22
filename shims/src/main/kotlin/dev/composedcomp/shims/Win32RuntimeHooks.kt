@@ -1,34 +1,42 @@
 package dev.composedcomp.shims
 
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.platform.ClipEntry
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Runnable
+import kotlin.coroutines.CoroutineContext
 
 /**
- * Runtime hook table bridging zero-AWT Compose Desktop classpath shims to the active
- * DirectComposition Win32 host without introducing any AWT/Swing dependencies.
+ * Hook table connecting the zero-AWT Compose classpath shims to the active compose-dcomp window
+ * (Win32 or Wayland).
  */
 public object Win32RuntimeHooks {
+    /** The live UI thread dispatcher, or `null` while no window exists. */
     @Volatile
     public var uiDispatcher: CoroutineDispatcher? = null
+        internal set
 
     @Volatile
     public var isOnUiThread: (() -> Boolean)? = null
 
+    /** Clipboard hooks are called on the UI thread only. */
     @Volatile
     public var clipboardGetText: (() -> String?)? = null
 
     @Volatile
     public var clipboardSetText: ((String) -> Unit)? = null
 
+    /** Format query that never transfers clipboard data. */
     @Volatile
-    public var wheelScrollLinesProvider: (() -> Int)? = null
+    public var clipboardHasText: (() -> Boolean)? = null
 
-    /**
-     * Most recent `SPI_GETWHEELSCROLLLINES` value delivered on `DCOMP_EVENT_MOUSE_WHEEL`
-     * (`-1` represents Windows `WHEEL_PAGESCROLL`). Avoids a redundant Win32 SPI syscall per event.
-     */
+    /** Lines (vertical) or characters (horizontal) per wheel notch of the current scroll event; `-1` scrolls by page. */
     @Volatile
     public var lastWheelScrollLines: Int = 3
+
+    /** Whether the current scroll event carries physical-pixel deltas (touchpad) instead of wheel notches. */
+    @Volatile
+    public var lastWheelIsPrecise: Boolean = false
 
     public const val CURSOR_ARROW: Int = 0
     public const val CURSOR_IBEAM: Int = 1
@@ -43,29 +51,34 @@ public object Win32RuntimeHooks {
     public const val CURSOR_NO: Int = 10
     public const val CURSOR_NONE: Int = 11
 
-    /**
-     * Attaches the live UI thread [CoroutineDispatcher] and flushes any work dispatched onto
-     * `Dispatchers.Main` before the window was created onto it in FIFO order.
-     */
+    /** Publishes the live UI [dispatcher] after moving all queued `Dispatchers.Main` work onto it in FIFO order. */
     public fun attachUiDispatcher(dispatcher: CoroutineDispatcher) {
         PreWindowMainQueue.attach(dispatcher)
     }
 
-    /**
-     * Detaches the active UI thread dispatcher (restoring [previous], or `null` so any subsequent
-     * pre-window work queues cleanly for a future window).
-     */
-    public fun detachUiDispatcher(previous: CoroutineDispatcher? = null) {
-        PreWindowMainQueue.detach(previous)
+    /** Withdraws the UI dispatcher; later `Dispatchers.Main` work waits for the next window. */
+    public fun detachUiDispatcher() {
+        PreWindowMainQueue.detach()
     }
+
+    /**
+     * Hands a task left in a closed window's dispatcher back to `Dispatchers.Main`, ahead of work queued since the
+     * detach. Tasks must be offered in their original order.
+     *
+     * Returns `false`, without queueing it, when the task was not dispatched through `Dispatchers.Main`.
+     */
+    public fun requeueMain(context: CoroutineContext, block: Runnable): Boolean =
+        PreWindowMainQueue.requeue(context, block)
 }
 
-/**
- * Zero-AWT [PointerIcon] token mapped directly to Win32 IDC_* system cursors.
- */
+/** Zero-AWT [PointerIcon] token naming a system cursor (`CURSOR_*`). */
 public data class Win32PointerIcon(public val cursorId: Int) : PointerIcon
 
-/**
- * Zero-AWT plain-text payload stored inside [androidx.compose.ui.platform.ClipEntry].
- */
+/** Zero-AWT plain-text payload stored inside [ClipEntry]. */
 public data class Win32ClipText(public val text: String)
+
+internal fun ClipEntry.plainTextOrNull(): String? = when (val native = nativeClipEntry) {
+    is Win32ClipText -> native.text
+    is CharSequence -> native.toString()
+    else -> null
+}

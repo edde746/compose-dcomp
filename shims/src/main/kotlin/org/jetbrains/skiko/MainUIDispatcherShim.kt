@@ -10,4 +10,4 @@ import kotlinx.coroutines.Dispatchers
  * Zero-AWT replacement for `org.jetbrains.skiko.MainUIDispatcher`.
  */
 public val MainUIDispatcher: CoroutineDispatcher
-    get() = Win32RuntimeHooks.uiDispatcher ?: Dispatchers.Unconfined
+    get() = Win32RuntimeHooks.uiDispatcher ?: Dispatchers.Main

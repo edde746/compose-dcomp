@@ -1,0 +1,21 @@
+name: Set up JDK 25 and Gradle
+description: Installs JDK 25, makes it the only Gradle toolchain, and restores the Gradle cache.
+inputs:
+  cache-read-only:
+    description: Restore the Gradle cache without writing to it.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      with:
+        # Temurin has no Windows arm64 builds.
+        distribution: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'microsoft' || 'temurin' }}
+        java-version: 25
+    - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      with:
+        cache-read-only: ${{ inputs.cache-read-only }}
+    - shell: bash
+      run: |
+        mkdir -p ~/.gradle
+        printf '%s\n' org.gradle.java.installations.fromEnv=JAVA_HOME org.gradle.java.installations.auto-download=false >> ~/.gradle/gradle.properties

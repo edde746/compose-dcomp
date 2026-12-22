@@ -1,11 +1,36 @@
 @file:JvmName("PlatformClipboard_desktopKt")
-@file:Suppress("DEPRECATION")
+@file:Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 
 package androidx.compose.ui.platform
 
 import androidx.compose.ui.text.AnnotatedString
 import dev.composedcomp.shims.Win32ClipText
 import dev.composedcomp.shims.Win32RuntimeHooks
+import dev.composedcomp.shims.plainTextOrNull
+import kotlinx.coroutines.withContext
+
+private fun readClipEntry(): ClipEntry? =
+    Win32RuntimeHooks.clipboardGetText?.invoke()?.let { ClipEntry(Win32ClipText(it)) }
+
+/** `null` clears the clipboard. */
+private fun writeClipEntry(clipEntry: ClipEntry?) {
+    val text = if (clipEntry == null) {
+        ""
+    } else {
+        requireNotNull(clipEntry.plainTextOrNull()) {
+            "Unsupported ClipEntry payload ${clipEntry.nativeClipEntry::class.java.name}: " +
+                "compose-dcomp clipboards hold plain text only. Use ClipEntry(\"text\")."
+        }
+    }
+    Win32RuntimeHooks.clipboardSetText?.invoke(text)
+}
+
+/** Runs [block] on the UI thread, or returns `null` when no window exists to own the clipboard. */
+private suspend fun <T : Any> onUiThread(block: () -> T?): T? {
+    if (Win32RuntimeHooks.isOnUiThread?.invoke() == true) return block()
+    val dispatcher = Win32RuntimeHooks.uiDispatcher ?: return null
+    return withContext(dispatcher) { block() }
+}
 
 internal class Win32ShimClipboardManager : ClipboardManager {
     override fun getText(): AnnotatedString? =
@@ -15,33 +40,20 @@ internal class Win32ShimClipboardManager : ClipboardManager {
         Win32RuntimeHooks.clipboardSetText?.invoke(annotatedString.text)
     }
 
-    override fun hasText(): Boolean =
-        !Win32RuntimeHooks.clipboardGetText?.invoke().isNullOrEmpty()
+    override fun hasText(): Boolean = Win32RuntimeHooks.clipboardHasText?.invoke() == true
 
-    override fun getClip(): ClipEntry? =
-        Win32RuntimeHooks.clipboardGetText?.invoke()?.let { ClipEntry(Win32ClipText(it)) }
+    override fun getClip(): ClipEntry? = readClipEntry()
 
     override fun setClip(clipEntry: ClipEntry?) {
-        val text = when (val native = clipEntry?.nativeClipEntry) {
-            is Win32ClipText -> native.text
-            is CharSequence -> native.toString()
-            else -> ""
-        }
-        Win32RuntimeHooks.clipboardSetText?.invoke(text)
+        writeClipEntry(clipEntry)
     }
 }
 
 internal class Win32ShimClipboard : Clipboard {
-    override suspend fun getClipEntry(): ClipEntry? =
-        Win32RuntimeHooks.clipboardGetText?.invoke()?.let { ClipEntry(Win32ClipText(it)) }
+    override suspend fun getClipEntry(): ClipEntry? = onUiThread(::readClipEntry)
 
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-        val text = when (val native = clipEntry?.nativeClipEntry) {
-            is Win32ClipText -> native.text
-            is CharSequence -> native.toString()
-            else -> ""
-        }
-        Win32RuntimeHooks.clipboardSetText?.invoke(text)
+        onUiThread { writeClipEntry(clipEntry) }
     }
 
     override val nativeClipboard: Any

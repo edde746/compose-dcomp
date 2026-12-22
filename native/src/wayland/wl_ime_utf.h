@@ -74,40 +74,37 @@ inline std::string wl_utf16_to_utf8(const uint16_t* str, int32_t max_chars = -1)
     return out;
 }
 
-// Strict UTF-8 -> UTF-16 decoder (replaces malformed/overlong/surrogate UTF-8 sequences with U+FFFD).
+// Decodes the code point at s[i] and returns its byte length. Malformed, overlong and surrogate sequences yield
+// U+FFFD and consume one byte.
+inline size_t wl_decode_utf8(const std::string& s, size_t i, uint32_t& out_cp) {
+    const auto byte = [&](size_t k) -> uint32_t { return k < s.size() ? static_cast<uint8_t>(s[k]) : 0u; };
+    const uint32_t b0 = byte(i);
+    out_cp = b0;
+    if (b0 < 0x80u) return 1;
+
+    size_t len = 0;
+    uint32_t min = 0;
+    if ((b0 & 0xE0u) == 0xC0u) { len = 2; out_cp = b0 & 0x1Fu; min = 0x80u; }
+    else if ((b0 & 0xF0u) == 0xE0u) { len = 3; out_cp = b0 & 0x0Fu; min = 0x800u; }
+    else if ((b0 & 0xF8u) == 0xF0u) { len = 4; out_cp = b0 & 0x07u; min = 0x10000u; }
+
+    bool valid = len != 0;
+    for (size_t k = 1; k < len; ++k) {
+        const uint32_t b = byte(i + k);
+        valid = valid && (b & 0xC0u) == 0x80u;
+        out_cp = (out_cp << 6) | (b & 0x3Fu);
+    }
+    if (valid && out_cp >= min && out_cp <= 0x10FFFFu && !(out_cp >= 0xD800u && out_cp <= 0xDFFFu)) return len;
+    out_cp = 0xFFFDu;
+    return 1;
+}
+
 inline std::vector<uint16_t> wl_utf8_to_utf16(const std::string& s) {
     std::vector<uint16_t> out;
     out.reserve(s.size());
-    size_t i = 0;
-    const size_t n = s.size();
-    auto is_cont = [](uint8_t b) { return (b & 0xC0u) == 0x80u; };
-    while (i < n) {
-        uint32_t cp = 0xFFFDu;
-        const uint8_t b0 = static_cast<uint8_t>(s[i]);
-        if ((b0 & 0x80u) == 0) {
-            cp = b0;
-            i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && is_cont(static_cast<uint8_t>(s[i + 1]))) {
-            const uint32_t v = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
-            if (v >= 0x80u) { cp = v; i += 2; } else { i += 1; }
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n &&
-                   is_cont(static_cast<uint8_t>(s[i + 1])) && is_cont(static_cast<uint8_t>(s[i + 2]))) {
-            const uint32_t v = ((b0 & 0x0Fu) << 12) |
-                               ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
-                               (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
-            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3; } else { i += 1; }
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n &&
-                   is_cont(static_cast<uint8_t>(s[i + 1])) &&
-                   is_cont(static_cast<uint8_t>(s[i + 2])) &&
-                   is_cont(static_cast<uint8_t>(s[i + 3]))) {
-            const uint32_t v = ((b0 & 0x07u) << 18) |
-                               ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
-                               ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
-                               (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
-            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4; } else { i += 1; }
-        } else {
-            i += 1;
-        }
+    uint32_t cp = 0;
+    for (size_t i = 0; i < s.size();) {
+        i += wl_decode_utf8(s, i, cp);
         if (cp <= 0xFFFFu) {
             out.push_back(static_cast<uint16_t>(cp));
         } else {
@@ -119,44 +116,16 @@ inline std::vector<uint16_t> wl_utf8_to_utf16(const std::string& s) {
     return out;
 }
 
-// Converts a UTF-8 byte offset into a UTF-16 code-unit offset using identical validation rules.
+// UTF-16 offset of a UTF-8 byte offset; an offset inside a character maps to its start, a negative one to -1.
 inline int32_t wl_utf8_byte_offset_to_utf16(const std::string& utf8, int32_t byte_offset) {
     if (byte_offset < 0) return -1;
     const size_t target = std::min<size_t>(static_cast<size_t>(byte_offset), utf8.size());
-    const size_t n = utf8.size();
-    auto is_cont = [](uint8_t b) { return (b & 0xC0u) == 0x80u; };
-    size_t i = 0;
     int32_t u16_pos = 0;
-    while (i < target) {
-        size_t seq_len = 1;
-        uint32_t cp = 0xFFFDu;
-        const uint8_t b0 = static_cast<uint8_t>(utf8[i]);
-        if ((b0 & 0x80u) == 0) {
-            cp = b0;
-            seq_len = 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n && is_cont(static_cast<uint8_t>(utf8[i + 1]))) {
-            const uint32_t v = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
-            if (v >= 0x80u) { cp = v; seq_len = 2; }
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n &&
-                   is_cont(static_cast<uint8_t>(utf8[i + 1])) && is_cont(static_cast<uint8_t>(utf8[i + 2]))) {
-            const uint32_t v = ((b0 & 0x0Fu) << 12) |
-                               ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
-                               (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
-            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; seq_len = 3; }
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n &&
-                   is_cont(static_cast<uint8_t>(utf8[i + 1])) &&
-                   is_cont(static_cast<uint8_t>(utf8[i + 2])) &&
-                   is_cont(static_cast<uint8_t>(utf8[i + 3]))) {
-            const uint32_t v = ((b0 & 0x07u) << 18) |
-                               ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
-                               ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) |
-                               (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
-            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; seq_len = 4; }
-        }
-        // Stop before counting a multi-byte character if target fell mid-character
-        if (i + seq_len > target) break;
+    uint32_t cp = 0;
+    for (size_t i = 0; i < target;) {
+        i += wl_decode_utf8(utf8, i, cp);
+        if (i > target) break;
         u16_pos += (cp > 0xFFFFu) ? 2 : 1;
-        i += seq_len;
     }
     return u16_pos;
 }

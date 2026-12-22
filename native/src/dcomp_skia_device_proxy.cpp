@@ -1,19 +1,10 @@
 #include "dcomp_host_internal.h"
 
 #include <atomic>
+#include <new>
 #include <utility>
-#include <vector>
 
 namespace {
-
-// Private internal GUID used strictly within dcomp_host.dll to unwrap NonShaderVisibleDescriptorHeapProxy
-// back to its real ID3D12DescriptorHeap* when forwarded to MakeResident / Evict / CreateSharedHandle.
-// {4A72D98E-2A77-4F8A-8F6D-8477B14A63B1}
-static constexpr GUID kIidUnwrapInnerHeap = {
-    0x4a72d98e, 0x2a77, 0x4f8a, {0x8f, 0x6d, 0x84, 0x77, 0xb1, 0x4a, 0x63, 0xb1}
-};
-
-class SkiaD3D12DeviceProxy;
 
 // Wraps non-shader-visible ID3D12DescriptorHeap objects created by Skia's Ganesh D3D12 backend.
 // Upstream Skia calls GetGPUDescriptorHandleForHeapStart() unconditionally in GrD3DDescriptorHeap::Make()
@@ -32,11 +23,6 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
         if (!ppvObject) return E_POINTER;
         *ppvObject = nullptr;
-        if (riid == kIidUnwrapInnerHeap) {
-            inner_->AddRef();
-            *ppvObject = inner_.Get();
-            return S_OK;
-        }
         if (riid == __uuidof(IUnknown) ||
             riid == __uuidof(ID3D12Object) ||
             riid == __uuidof(ID3D12DeviceChild) ||
@@ -78,10 +64,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override {
-        if (parent_proxy_) {
-            return parent_proxy_->QueryInterface(riid, ppvDevice);
-        }
-        return inner_->GetDevice(riid, ppvDevice);
+        return parent_proxy_->QueryInterface(riid, ppvDevice);
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC STDMETHODCALLTYPE GetDesc() override {
@@ -101,27 +84,6 @@ private:
     ComPtr<ID3D12Device> parent_proxy_;
     std::atomic<ULONG> ref_count_{1};
 };
-
-// Unwraps an object if it is our NonShaderVisibleDescriptorHeapProxy, otherwise returns it unchanged.
-// Returned pointer is borrowed (lifetime kept alive by caller's object or `keep_alive` holder).
-static ID3D12Pageable* unwrap_pageable(ID3D12Pageable* obj, std::vector<ComPtr<ID3D12DescriptorHeap>>& keep_alive) {
-    if (!obj) return nullptr;
-    ComPtr<ID3D12DescriptorHeap> raw;
-    if (SUCCEEDED(obj->QueryInterface(kIidUnwrapInnerHeap, reinterpret_cast<void**>(raw.GetAddressOf())))) {
-        ID3D12Pageable* res = raw.Get();
-        keep_alive.push_back(std::move(raw));
-        return res;
-    }
-    return obj;
-}
-
-static ID3D12DeviceChild* unwrap_device_child(ID3D12DeviceChild* obj, ComPtr<ID3D12DescriptorHeap>& keep_alive) {
-    if (!obj) return nullptr;
-    if (SUCCEEDED(obj->QueryInterface(kIidUnwrapInnerHeap, reinterpret_cast<void**>(keep_alive.GetAddressOf())))) {
-        return keep_alive.Get();
-    }
-    return obj;
-}
 
 // Thin COM proxy around ID3D12Device passed exclusively to Skiko's DirectContext.makeDirect3D().
 // Corrects two upstream Skiko 0.156.1 / Skia Ganesh D3D12 spec violations at the root:
@@ -429,9 +391,7 @@ public:
         LPCWSTR Name,
         HANDLE* pHandle
     ) override {
-        ComPtr<ID3D12DescriptorHeap> keep_alive;
-        ID3D12DeviceChild* raw = unwrap_device_child(pObject, keep_alive);
-        return inner_->CreateSharedHandle(raw, pAttributes, Access, Name, pHandle);
+        return inner_->CreateSharedHandle(pObject, pAttributes, Access, Name, pHandle);
     }
 
     HRESULT STDMETHODCALLTYPE OpenSharedHandle(
@@ -450,34 +410,14 @@ public:
         return inner_->OpenSharedHandleByName(Name, Access, pNTHandle);
     }
 
-    HRESULT STDMETHODCALLTYPE MakeResident(
-        UINT NumObjects,
-        ID3D12Pageable* const* ppObjects
-    ) override {
-        if (!ppObjects || NumObjects == 0) {
-            return inner_->MakeResident(NumObjects, ppObjects);
-        }
-        std::vector<ID3D12Pageable*> unwrapped(NumObjects);
-        std::vector<ComPtr<ID3D12DescriptorHeap>> keep_alive;
-        for (UINT i = 0; i < NumObjects; ++i) {
-            unwrapped[i] = unwrap_pageable(ppObjects[i], keep_alive);
-        }
-        return inner_->MakeResident(NumObjects, unwrapped.data());
+    // Neither Skia nor its D3D12MemoryAllocator manages residency. Forwarding would hand wrapped descriptor
+    // heaps to the runtime, so refuse instead.
+    HRESULT STDMETHODCALLTYPE MakeResident(UINT, ID3D12Pageable* const*) override {
+        return E_NOTIMPL;
     }
 
-    HRESULT STDMETHODCALLTYPE Evict(
-        UINT NumObjects,
-        ID3D12Pageable* const* ppObjects
-    ) override {
-        if (!ppObjects || NumObjects == 0) {
-            return inner_->Evict(NumObjects, ppObjects);
-        }
-        std::vector<ID3D12Pageable*> unwrapped(NumObjects);
-        std::vector<ComPtr<ID3D12DescriptorHeap>> keep_alive;
-        for (UINT i = 0; i < NumObjects; ++i) {
-            unwrapped[i] = unwrap_pageable(ppObjects[i], keep_alive);
-        }
-        return inner_->Evict(NumObjects, unwrapped.data());
+    HRESULT STDMETHODCALLTYPE Evict(UINT, ID3D12Pageable* const*) override {
+        return E_NOTIMPL;
     }
 
     HRESULT STDMETHODCALLTYPE CreateFence(
@@ -558,7 +498,5 @@ private:
 } // namespace
 
 ID3D12Device* dcomp_create_skia_device_proxy(ID3D12Device* real_device) {
-    if (!real_device) return nullptr;
-    ComPtr<ID3D12Device> holder(real_device);
-    return new (std::nothrow) SkiaD3D12DeviceProxy(std::move(holder));
+    return new (std::nothrow) SkiaD3D12DeviceProxy(real_device);
 }

@@ -1,417 +1,91 @@
 package dev.composedcomp.harness
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import dev.composedcomp.CompositionPlane
-import dev.composedcomp.CompositionPlaneLayer
-import dev.composedcomp.DirectCompositionConfig
-import dev.composedcomp.DirectCompositionWindowState
-import dev.composedcomp.NativeUnderlayPlane
-import dev.composedcomp.SyntheticUnderlaySurface
-import dev.composedcomp.UnsafeNativeHandleApi
-import dev.composedcomp.runDirectCompositionWindow
-import kotlinx.coroutines.delay
-import java.nio.file.Path
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.roundToInt
+import java.util.Locale
+import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 
-/**
- * Automated Windows verification suite for compose-dcomp.
- *
- * Suites:
- * - `m1`: Milestone 1 exit criteria (launch/render/close, D3D12 Debug Layer 0 errors & 0 leaked objects,
- *         0 `java.awt` / `javax.swing` / `sun.awt` / `sun.java2d` / `java.datatransfer` classes via `-Xlog:class+load`
- *         AND `--limit-modules` without `java.desktop`, plus visual DWM capture & live input proof).
- * - `m2`: Milestone 2 exit criteria (60-step drag-resize 0 blank frames & underlay sync, VSync pacing & 0-redraw idle,
- *         device recovery, and overlay/zOrder/clip plane tests).
- * - `m3`: Milestone 3 exit criteria (full desktop features + real Win32 truth assertions, double-click, WM_SYSCHAR,
- *         WM_DPICHANGED, Dispatchers.Main, exception handler resilience, 8-thread RectManager stress, WARP fallback,
- *         and interactive --limit-modules zero-AWT proof).
- * - `m3-interactive-only`: internal subprocess target for `--limit-modules` interactive desktop feature proof.
- * - `all`: runs `m1`, `m2`, and `m3` sequentially.
- */
-fun main(args: Array<String>) {
-    val isLinux = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("linux")
-    val suite = args.firstOrNull() ?: if (isLinux) "linux" else "m1"
-    println("=== compose-dcomp Verification Harness (os=${if (isLinux) "linux-wayland" else "windows-dcomp"}, suite=$suite) ===")
-    when (suite) {
-        "linux" -> runWaylandSuite()
-        "m1" -> runMilestone1Suite()
-        "m2" -> runMilestone2Suite()
-        "m3" -> runMilestone3Suite()
-        "m3-interactive-only" -> runM3DesktopFeaturesHardening()
-        "all" -> {
-            if (isLinux) {
-                runWaylandSuite()
-            } else {
-                runMilestone1Suite()
-                runMilestone2Suite()
-                runMilestone3Suite()
-            }
-        }
-        else -> error("Unknown suite: $suite")
-    }
-    println("=== HARNESS SUITE '$suite' PASSED ===")
+internal val isWindows: Boolean = System.getProperty("os.name", "").lowercase(Locale.ROOT).startsWith("windows")
+
+/** Ends a check as SKIP: the machine cannot run it. Never use it for a wrong result. */
+internal class SkipException(reason: String) : RuntimeException(reason)
+
+internal fun skip(reason: String): Nothing = throw SkipException(reason)
+
+internal fun windowsOnly() {
+    if (!isWindows) skip("Windows only")
 }
 
-internal data class ChildRunResult(
-    val exitCode: Int,
-    val output: String,
-    val awtClasses: List<String>,
-    val summary: Map<String, String>,
+internal class HarnessTest(val name: String, val body: () -> Unit)
+
+private val suites: Map<String, List<HarnessTest>> = linkedMapOf(
+    "planes" to planesSuite,
+    "resize" to resizeSuite,
+    "pacing" to pacingSuite,
+    "recovery" to recoverySuite,
+    "window" to windowSuite,
+    "input" to inputSuite,
+    "clipboard" to clipboardSuite,
+    "ime" to imeSuite,
+    "lifecycle" to lifecycleSuite,
+    "stress" to stressSuite,
+    "sample" to sampleSuite,
+    "isolation" to isolationSuite,
 )
 
-private fun parseSummary(output: String): Map<String, String> {
-    val line = output.lineSequence().lastOrNull { it.startsWith("RESULT_SUMMARY ") } ?: return emptyMap()
-    val map = LinkedHashMap<String, String>()
-    val regex = Regex("""(\w+)=("([^"]*)"|\S+)""")
-    for (m in regex.findAll(line.removePrefix("RESULT_SUMMARY "))) {
-        map[m.groupValues[1]] = if (m.groupValues[3].isNotEmpty()) m.groupValues[3] else m.groupValues[2]
-    }
-    return map
-}
+private const val TEST_TIMEOUT_MS = 240_000L
 
-internal fun runSubprocess(
-    mainClass: String,
-    extraJvmArgs: List<String>,
-    appArgs: List<String>,
-    timeoutSeconds: Long = 60L,
-    stripDisplayEnv: Boolean = false,
-): ChildRunResult {
-    val isWindows = System.getProperty("os.name", "").lowercase(java.util.Locale.ROOT).contains("win")
-    val javaBin = Path.of(System.getProperty("java.home"), "bin", if (isWindows) "java.exe" else "java").toString()
-    val cp = System.getProperty("java.class.path")
-    val nativeProp = System.getProperty("compose.dcomp.native.path")
+/**
+ * Window-level verification on a real desktop session: `HarnessMainKt [suite...]`, default `all`.
+ * Exit code 0 = no failures (skipped checks are listed), 1 = failures, 2 = a check hung.
+ */
+fun main(args: Array<String>) {
+    val requested = args.toList().ifEmpty { listOf("all") }
+    val unknown = requested.filter { it != "all" && it !in suites }
+    require(unknown.isEmpty()) { "Unknown suites $unknown; available: all ${suites.keys.joinToString(" ")}" }
+    val selected = if ("all" in requested) suites else suites.filterKeys { it in requested }
 
-    val cmd = mutableListOf(
-        javaBin,
-        "--enable-native-access=ALL-UNNAMED",
-    )
-    if (nativeProp != null) {
-        cmd.add("-Dcompose.dcomp.native.path=$nativeProp")
-    }
-    cmd.addAll(extraJvmArgs)
-    cmd.addAll(listOf("-cp", cp, mainClass))
-    cmd.addAll(appArgs)
+    if (!isWindows) Compositor.prepare()
 
-    val pb = ProcessBuilder(cmd)
-    if (stripDisplayEnv) {
-        pb.environment().remove("DISPLAY")
-    }
-    pb.redirectErrorStream(true)
-    val proc = pb.start()
-    val outputBuffer = StringBuilder()
-    val readerThread = Thread({
-        proc.inputStream.bufferedReader().useLines { lines ->
-            lines.forEach { line ->
-                outputBuffer.append(line).append('\n')
-            }
-        }
-    }, "subprocess-reader").apply {
-        isDaemon = true
-        start()
-    }
-
-    val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-    if (!finished) {
-        proc.destroyForcibly()
-        readerThread.join(1000L)
-        error("Subprocess $mainClass timed out after ${timeoutSeconds}s.\nPartial output:\n${outputBuffer.toString().takeLast(2000)}")
-    }
-    readerThread.join(2000L)
-    val output = outputBuffer.toString()
-    val code = proc.exitValue()
-
-    val awtRegex = Regex("""\[class,load\]\s+((?:java\.awt|javax\.swing|sun\.awt|sun\.java2d|java\.datatransfer)\.\S+)""")
-    val awtClasses = output.lineSequence()
-        .mapNotNull { awtRegex.find(it)?.groupValues?.get(1) }
-        .distinct()
-        .toList()
-
-    return ChildRunResult(
-        exitCode = code,
-        output = output,
-        awtClasses = awtClasses,
-        summary = parseSummary(output),
-    )
-}
-
-internal fun runSampleSubprocess(
-    extraJvmArgs: List<String>,
-    appArgs: List<String>,
-): ChildRunResult = runSubprocess("dev.composedcomp.sample.SampleAppKt", extraJvmArgs, appArgs)
-
-@OptIn(UnsafeNativeHandleApi::class)
-private fun runMilestone1Suite() {
-    // Test 1A: Full JDK with -Xlog:class+load + D3D12 Debug Layer + Live Object Leak Check
-    println("[M1-1] Running SampleApp with D3D12 Debug Layer + -Xlog:class+load (35 frames)...")
-    val r1 = runSampleSubprocess(
-        extraJvmArgs = listOf("-Xlog:class+load"),
-        appArgs = listOf("--debug-layer", "--auto-exit-frames", "35"),
-    )
-    val summaryLine = r1.output.lineSequence().lastOrNull { it.startsWith("RESULT_SUMMARY ") }
-    println("  exitCode=${r1.exitCode} summary=$summaryLine")
-    val d3dLines = r1.output.lineSequence().filter { it.contains("[dcomp_host]") }.toList()
-    val grouped = d3dLines.groupBy { line ->
-        Regex("""\[dcomp_host\]\[[^\]]+\](?:\[id=\d+\])?""").find(line)?.value ?: line.take(60)
-    }
-    if (grouped.isNotEmpty()) {
-        println("  native diagnostics summary (${d3dLines.size} total lines, ${grouped.size} unique categories):")
-        for ((k, list) in grouped) {
-            println("    $k x${list.size} -> ${list.first()}")
-        }
-    }
-    println("  desktop/AWT/Java2D/Swing/Datatransfer classes loaded: ${r1.awtClasses.size}")
-
-    check(r1.exitCode == 0) { "M1-1 failed: non-zero exit code ${r1.exitCode}\n${r1.output.takeLast(3000)}" }
-    val presents = r1.summary["composePresents"]?.toLongOrNull() ?: 0L
-    val underlayPresents = r1.summary["underlayPresents"]?.toLongOrNull() ?: 0L
-    val debugErrors = r1.summary["debugErrors"]?.toIntOrNull() ?: -1
-    val liveObjects = r1.summary["liveObjects"]?.toIntOrNull() ?: -1
-    val debugActive = r1.summary["debugLayerActive"] == "true"
-    val dxgiDebug = r1.summary["dxgiDebug"] == "true"
-
-    check(debugActive) { "M1-1 failed: D3D12 Debug Layer did not activate (install Windows Graphics Tools!)" }
-    check(dxgiDebug) { "M1-1 failed: DXGI Debug interface unavailable (live-object leak check would be a no-op!)" }
-    check(presents >= 35L) { "M1-1 failed: expected >= 35 Compose presents, got $presents" }
-    check(underlayPresents >= 1L) { "M1-1 failed: expected >= 1 underlay presents, got $underlayPresents" }
-    check(debugErrors == 0) { "M1-1 failed: D3D12 Debug Layer reported $debugErrors errors!" }
-    check(liveObjects == 0) { "M1-1 failed: DXGI/D3D12 reported $liveObjects leaked live objects!" }
-    check(r1.awtClasses.isEmpty()) {
-        "M1-1 failed: ${r1.awtClasses.size} AWT/Swing/Java2D classes loaded: ${r1.awtClasses.take(20)}"
-    }
-    println("  PASS: composePresents=$presents, underlayPresents=$underlayPresents, debugActive=true, dxgiDebug=true, debugErrors=0, liveObjects=0, awtClasses=0")
-
-    // Test 1B: Hard module-graph proof: exclude java.desktop and java.datatransfer completely via --limit-modules!
-    println("[M1-2] Running SampleApp with --limit-modules java.base,java.logging,jdk.unsupported (NO java.desktop module)...")
-    val r2 = runSampleSubprocess(
-        extraJvmArgs = listOf("--limit-modules", "java.base,java.logging,jdk.unsupported"),
-        appArgs = listOf("--debug-layer", "--auto-exit-frames", "20"),
-    )
-    val summary2 = r2.output.lineSequence().lastOrNull { it.startsWith("RESULT_SUMMARY ") }
-    println("  exitCode=${r2.exitCode} summary=$summary2")
-    check(r2.exitCode == 0) { "M1-2 failed under --limit-modules without java.desktop:\n${r2.output.takeLast(3000)}" }
-    val presents2 = r2.summary["composePresents"]?.toLongOrNull() ?: 0L
-    val debugErrors2 = r2.summary["debugErrors"]?.toIntOrNull() ?: -1
-    val liveObjects2 = r2.summary["liveObjects"]?.toIntOrNull() ?: -1
-    check(presents2 >= 20L) { "M1-2 failed: expected >= 20 presents, got $presents2" }
-    check(debugErrors2 == 0) { "M1-2 failed: debugErrors=$debugErrors2" }
-    check(liveObjects2 == 0) { "M1-2 failed: liveObjects=$liveObjects2" }
-    println("  PASS: ran cleanly with java.desktop & java.datatransfer excluded from the JVM!")
-
-    // Test 1C: Visual DWM frame capture + interactive Win32 mouse click & keyboard input proof
-    println("[M1-3] Running live interactive DWM capture + Win32 click/key verification...")
-    val clicks = AtomicInteger(0)
-    val keysReceived = AtomicInteger(0)
-    val buttonRectRef = AtomicReference<Rect?>(null)
-    val underlayRectRef = AtomicReference<Rect?>(null)
-    val capturedFrameRef = AtomicReference<CapturedFrame?>(null)
-    val winState = DirectCompositionWindowState(
-        initialTitle = "compose-dcomp M1 Visual & Input Verification",
-        initialDarkTitleBar = true,
-    )
-
-    val runRes = runDirectCompositionWindow(
-        state = winState,
-        config = DirectCompositionConfig(
-            title = winState.title,
-            widthDp = 960,
-            heightDp = 600,
-            x = 80,
-            y = 80,
-            darkTitleBar = true,
-            enableDebugLayer = true,
-            vsync = true,
-        ),
-        onCloseRequest = { winState.close() },
-    ) {
-        var clickCount by remember { mutableIntStateOf(0) }
-        var keyCount by remember { mutableIntStateOf(0) }
-        var planeState by remember { mutableStateOf<CompositionPlane?>(null) }
-        val synthRef = remember { AtomicReference<SyntheticUnderlaySurface?>(null) }
-
-        DisposableEffect(Unit) {
-            val plane = createPlane(CompositionPlaneLayer.Underlay, zOrder = 0)
-            val synth = createSyntheticUnderlay(480, 360)
-            plane.attachDxgiSwapChain(synth.swapChainHandle)
-            synth.renderFrame(0.6f)
-            synthRef.set(synth)
-            planeState = plane
-            onDispose {
-                planeState = null
-                synthRef.getAndSet(null)?.close()
-                plane.close()
-            }
-        }
-
-        LaunchedEffect(Unit) {
+    var passed = 0
+    val failed = mutableListOf<String>()
+    val skipped = mutableListOf<String>()
+    for ((suite, tests) in selected) {
+        for (test in tests) {
+            val id = "$suite: ${test.name}"
+            println("RUN  $id")
+            val watchdog = startWatchdog(id)
             try {
-                Win32TestBridge.setForeground(hwnd)
-                delay(180L)
-                synthRef.get()?.renderFrame(1.2f)
-                delay(80L)
-
-                val cap = Win32TestBridge.captureClient(hwnd)
-                capturedFrameRef.set(cap)
-                if (cap != null) {
-                    PngWriter.writeBgraPng(Win32TestBridge.capturesDir.resolve("m1_capture.png"), cap.bgra, cap.width, cap.height)
-                }
-
-                val btn = buttonRectRef.get()
-                if (btn != null) {
-                    val cx = ((btn.left + btn.right) * 0.5f).roundToInt()
-                    val cy = ((btn.top + btn.bottom) * 0.5f).roundToInt()
-                    Win32TestBridge.postClick(hwnd, cx, cy)
-                }
-                Win32TestBridge.postKeyTap(hwnd, 0x41 /* 'A' */)
-                delay(150L)
+                test.body()
+                passed++
+                println("PASS $id")
+            } catch (e: SkipException) {
+                skipped += id
+                println("SKIP $id -- ${e.message}")
+            } catch (t: Throwable) {
+                failed += id
+                println("FAIL $id -- ${t.stackTraceToString()}")
             } finally {
-                windowState.close()
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown) {
-                        keyCount++
-                        keysReceived.incrementAndGet()
-                    }
-                    false
-                }
-                .background(Brush.verticalGradient(listOf(Color(0xF0121826), Color(0xF01D283E))))
-                .padding(16.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(2.dp, Color(0xFF4FC3F7), RoundedCornerShape(10.dp))
-                ) {
-                    planeState?.let { p ->
-                        NativeUnderlayPlane(
-                            plane = p,
-                            modifier = Modifier.fillMaxSize(),
-                            punchTransparentHole = true,
-                            onBoundsPxChanged = { r ->
-                                underlayRectRef.set(r)
-                                synthRef.get()?.resize(r.width.roundToInt().coerceAtLeast(1), r.height.roundToInt().coerceAtLeast(1))
-                            },
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(14.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xB00B101C))
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        BasicText(
-                            text = "2-Plane Hardware DirectComposition OSD",
-                            style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold),
-                        )
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xE8172033))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    BasicText(
-                        text = "Milestone 1 Interactive Proof",
-                        style = TextStyle(color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF7C4DFF))
-                            .clickable {
-                                clickCount++
-                                clicks.incrementAndGet()
-                            }
-                            .onGloballyPositioned { coords ->
-                                buttonRectRef.set(coords.boundsInWindow())
-                            }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        BasicText(
-                            text = "Interactive Button (Clicks: $clickCount, Keys: $keyCount)",
-                            style = TextStyle(color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                        )
-                    }
-                }
+                watchdog.interrupt()
             }
         }
     }
 
-    val cap = checkNotNull(capturedFrameRef.get()) { "M1-3 failed: DWM client capture returned null" }
-    check(!cap.isUniformWhiteOrBlank()) { "M1-3 failed: captured frame (${cap.width}x${cap.height}) was blank/uniform!" }
-    val uRect = checkNotNull(underlayRectRef.get()) { "M1-3 failed: underlay bounds never reported" }
-    val greenHits = cap.countGreenBorderPixels(
-        uRect.left.roundToInt(),
-        uRect.top.roundToInt(),
-        uRect.right.roundToInt(),
-        uRect.bottom.roundToInt(),
-    )
-    println(
-        "  capture=${cap.width}x${cap.height}, blank=${cap.isUniformWhiteOrBlank()}, " +
-            "underlayGreenBorderPixels=$greenHits, clicks=${clicks.get()}, keys=${keysReceived.get()}, " +
-            "debugActive=${runRes.debugLayerActive}, debugErrors=${runRes.debugErrorCount}, liveObjects=${runRes.liveObjectCount}"
-    )
-    check(runRes.debugLayerActive && runRes.dxgiDebugAvailable) { "M1-3 failed: Debug Layer or DXGI Debug not active" }
-    check(greenHits >= 50) { "M1-3 failed: expected synthetic underlay green border pixels >= 50, got $greenHits" }
-    check(clicks.get() >= 1) { "M1-3 failed: injected Win32 click did not reach Compose button (clicks=${clicks.get()})" }
-    check(keysReceived.get() >= 1) { "M1-3 failed: injected Win32 key did not reach Compose (keys=${keysReceived.get()})" }
-    check(runRes.debugErrorCount == 0) { "M1-3 failed: debugErrorCount=${runRes.debugErrorCount}" }
-    check(runRes.liveObjectCount == 0) { "M1-3 failed: liveObjectCount=${runRes.liveObjectCount}" }
-    println("  PASS: DWM visual capture verified (Compose + underlay), Win32 click & key verified, 0 D3D12 errors, 0 leaks!")
+    println("RESULT passed=$passed failed=${failed.size} skipped=${skipped.size}")
+    skipped.forEach { println("  SKIPPED $it") }
+    failed.forEach { println("  FAILED  $it") }
+    exitProcess(if (failed.isEmpty()) 0 else 1)
+}
+
+private fun startWatchdog(id: String): Thread = thread(isDaemon = true, name = "harness-watchdog") {
+    try {
+        Thread.sleep(TEST_TIMEOUT_MS)
+    } catch (_: InterruptedException) {
+        return@thread
+    }
+    println("HANG $id did not finish within ${TEST_TIMEOUT_MS / 1000}s")
+    for ((t, stack) in Thread.getAllStackTraces()) {
+        println("\"${t.name}\"\n" + stack.joinToString("\n") { "    at $it" })
+    }
+    System.out.flush()
+    Runtime.getRuntime().halt(2)
 }

@@ -4,6 +4,8 @@ project(dcomp_host LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Static CRT: the DLL must not depend on whichever msvcp140.dll the launching JDK ships.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(WIN32)
     add_library(dcomp_host SHARED
@@ -30,17 +32,6 @@ if(WIN32)
             _WIN32_WINNT=0x0A00
     )
 
-    if(MSVC)
-        target_compile_options(dcomp_host PRIVATE
-            /W4
-            /WX
-            /permissive-
-            /Zc:__cplusplus
-            /utf-8
-            /EHsc
-        )
-    endif()
-
     target_link_libraries(dcomp_host
         PRIVATE
             d3d12
@@ -51,26 +42,27 @@ if(WIN32)
             user32
             gdi32
             shell32
+            shcore
             ole32
             advapi32
             imm32
     )
 
-    set_target_properties(dcomp_host PROPERTIES
-        PREFIX ""
-        OUTPUT_NAME "dcomp_host"
-    )
+    set_target_properties(dcomp_host PROPERTIES PREFIX "")
 
-    enable_testing()
-    add_executable(win_ime_test tests/win_ime_test.cpp)
-    target_include_directories(win_ime_test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-    )
+    # Synthetic plane content and window capture for the sample and harness; never published.
+    add_library(dcomp_testkit SHARED testkit/testkit_win.cpp)
+    target_include_directories(dcomp_testkit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/testkit)
+    target_compile_definitions(dcomp_testkit PRIVATE
+        DCOMP_TESTKIT_BUILDING=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(dcomp_testkit PRIVATE d3d12 dxgi dxguid user32 gdi32)
+    set_target_properties(dcomp_testkit PROPERTIES PREFIX "")
+
     if(MSVC)
-        target_compile_options(win_ime_test PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /EHsc)
+        foreach(target dcomp_host dcomp_testkit)
+            target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /EHsc)
+        endforeach()
     endif()
-    add_test(NAME win_ime_test COMMAND win_ime_test)
 elseif(UNIX AND NOT APPLE)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(WAYLAND_DEPS REQUIRED IMPORTED_TARGET
@@ -150,16 +142,7 @@ elseif(UNIX AND NOT APPLE)
 
     target_compile_definitions(dcomp_host
         PRIVATE
-            DCOMP_HOST_BUILDING_DLL=1
             DCOMP_HAS_XDG_TOPLEVEL_ICON=${HAS_XDG_TOPLEVEL_ICON}
-    )
-
-    target_compile_options(dcomp_host PRIVATE
-        -Wall
-        -Wextra
-        -Werror
-        -Wno-unused-parameter
-        -fvisibility=hidden
     )
 
     target_link_libraries(dcomp_host
@@ -170,11 +153,17 @@ elseif(UNIX AND NOT APPLE)
             pthread
     )
 
-    target_link_options(dcomp_host PRIVATE -Wl,--no-undefined)
+    # Synthetic plane content for the sample and harness; never published.
+    add_library(dcomp_testkit SHARED testkit/testkit_wayland.cpp)
+    target_include_directories(dcomp_testkit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/testkit)
+    target_link_libraries(dcomp_testkit PRIVATE wl_protocols PkgConfig::WAYLAND_DEPS)
 
-    set_target_properties(dcomp_host PROPERTIES
-        OUTPUT_NAME "dcomp_host"
-    )
+    foreach(target dcomp_host dcomp_testkit)
+        # Listeners name only the events of the protocol version they bind; newer headers may add more.
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-missing-field-initializers -fvisibility=hidden)
+        target_link_options(${target} PRIVATE -Wl,--no-undefined)
+    endforeach()
 
     enable_testing()
     add_executable(wl_keymap_test tests/wl_keymap_test.cpp)
@@ -184,7 +173,7 @@ elseif(UNIX AND NOT APPLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/wayland
         ${WL_PROTO_OUT}
     )
-    target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers)
     target_link_libraries(wl_keymap_test PRIVATE PkgConfig::WAYLAND_DEPS)
     add_test(NAME wl_keymap_test COMMAND wl_keymap_test)
 else()

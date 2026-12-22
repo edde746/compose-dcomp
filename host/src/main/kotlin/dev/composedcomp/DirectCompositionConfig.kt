@@ -3,29 +3,29 @@ package dev.composedcomp
 import java.nio.file.Path
 
 /**
- * Immutable configuration used when creating a DirectComposition-hosted Compose window.
+ * Settings that are fixed when the window is created. Everything that can change later (title, visibility,
+ * placement, dark title bar, ...) lives in [DirectCompositionWindowState].
  */
 public data class DirectCompositionConfig(
-    public val title: String = "Compose DirectComposition",
     public val widthDp: Int = 1024,
     public val heightDp: Int = 720,
+    /** Screen position in physical pixels, `Int.MIN_VALUE` for the system default. Ignored on Wayland. */
     public val x: Int = Int.MIN_VALUE,
+    /** Screen position in physical pixels, `Int.MIN_VALUE` for the system default. Ignored on Wayland. */
     public val y: Int = Int.MIN_VALUE,
     public val resizable: Boolean = true,
     public val decorated: Boolean = true,
-    public val visibleOnStart: Boolean = true,
-    public val darkTitleBar: Boolean = true,
-    public val alwaysOnTop: Boolean = false,
+    /** Renders on the CPU (WARP on Windows, a software EGL driver on Linux). */
     public val preferWarp: Boolean = false,
+    /** Enables graphics debug validation and fills [DirectCompositionRunResult.diagnostics]. */
     public val enableDebugLayer: Boolean = false,
     public val vsync: Boolean = true,
     public val nativeLibraryPath: Path? = null,
-    public val appId: String = "dev.composedcomp",
     /**
-     * Optional placement snapshot restored before the window first becomes visible
-     * (position, size, and placement mode — flash-free on Windows and Wayland).
+     * Wayland `app_id`, which must match the name of the application's `.desktop` file for the compositor to show
+     * the right icon. Ignored on Windows.
      */
-    public val initialPlacement: WindowPlacementSnapshot? = null,
+    public val appId: String = "dev.composedcomp",
     /**
      * When `true` and [decorated] is `true`, automatically draws a client-side window frame
      * (title bar, move/resize hit zones, and window menu) on compositors that do not provide
@@ -37,10 +37,5 @@ public data class DirectCompositionConfig(
     init {
         require(widthDp > 0) { "widthDp must be > 0, got $widthDp" }
         require(heightDp > 0) { "heightDp must be > 0, got $heightDp" }
-        initialPlacement?.let { p ->
-            require(p.width > 0 && p.height > 0) {
-                "initialPlacement dimensions must be > 0, got ${p.width}x${p.height}"
-            }
-        }
     }
 }

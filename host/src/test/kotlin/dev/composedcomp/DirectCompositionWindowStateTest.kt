@@ -7,9 +7,32 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DirectCompositionWindowStateTest {
+
+    @Test
+    fun `setIconBgra hands the window the icon size asked for, both by default`() {
+        val state = DirectCompositionWindowState()
+        val backend = RecordingBackend()
+        state.attach(backend)
+        state.setIconBgra(ByteArray(4), width = 1, height = 1)
+        state.setIconBgra(ByteArray(8), width = 2, height = 1, size = WindowIconSize.Small)
+        state.setIconBgra(ByteArray(12), width = 3, height = 1, size = WindowIconSize.Big)
+        assertEquals(listOf("icon Both 1", "icon Small 2", "icon Big 3"), backend.calls)
+        assertEquals(2, state.smallIcon?.width, "a later window gets each slot's own image")
+        assertEquals(3, state.bigIcon?.width)
+    }
+
+    @Test
+    fun `the shell's theme is kept apart from the apps' theme`() {
+        val state = DirectCompositionWindowState()
+        assertEquals(WindowSystemTheme.Unknown, state.shellTheme)
+        state.shellTheme = WindowSystemTheme.Light
+        state.systemTheme = WindowSystemTheme.Dark
+        assertEquals(WindowSystemTheme.Light, state.shellTheme)
+    }
 
     private class RecordingBackend(var placement: WindowPlacementSnapshot? = null) : WindowBackend {
         val calls = mutableListOf<String>()
@@ -20,7 +43,7 @@ class DirectCompositionWindowStateTest {
         override fun setAlwaysOnTop(enabled: Boolean) { calls.add("top $enabled") }
         override fun setDarkTitleBar(enabled: Boolean) { calls.add("dark $enabled") }
         override fun setMinMaxSize(limits: WindowSizeLimits) { calls.add("limits ${limits.minWidth}") }
-        override fun setIcon(icon: WindowIcon) { calls.add("icon ${icon.width}") }
+        override fun setIcon(icon: WindowIcon, size: WindowIconSize) { calls.add("icon $size ${icon.width}") }
         override fun setClientBounds(bounds: WindowClientBounds) { calls.add("bounds ${bounds.width}") }
         override fun restorePlacement(snapshot: WindowPlacementSnapshot) { calls.add("restore ${snapshot.mode}") }
         override fun capturePlacement(): WindowPlacementSnapshot? = placement
@@ -47,7 +70,8 @@ class DirectCompositionWindowStateTest {
 
         assertEquals("early", state.title)
         assertEquals(300, state.sizeLimits?.minWidth)
-        assertContentEquals(ByteArray(4) { 7 }, state.icon?.bgra)
+        assertContentEquals(ByteArray(4) { 7 }, state.smallIcon?.bgra)
+        assertSame(state.smallIcon, state.bigIcon, "one image for both icons")
         assertEquals(snapshot, state.retainedPlacement())
         assertEquals(WindowPlacementMode.Maximized, state.placementMode)
         assertEquals(800, requests.clientBounds?.width)
@@ -145,6 +169,7 @@ class DirectCompositionWindowStateTest {
         // 65536 * 65536 * 4 overflows Int to 0.
         assertFailsWith<IllegalArgumentException> { state.setIconBgra(ByteArray(16), 65536, 65536) }
         assertFailsWith<IllegalArgumentException> { state.setIconBgra(ByteArray(4), 2, 2) }
+        assertFailsWith<IllegalArgumentException> { state.setIconBgra(ByteArray(4), 2, 2, WindowIconSize.Small) }
         // Fatal protocol error on Wayland.
         assertFailsWith<IllegalArgumentException> { state.setMinMaxSizePx(800, 600, 400, 0) }
         state.setMinMaxSizePx(minWidthPx = 800, maxWidthPx = 0)

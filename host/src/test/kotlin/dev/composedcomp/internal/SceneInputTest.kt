@@ -11,6 +11,8 @@ import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
+import androidx.navigationevent.NavigationEventHandler
+import androidx.navigationevent.NavigationEventInfo
 import dev.composedcomp.shims.Win32RuntimeHooks
 import java.lang.reflect.Proxy
 import kotlin.test.Test
@@ -23,6 +25,9 @@ class SceneInputTest {
     private val keyEvents = mutableListOf<KeyEvent>()
     private val touchEvents = mutableListOf<List<ComposeScenePointer>>()
     private val scrollDeltas = mutableListOf<Offset>()
+    private val gestures = mutableListOf<Pair<Boolean, Int>>()
+    private var sceneConsumesKeys = true
+    private var composing = false
     private var mouseEvents = 0
     private var cancels = 0
 
@@ -34,7 +39,7 @@ class SceneInputTest {
         when (method.name.substringBefore('-')) {
             "sendKeyEvent" -> {
                 keyEvents.add(KeyEvent(args[0]))
-                true
+                sceneConsumesKeys
             }
             "sendPointerEvent" -> {
                 if (args[1] is List<*>) {
@@ -55,6 +60,7 @@ class SceneInputTest {
     } as ComposeScene
 
     private val windowInfo = HostWindowInfo()
+    private val architecture = WindowArchitectureComponents()
     private val input = SceneInput(
         scene,
         windowInfo,
@@ -65,6 +71,9 @@ class SceneInputTest {
                 return true
             }
         },
+        backInput = architecture.backInput,
+        cancelPreedit = { composing.also { composing = false } },
+        onGestureAccepted = { isTouch, id -> gestures += isTouch to id },
     )
 
     private fun unpackOffset(packed: Long) =
@@ -98,10 +107,10 @@ class SceneInputTest {
 
         assertEquals(
             listOf(
-                listOf(1L to true),
-                listOf(1L to true, 2L to true),
-                listOf(1L to false, 2L to true),
                 listOf(2L to true),
+                listOf(2L to true, 3L to true),
+                listOf(2L to false, 3L to true),
+                listOf(3L to true),
             ),
             touchEvents.map { event -> event.map { it.id.value to it.pressed } },
         )
@@ -115,7 +124,7 @@ class SceneInputTest {
         touch(id = 3, phase = 1)
 
         assertEquals(1, cancels)
-        assertEquals(listOf(3L), touchEvents.last().map { it.id.value })
+        assertEquals(listOf(4L), touchEvents.last().map { it.id.value })
     }
 
     @Test
@@ -149,6 +158,51 @@ class SceneInputTest {
         mouse.forEach(input::dispatch)
         // The first move also enters the window.
         assertEquals(mouse.size + 1, mouseEvents)
+    }
+
+    @Test
+    fun `only presses the scene got are reported as window gestures`() {
+        fun button(id: Int, down: Boolean) = input.dispatch(
+            NativeEventData(
+                DcompAbi.EVENT_MOUSE_BUTTON,
+                buttonsMask = if (down) DcompAbi.BTN_PRIMARY else 0,
+                i0 = id,
+                i1 = if (down) 1 else 0,
+            )
+        )
+        touch(id = 7, phase = 1)
+        button(DcompAbi.MOUSE_BUTTON_PRIMARY, down = true)
+        button(DcompAbi.MOUSE_BUTTON_PRIMARY, down = false)
+        touch(id = 7, phase = 2)
+        touch(id = 7, phase = 3)
+        assertEquals(listOf(true to 7), gestures, "the click during the touch is dropped")
+
+        button(DcompAbi.MOUSE_BUTTON_PRIMARY, down = true)
+        touch(id = 8, phase = 1)
+        button(DcompAbi.MOUSE_BUTTON_PRIMARY, down = false)
+        assertEquals(listOf(true to 7, false to DcompAbi.MOUSE_BUTTON_PRIMARY), gestures, "the touch is dropped")
+    }
+
+    @Test
+    fun `Escape is spent on a preedit, else goes to the scene, and only then to back navigation`() {
+        var backs = 0
+        architecture.owner.navigationEventDispatcher.addHandler(
+            object : NavigationEventHandler<NavigationEventInfo>(NavigationEventInfo.None, isBackEnabled = true) {
+                override fun onBackCompleted() {
+                    backs++
+                }
+            }
+        )
+        fun escape() = input.dispatchKey(NativeEventData(DcompAbi.EVENT_KEY, i0 = 0x1B, i2 = 1, i3 = 1))
+
+        composing = true
+        assertTrue(escape())
+        assertEquals(0 to 0, keyEvents.size to backs)
+        assertTrue(escape())
+        assertEquals(1 to 0, keyEvents.size to backs)
+        sceneConsumesKeys = false
+        assertTrue(escape())
+        assertEquals(2 to 1, keyEvents.size to backs)
     }
 
     @Test

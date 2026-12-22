@@ -4,6 +4,9 @@ kotlin = "2.4.21"
 compose = { strictly = "1.13.0" }
 skiko = { strictly = "0.156.1" }
 coroutines = "1.11.0"
+# The versions ui-desktop 1.13.0 itself depends on
+lifecycle = "2.11.0"
+navigationevent = "1.1.0"
 maven-publish = "0.37.0"
 
 [libraries]
@@ -12,6 +15,8 @@ compose-ui = { module = "org.jetbrains.compose.ui:ui-desktop", version.ref = "co
 compose-ui-text = { module = "org.jetbrains.compose.ui:ui-text-desktop", version.ref = "compose" }
 compose-foundation = { module = "org.jetbrains.compose.foundation:foundation-desktop", version.ref = "compose" }
 coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+lifecycle-viewmodel-savedstate = { module = "androidx.lifecycle:lifecycle-viewmodel-savedstate", version.ref = "lifecycle" }
+navigationevent-compose = { module = "org.jetbrains.androidx.navigationevent:navigationevent-compose", version.ref = "navigationevent" }
 skiko-awt = { module = "org.jetbrains.skiko:skiko-awt", version.ref = "skiko" }
 skiko-runtime-linux-arm64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-linux-arm64", version.ref = "skiko" }
 skiko-runtime-linux-x64 = { module = "org.jetbrains.skiko:skiko-awt-runtime-linux-x64", version.ref = "skiko" }

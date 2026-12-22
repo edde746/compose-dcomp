@@ -13,7 +13,7 @@ One Kotlin library (`:host`) drives one of two native libraries through a shared
 | Planes | `IDCompositionVisual2` | nested `wl_subsurface` |
 | IME | IMM32 | `zwp_text_input_v3` |
 
-There is one active window per process. The thread that calls `runDirectCompositionWindow` becomes the UI thread; every window, graphics, clipboard and Compose operation runs on it. Only `wake` may be called from other threads.
+There is one active window per process. The thread that calls `runDirectCompositionWindow` becomes the UI thread; every window, graphics, clipboard and Compose operation runs on it. `wake` is the only native call made from other threads; it is serialized with the destruction of the window.
 
 ## 2. Zero AWT
 
@@ -49,7 +49,7 @@ The Main dispatcher deliberately does not implement `Delay`. Coroutines then use
 
 ## 3. C ABI
 
-`dcomp_host.h` is authoritative; the ABI version is 3 and is checked at load. The seven structs are `DcompEvent` (64 bytes), `DcompWindowConfig` (56), `DcompWindowPlacement` (24), `DcompD3D12Handles` (56), `DcompGLHandles` (80), `DcompImeUpdate` (64) and `DcompImeState` (56). Native `static_assert`s check their sizes, and `DcompAbiTest` parses the header and compares every offset and function signature with the FFM bindings. When given a built library, it also resolves every export.
+`dcomp_host.h` is authoritative; the ABI version is 6 and is checked at load, before any other call. The seven structs are `DcompEvent` (64 bytes), `DcompWindowConfig` (56), `DcompWindowPlacement` (24), `DcompD3D12Handles` (56), `DcompGLHandles` (80), `DcompImeUpdate` (64) and `DcompImeState` (56). Native `static_assert`s check their sizes, and `DcompAbiTest` parses the header and compares every offset and function signature with the FFM bindings. When given a built library, it also resolves every export. `:host:nativeSmokeTest` loads the library from the packaged jar and checks that 0.3.0's ABI 4 library is refused with a version mismatch.
 
 - Symbols inside the header's `#ifdef _WIN32` / `#else` blocks exist only in that platform's library. Everything else is exported by both, but three setters do nothing on one side: `dcomp_window_set_app_id` on Windows, and `dcomp_window_set_always_on_top` and `dcomp_window_set_dark_titlebar` on Wayland.
 - Downcalls bind on first use, so startup does not generate stubs it does not need.
@@ -81,13 +81,29 @@ On Win32, dragging, resizing and menus run modal loops inside `DefWindowProc`. G
 
 ### 4.3 Errors
 
-- Application exceptions go to the exception handler, and the window continues.
-- An exception that stops the recomposer ends the window, because nothing would ever compose again. The handler sees it first, then `runDirectCompositionWindow` throws it.
-- Host failures, and anything thrown before `onReady` returns, end the window and are thrown.
+- **While opening:** anything thrown before `onReady` has returned is thrown from `runDirectCompositionWindow`, without calling the handler.
+- **Application exceptions** in event handlers and tasks go to the exception handler, and the window continues.
+- **Host failures** (a frame, commit, resize, window request or device recovery that fails) and exceptions that stop the recomposer end the window. The first one is latched, native work stops at once, the exception handler sees it, and `onCloseRequest(Failure(cause))` is delivered even if the handler already closed the window.
+- **A lost Wayland connection** (`DCOMP_ERR_DISCONNECTED`) takes the same path as `WindowLost`.
 
-### 4.4 Teardown
+After either, the UI thread keeps running its tasks until the app calls `state.close()`, so the app can shut down on `Dispatchers.Main`. Then the window is torn down and `runDirectCompositionWindow` returns normally with the `closeReason`.
 
-The order is fixed: close the scene and recomposer (their `onDispose` stops producer threads), detach and drain the dispatcher, close planes, release Skia's surfaces and context, then destroy the native window. Leak reporting runs only with `enableDebugLayer`, and its count is null when the DXGI debug runtime is missing. The state object keeps its values and the last placement, so a second window opened with it starts where the first one closed.
+Whether native work may run is one flag that only the UI thread writes. Draws, commits, window requests and events check it there; other threads may read it, as the native handle getters do. Calls from other threads (clipboard, client rectangle, graphics recreation) run on the UI thread and return a fallback as soon as native work stops. No worker holds a lock that the UI thread waits for, because that deadlocks when a window message needs the UI thread.
+
+On Windows, `WM_ENDSESSION` raises `SIGTERM` in the JVM, as AWT does, and keeps messages and tasks running until the JVM halts. Windows may end the process as soon as the message returns.
+
+### 4.4 Input
+
+- **One pointer source at a time.** Compose reads a pressed pointer that is missing from an event as released, and copies a wheel delta onto every pointer. So whichever of mouse and touch goes down first owns the scene until it is fully up, and the other is dropped, including the later release of a dropped button. Hover is handed over with an Exit before the first contact and an Enter after the last.
+- **Dragging out of the window** keeps the buttons in the Exit event until their real release.
+- **Touch ids** are shifted by one, because the mouse is pointer 0.
+- **`POINTER_CANCEL`** forgets the mouse and every contact.
+- **Wayland serials:** only presses the scene accepted are passed back (`dcomp_window_set_active_gesture`), so a dropped click cannot replace the serial of the touch that drags the title bar.
+- **Escape** goes to the scene, then to back navigation, which closes popups and dialogs. An Escape that cancels a preedit or a dead-key sequence goes no further. Each window has its own `DefaultArchitectureComponentsOwner`, destroyed before the scene closes.
+
+### 4.5 Teardown
+
+The order is fixed and the same for every exit: stop native work, close the scene and recomposer (their `onDispose` stops producer threads), detach and drain the dispatcher, close planes, release Skia's surfaces and context, then destroy the native window. Leak reporting runs only with `enableDebugLayer`, and its count is null when the DXGI debug runtime is missing. The state object keeps its values and the last placement, so a second window opened with it starts where the first one closed.
 
 ## 5. Planes
 
@@ -154,11 +170,11 @@ Placement snapshots hold the normal rectangle even while the window is maximized
 
 - **No X11:** `DirectContext.makeGL` in Skiko resolves functions through GLX. The host instead passes `eglGetProcAddress` to `GLAssembledInterface.createFromNativePointers` and `makeGLWithInterface`.
 - **Event loop:** `wl_display_prepare_read` plus `poll` on the display, an `eventfd` for cross-thread wakes, and D-Bus. `eglSwapInterval(0)` keeps swaps from blocking it.
-- **Protocols:** `xdg-shell`, `viewporter`, `fractional-scale-v1`, `cursor-shape-v1` (with `tablet-unstable-v2`), `xdg-decoration-unstable-v1`, `xdg-activation-v1`, `text-input-unstable-v3`, and `xdg-toplevel-icon-v1` when the build machine has it.
+- **Protocols:** `xdg-shell`, `viewporter`, `fractional-scale-v1`, `cursor-shape-v1` (with `tablet-unstable-v2`), `xdg-decoration-unstable-v1`, `xdg-activation-v1`, `text-input-unstable-v3`, and `xdg-toplevel-icon-v1`, which needs `wayland-protocols` 1.37 at build time; `build_native_linux.sh` requires it.
 - **Hide and show:** hiding destroys the `xdg_toplevel` role and showing creates a new one. Merely detaching the buffer leaves configures in flight that cannot be acknowledged safely.
 - **Scrolling:** wheels report notches. Touchpads set `DCOMP_WHEEL_FLAG_PRECISE` and report physical pixels, which scroll 1:1 without animation.
 - **Keys:** the virtual key is the key's unmodified keysym in the active layout. Only keypad keys follow NumLock.
-- **D-Bus:** the connection is made synchronously at startup because libdbus has no asynchronous connect; the XDG portal queries for theme and double-click time are asynchronous.
+- **D-Bus:** the connection is made synchronously at startup because libdbus has no asynchronous connect; the XDG portal queries for theme and double-click time are asynchronous. Reads and writes use zero timeouts and `POLLOUT`, so a stalled bus never blocks the window. The colour scheme is read with `Settings.Read`, which every portal version has. A change signal triggers a new read instead of being trusted, because the portal forwards the signals of all its backends. One read is in flight at a time; one that gets no reply is retried once.
 - **Limits of the platform:** a client cannot position itself or stay on top, and compositors do not say whether a window is minimized.
 
 ## 8. IME
@@ -179,6 +195,6 @@ After `dcomp_global_init`, two warm-ups run beside scene creation on the UI thre
 ## 10. Build and verification
 
 - `build-logic/` holds the Gradle conventions: toolchain, host platform, shims-first runtime classpath and publishing. `gradle/libs.versions.toml` is the only place with versions. `consumer-check` is a separate build that uses both.
-- `dcomp_testkit` contains the synthetic plane producer and the Windows capture helper. It uses only handles that any external renderer gets, and it is never published.
+- `dcomp_testkit` contains the synthetic plane producer and the Windows capture helper. It uses only handles that any external renderer gets, and it is never published. On WARP, the queue does not run work for a window that is not shown yet, so the synthetic producer does its GPU work on its own thread, which waits until the window is visible. The UI thread waits for that thread only for a bounded time.
 - `native.yml` builds and tests all four native libraries and is shared by CI and releases. Linux jobs run the harness in a headless sway session with software GLES, and check that the library needs nothing newer than glibc 2.35 and `GLIBCXX_3.4.30`. They compile with GCC 12 because GCC 13 headers reference newer libstdc++ symbols; linking libstdc++ statically would raise the glibc requirement instead.
-- Windows CI runners build, load the library and run unit tests. The harness needs a desktop session and GPU, so it is run on a real machine with `scripts/run_harness_suite.ps1`.
+- Windows CI runners build, load the library, and run the unit tests and `win_synth_underlay_test`, which fails instead of skipping when `COMPOSE_DCOMP_REQUIRE_SYNTH_TEST=1`. The harness needs a desktop session and GPU, so it is run on a real machine with `scripts/run_harness_suite.ps1`.

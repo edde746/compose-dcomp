@@ -6,8 +6,8 @@ import kotlinx.coroutines.withContext
 private const val SAMPLE_TEXT = "compose-dcomp \uD83D\uDE80 café 日本語 λ\nsecond line"
 
 internal val clipboardSuite = listOf(
-    HarnessTest("text round trip", ::windowsRoundTrip),
-    HarnessTest("text is exchanged with other Wayland clients", ::waylandExchange),
+    HarnessTest("text round trip", body = ::windowsRoundTrip),
+    HarnessTest("text is exchanged with other Wayland clients", body = ::waylandExchange),
 )
 
 private fun windowsRoundTrip() {

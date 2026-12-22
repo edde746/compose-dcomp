@@ -21,10 +21,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-      - name: Build
+      - name: Build and run the native tests
+        # Hosted runners have a desktop session, so the synthetic underlay's checks must run instead of skipping.
+        env:
+          COMPOSE_DCOMP_REQUIRE_SYNTH_TEST: "1"
         run: pwsh -NoProfile -File scripts/build_native.ps1 -Arch ${{ matrix.arch }}
-      - name: Unit tests, including loading the library and resolving its exports
-        run: ./gradlew.bat :shims:test :host:test "-Dcompose.dcomp.native.path=native/build/${{ matrix.arch }}/dcomp_host.dll"
+      - name: Unit tests, export check and ABI smoke test
+        run: ./gradlew.bat :shims:test :host:test :host:nativeSmokeTest "-Dcompose.dcomp.native.path=native/build/${{ matrix.arch }}/dcomp_host.dll"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ matrix.arch }}
@@ -54,8 +57,8 @@ jobs:
         run: ./scripts/build_native_linux.sh
       - name: Check X11 linkage and the glibc baseline
         run: ./scripts/check_linux_abi.sh native/build/${{ matrix.arch }}/libdcomp_host.so
-      - name: Unit tests, including loading the library and resolving its exports
-        run: ./gradlew :shims:test :host:test "-Dcompose.dcomp.native.path=native/build/${{ matrix.arch }}/libdcomp_host.so"
+      - name: Unit tests, export check and ABI smoke test
+        run: ./gradlew :shims:test :host:test :host:nativeSmokeTest "-Dcompose.dcomp.native.path=native/build/${{ matrix.arch }}/libdcomp_host.so"
       - name: Harness in a headless sway session with software GLES
         run: ./scripts/with_headless_sway.sh ./scripts/run_harness_linux.sh all
       - if: failure()

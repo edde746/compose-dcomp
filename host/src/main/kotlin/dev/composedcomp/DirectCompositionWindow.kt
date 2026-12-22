@@ -19,6 +19,11 @@ public data class DirectCompositionRunResult(
     public val isWarpAdapter: Boolean,
     /** Present only with [DirectCompositionConfig.enableDebugLayer]. */
     public val diagnostics: DirectCompositionDiagnostics?,
+    /**
+     * The reason of the last close request delivered to `onCloseRequest` before the window closed; `null` when it
+     * closed without one, by the application's own [DirectCompositionWindowState.close].
+     */
+    public val closeReason: DirectCompositionCloseReason?,
 )
 
 /** Graphics validation results, collected after the window was destroyed. */
@@ -50,7 +55,8 @@ public interface DirectCompositionWindowScope {
 
     /**
      * Recreates the graphics device and swapchain, as happens automatically after a device loss. Called from a frame
-     * or an input handler, it takes effect right after that returns.
+     * or an input handler, it takes effect right after that returns. Callable from any thread; does nothing once the
+     * window has ended.
      */
     public fun recreateGraphics(preferWarp: Boolean = false)
 
@@ -69,18 +75,23 @@ public interface DirectCompositionWindowScope {
         onAfterRecreate: () -> Unit = {},
     ): AutoCloseable
 
-    /** Reads plain text from the system clipboard (`null` if it has none). */
+    /**
+     * Reads plain text from the system clipboard, `null` if it has none or the window has ended. Callable from any
+     * thread.
+     */
     public fun getClipboardText(): String?
 
     /**
      * Writes plain text to the system clipboard. Returns `false` if the OS refused, for example because another
-     * application holds the clipboard, or on Wayland because the window has not received any input yet.
+     * application holds the clipboard, or on Wayland because the window has not received any input yet, and once the
+     * window has ended. Callable from any thread.
      */
     public fun setClipboardText(text: String): Boolean
 
     /**
      * Returns the client area as `[left, top, right, bottom]` in physical pixels: in screen coordinates on Windows,
-     * relative to the window itself on Wayland, which does not reveal window positions.
+     * relative to the window itself on Wayland, which does not reveal window positions. Callable from any thread;
+     * throws [IllegalStateException] once the window has ended.
      */
     public fun getClientRectScreenPx(): IntArray
 
@@ -143,10 +154,20 @@ public interface DirectCompositionWindowScope {
  * Exceptions thrown by application code go to [exceptionHandler] and the window keeps running, with two exceptions.
  * Whatever fails before [onReady] has returned, including the first frame of a window that starts visible, is thrown
  * from here without calling the handler. An exception that destroys the composition (thrown while composing or in an
- * effect) is given to the handler and then thrown from here, because Compose cannot continue after it.
+ * effect) is a [DirectCompositionCloseReason.Failure], because Compose cannot continue after it.
+ *
+ * On Windows, when the session ends (logoff, shutdown, restart: `WM_ENDSESSION`), the JVM is ended as for `SIGTERM`
+ * (shutdown hooks, or the application's own `TERM` handler) while the UI thread keeps running its tasks, as AWT does.
+ * The UI thread then never returns to the window: an application that handles `TERM` itself (`sun.misc.Signal.handle`)
+ * must end the JVM from there (`System.exit`, `Runtime.halt`). Closing the window alone leaves the process waiting
+ * until Windows ends it.
  *
  * @param onFramePresented called after each Compose frame that was drawn and presented. For bare commits, see
  * [DirectCompositionWindowScope.addOnFramePresentedListener].
+ * @param onCloseRequest called on the UI thread when the window should close: the user asked
+ * ([DirectCompositionCloseReason.User]), the window was lost ([DirectCompositionCloseReason.WindowLost]) or the host
+ * failed while running ([DirectCompositionCloseReason.Failure]). The window and the UI thread stay until the
+ * application calls [DirectCompositionWindowState.close].
  * @param onReady called once when the window is up and, if it starts visible, its first frame was requested.
  */
 public fun runDirectCompositionWindow(
@@ -154,7 +175,7 @@ public fun runDirectCompositionWindow(
     config: DirectCompositionConfig = DirectCompositionConfig(),
     exceptionHandler: DirectCompositionExceptionHandler = DirectCompositionExceptionHandler.Default,
     onFramePresented: ((FrameTelemetry) -> Unit)? = null,
-    onCloseRequest: () -> Unit = { state.close() },
+    onCloseRequest: (DirectCompositionCloseReason) -> Unit = { state.close() },
     onReady: ((DirectCompositionWindowScope) -> Unit)? = null,
     content: @Composable DirectCompositionWindowScope.() -> Unit,
 ): DirectCompositionRunResult {
@@ -194,7 +215,13 @@ public fun runDirectCompositionWindow(
             } else {
                 null
             }
-            return DirectCompositionRunResult(state.telemetry, state.adapterName, state.isWarpAdapter, diagnostics)
+            return DirectCompositionRunResult(
+                telemetry = state.telemetry,
+                adapterName = state.adapterName,
+                isWarpAdapter = state.isWarpAdapter,
+                diagnostics = diagnostics,
+                closeReason = session.closeReason,
+            )
         } finally {
             native.globalShutdown()
         }

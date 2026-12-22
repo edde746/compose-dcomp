@@ -337,6 +337,8 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
     if (!win || !win->egl_valid) return DCOMP_ERR_INVALID_ARG;
     // Hidden, or shown but not configured yet: attaching a buffer now is a fatal protocol error. Drop the frame.
     if (!win->configured) return DCOMP_OK;
+    // Everything fails once the compositor is gone. The next poll reports that; it is not a graphics failure.
+    if (wl_display_get_error(win->display) != 0) return DCOMP_OK;
     if (!make_current(win)) return DCOMP_ERR_DEVICE_LOST;
 
     // Size mapping is set with the buffer it belongs to, so a bare commit never stretches the previous frame.
@@ -357,6 +359,7 @@ DCOMP_API DcompResult dcomp_window_present_and_commit(DcompWindow* win, uint32_t
     wl_planes_before_parent_commit(win);
     if (!eglSwapBuffers(win->egl_display, win->egl_surface)) {
         const EGLint err = eglGetError();
+        if (wl_display_get_error(win->display) != 0) return DCOMP_OK; // see above
         std::fprintf(stderr, "[dcomp_host][wl] eglSwapBuffers failed: 0x%x\n", err);
         return err == EGL_CONTEXT_LOST ? DCOMP_ERR_DEVICE_LOST : DCOMP_ERR_DXGI;
     }
@@ -381,7 +384,8 @@ DCOMP_API DcompResult dcomp_window_recreate_graphics(DcompWindow* win, int32_t p
     if (!win) return DCOMP_ERR_INVALID_ARG;
     wl_egl_destroy(win);
     g_wl_state.prefer_software = (prefer_warp != 0);
-    return wl_egl_init(win);
+    const DcompResult result = wl_egl_init(win);
+    return wl_display_get_error(win->display) != 0 ? DCOMP_ERR_DISCONNECTED : result;
 }
 
 DCOMP_API DcompResult dcomp_window_get_adapter_name(

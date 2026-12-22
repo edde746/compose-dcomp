@@ -15,8 +15,6 @@ internal class HostTermination(
 ) {
     private var failure: Throwable? = null
 
-    val hasFailed: Boolean get() = failure != null
-
     /**
      * A host failure while the window runs (graphics, a window request, presenting). The first one is latched, native
      * work for the window stops at once, and then it's reported to [onException], which may close the window: the

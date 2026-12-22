@@ -13,6 +13,7 @@ private val RTL_LANGUAGES: Set<String> = setOf(
 )
 
 internal fun createPlatformLocaleDelegate(): PlatformLocaleDelegate = object : PlatformLocaleDelegate {
+    @Suppress("OVERRIDE_DEPRECATION")
     override val current: LocaleList
         get() = LocaleList(listOf(Locale(JavaLocale.getDefault())))
 }

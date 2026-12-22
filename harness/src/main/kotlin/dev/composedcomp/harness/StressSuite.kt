@@ -19,8 +19,8 @@ import kotlinx.coroutines.delay
 import kotlin.concurrent.thread
 
 internal val stressSuite = listOf(
-    HarnessTest("eight threads write state while the UI recomposes", ::concurrentStateWrites),
-    HarnessTest("windows open and close with a live producer thread", ::windowChurn),
+    HarnessTest("eight threads write state while the UI recomposes", body = ::concurrentStateWrites),
+    HarnessTest("windows open and close with a live producer thread", body = ::windowChurn),
 )
 
 private fun concurrentStateWrites() {

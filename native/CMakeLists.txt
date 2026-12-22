@@ -51,15 +51,28 @@ if(WIN32)
     set_target_properties(dcomp_host PROPERTIES PREFIX "")
 
     # Synthetic plane content and window capture for the sample and harness; never published.
-    add_library(dcomp_testkit SHARED testkit/testkit_win.cpp)
-    target_include_directories(dcomp_testkit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/testkit)
-    target_compile_definitions(dcomp_testkit PRIVATE
-        DCOMP_TESTKIT_BUILDING=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_link_libraries(dcomp_testkit PRIVATE d3d12 dxgi dxguid user32 gdi32)
+    add_library(dcomp_testkit SHARED testkit/testkit_win.cpp testkit/synth_underlay_win.cpp)
     set_target_properties(dcomp_testkit PROPERTIES PREFIX "")
 
+    # Compiles the underlay itself, with its fault-injection hooks; loads dcomp_testkit.dll only for the unload check.
+    add_executable(win_synth_underlay_test tests/win_synth_underlay_test.cpp testkit/synth_underlay_win.cpp)
+    target_compile_definitions(win_synth_underlay_test PRIVATE DCOMP_SYNTH_TEST_HOOKS=1)
+    add_dependencies(win_synth_underlay_test dcomp_testkit)
+
+    foreach(target dcomp_testkit win_synth_underlay_test)
+        target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/testkit)
+        target_compile_definitions(${target} PRIVATE
+            DCOMP_TESTKIT_BUILDING=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+        target_link_libraries(${target} PRIVATE d3d12 dxgi dxguid user32 gdi32)
+    endforeach()
+
+    enable_testing()
+    add_test(NAME win_synth_underlay_test COMMAND win_synth_underlay_test)
+    # 77: a session without DWM (a service's), where no composition swapchain can be created.
+    set_tests_properties(win_synth_underlay_test PROPERTIES SKIP_RETURN_CODE 77)
+
     if(MSVC)
-        foreach(target dcomp_host dcomp_testkit)
+        foreach(target dcomp_host dcomp_testkit win_synth_underlay_test)
             target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /EHsc)
         endforeach()
     endif()
@@ -113,11 +126,14 @@ elseif(UNIX AND NOT APPLE)
     add_wayland_protocol("staging/xdg-activation/xdg-activation-v1.xml" "xdg-activation-v1")
     add_wayland_protocol("unstable/text-input/text-input-unstable-v3.xml" "text-input-unstable-v3")
 
-    # Optional xdg-toplevel-icon-v1 (present in wayland-protocols >= 1.37)
+    # Without xdg-toplevel-icon-v1 (wayland-protocols >= 1.37) the library builds but never sets a window icon.
+    option(DCOMP_REQUIRE_XDG_TOPLEVEL_ICON "Fail unless wayland-protocols has xdg-toplevel-icon-v1" OFF)
     set(HAS_XDG_TOPLEVEL_ICON 0)
     if(EXISTS "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml")
         add_wayland_protocol("staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml" "xdg-toplevel-icon-v1")
         set(HAS_XDG_TOPLEVEL_ICON 1)
+    elseif(DCOMP_REQUIRE_XDG_TOPLEVEL_ICON)
+        message(FATAL_ERROR "${WAYLAND_PROTOCOLS_DIR} has no xdg-toplevel-icon-v1: install wayland-protocols >= 1.37")
     endif()
 
     add_library(wl_protocols STATIC ${WL_PROTOCOL_SOURCES})
@@ -176,6 +192,11 @@ elseif(UNIX AND NOT APPLE)
     target_compile_options(wl_keymap_test PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers)
     target_link_libraries(wl_keymap_test PRIVATE PkgConfig::WAYLAND_DEPS)
     add_test(NAME wl_keymap_test COMMAND wl_keymap_test)
+
+    # The harness's stand-in for a version-1 Settings portal
+    add_executable(wl_fake_portal tests/wl_fake_portal.cpp)
+    target_compile_options(wl_fake_portal PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wl_fake_portal PRIVATE PkgConfig::WAYLAND_DEPS)
 else()
     message(FATAL_ERROR "Unsupported platform: compose-dcomp native host targets Windows and Linux (Wayland).")
 endif()

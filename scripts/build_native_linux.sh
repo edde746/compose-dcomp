@@ -11,7 +11,8 @@ case "$(uname -m)" in
 esac
 BUILD_DIR="$REPO_ROOT/native/build/$ARCH"
 
-cmake -S "$REPO_ROOT/native" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG"
+cmake -S "$REPO_ROOT/native" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" \
+    -DDCOMP_REQUIRE_XDG_TOPLEVEL_ICON=ON
 cmake --build "$BUILD_DIR"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
 ls -lh "$BUILD_DIR"/*.so

@@ -19,7 +19,7 @@ import dev.composedcomp.UnsafeNativeHandleApi
 import kotlin.math.abs
 
 internal val imeSuite = listOf(
-    HarnessTest("IMM32 follows the focused text field", ::imm32Lifecycle),
+    HarnessTest("IMM32 follows the focused text field", body = ::imm32Lifecycle),
     HarnessTest("composition through the compositor's input method") {
         if (isWindows) skip("Wayland only")
         skip("needs an input method (fcitx5/ibus) in the session; verify by hand")

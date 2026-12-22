@@ -37,6 +37,12 @@
 
 constexpr uint32_t kWlMaxIconDimension = 4096;
 
+struct WlTouchContact {
+    float x_px{0.0f};
+    float y_px{0.0f};
+    uint32_t serial{0};
+};
+
 struct WlShmBuffer {
     wl_buffer* buffer{nullptr};
     void* data{nullptr}; // premultiplied ARGB8888, tightly packed
@@ -156,7 +162,10 @@ struct DcompWindow {
     wl_surface* cursor_surface{nullptr};
     uint32_t pointer_enter_serial{0};
     uint32_t last_input_serial{0};
-    // Latest press that is still held (0 = none); move/resize/menu requests need its serial.
+    // Serials of the held mouse buttons, by DCOMP_MOUSE_BUTTON_* (0 = up).
+    uint32_t button_serials[DCOMP_MOUSE_BUTTON_FORWARD + 1]{};
+    // The held press the host accepted last (0 = none); move/resize/menu requests use its serial. A press the host
+    // drops, because another pointer source owns the scene, must not take the serial from a title drag.
     uint32_t press_serial{0};
     bool press_is_touch{false};
     int32_t press_id{0};
@@ -245,7 +254,7 @@ struct DcompWindow {
     int32_t axis_v120[2]{};
     uint32_t axis_source{WL_POINTER_AXIS_SOURCE_WHEEL};
     uint32_t axis_time_ms{0};
-    std::unordered_map<int32_t, std::pair<float, float>> active_touches;
+    std::unordered_map<int32_t, WlTouchContact> active_touches;
 
     // Frame pacing
     bool frame_ready{true};
@@ -283,7 +292,11 @@ void wl_egl_destroy(DcompWindow* win);
 void wl_egl_cancel_frame_callback(DcompWindow* win);
 void wl_portal_init(DcompWindow* win);
 void wl_portal_destroy(DcompWindow* win);
-int wl_portal_get_fd(DcompWindow* win);
+// The portal connection's fd (-1 for none) and the poll events it waits for.
+int wl_portal_get_fd(DcompWindow* win, short& out_events);
+// Milliseconds until the portal has something to do without input (a reply deadline, a retry), or -1 for never.
+int wl_portal_timeout_ms(DcompWindow* win);
+// Reads and writes what the connection can without blocking and runs what is due; emits THEME_CHANGED.
 void wl_portal_dispatch(DcompWindow* win);
 
 void wl_planes_reposition_all(DcompWindow* win);

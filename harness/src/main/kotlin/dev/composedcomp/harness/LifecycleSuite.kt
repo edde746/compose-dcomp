@@ -21,11 +21,8 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import dev.composedcomp.ClientSideWindowFrame
-import dev.composedcomp.DirectCompositionExceptionHandler
 import dev.composedcomp.DirectCompositionWindowScope
-import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.WindowPlacementMode
-import dev.composedcomp.runDirectCompositionWindow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -38,14 +35,12 @@ import kotlinx.coroutines.yield
 import kotlin.coroutines.EmptyCoroutineContext
 
 internal val lifecycleSuite = listOf(
-    HarnessTest("Dispatchers.Main works before, during and between windows", ::mainDispatcher),
-    HarnessTest("effects run their finally blocks when the window closes", ::effectsAreCancelledOnClose),
-    HarnessTest("draw and input exceptions are reported and survived", ::survivableExceptions),
-    HarnessTest("an uncaught effect exception is reported and ends the window", { fatalException(inEffect = true) }),
-    HarnessTest("an uncaught composition exception is reported and ends the window", { fatalException(inEffect = false) }),
-    HarnessTest("content keeps its state across chrome and fullscreen changes", ::contentIdentity),
-    HarnessTest("bare commits are not counted as drawn frames", ::bareCommits),
-    HarnessTest("a busy main dispatcher does not starve frames", ::yieldLoop),
+    HarnessTest("Dispatchers.Main works before, during and between windows", body = ::mainDispatcher),
+    HarnessTest("effects run their finally blocks when the window closes", body = ::effectsAreCancelledOnClose),
+    HarnessTest("draw and input exceptions are reported and survived", body = ::survivableExceptions),
+    HarnessTest("content keeps its state across chrome and fullscreen changes", body = ::contentIdentity),
+    HarnessTest("bare commits are not counted as drawn frames", body = ::bareCommits),
+    HarnessTest("a busy main dispatcher does not starve frames", body = ::yieldLoop),
 )
 
 private fun mainDispatcher() {
@@ -145,30 +140,6 @@ private fun survivableExceptions() {
         eventually("the input exception") { "expected input" in reported }
         awaitNewFrame("a frame after the input exception") { color.value = Color.White }
     }
-}
-
-private fun fatalException(inEffect: Boolean) {
-    val boom = IllegalStateException("expected fatal")
-    val explode = mutableStateOf(false)
-    val state = DirectCompositionWindowState(initialTitle = "compose-dcomp harness")
-    val handled = mutableListOf<Throwable>()
-    val thrown = runCatching {
-        runDirectCompositionWindow(
-            state = state,
-            config = harnessConfig(),
-            exceptionHandler = DirectCompositionExceptionHandler { handled += it },
-            // Later than startup, whose exceptions bypass the handler.
-            onReady = { explode.value = true },
-        ) {
-            Box(Modifier.fillMaxSize().background(PanelColor))
-            if (explode.value) {
-                if (inEffect) LaunchedEffect(Unit) { throw boom } else throw boom
-            }
-        }
-    }.exceptionOrNull()
-    check(handled.any { it === boom }) { "The handler got $handled" }
-    check(generateSequence(thrown) { it.cause }.any { it === boom }) { "runDirectCompositionWindow ended with $thrown" }
-    harnessWindow { awaitShown() } // the process can still open windows
 }
 
 private fun contentIdentity() {

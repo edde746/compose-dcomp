@@ -24,30 +24,34 @@ import dev.composedcomp.DirectCompositionWindowScope
 import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.FrameTelemetry
 import dev.composedcomp.UnsafeNativeHandleApi
+import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal val windowSuite = listOf(
-    HarnessTest("title, icon, dark title bar and topmost reach the OS", ::osProperties),
-    HarnessTest("client size is clamped to min and max", ::minMaxClamp),
-    HarnessTest("DPI change updates density and size", ::dpiChange),
-    HarnessTest("placement restored before run applies to the first frame", ::initialPlacement),
-    HarnessTest("maximized start has no normal-size frame", ::maximizedStart),
-    HarnessTest("maximized round trip keeps the restore size", { roundTrip(WindowPlacementMode.Maximized) }),
-    HarnessTest("fullscreen round trip keeps the restore size", { roundTrip(WindowPlacementMode.Fullscreen) }),
-    HarnessTest("fullscreen to maximized to normal keeps the restore size", ::fullscreenToMaximized),
-    HarnessTest("fullscreen to minimized to normal keeps the restore rect", ::fullscreenToMinimized),
-    HarnessTest("maximized borderless window stays in the work area", ::borderlessMaximize),
-    HarnessTest("off-screen placement comes back, on-screen slivers do not move", ::offScreenPlacement),
-    HarnessTest("hide and show", ::hideAndShow),
-    HarnessTest("rapid hide and show ends visible", ::rapidHideAndShow),
-    HarnessTest("hiding from a key press while animating, then showing again", ::hideFromInput),
-    HarnessTest("minimize request never stops drawing on Wayland", ::waylandMinimizeIsAdvisory),
-    HarnessTest("hiding from the first frame callback keeps the window hidden", ::hideInFirstFrame),
-    HarnessTest("an exception in the first frame callback ends the window", ::firstFrameFailure),
+    HarnessTest("title, dark title bar and topmost reach the OS", body = ::osProperties),
+    HarnessTest("small and big icons are set apart and never leak", body = ::win32Icons),
+    HarnessTest("icon sizes on a Wayland toplevel", body = ::waylandIconSizes),
+    HarnessTest("client size is clamped to min and max", body = ::minMaxClamp),
+    HarnessTest("DPI change updates density and size", body = ::dpiChange),
+    HarnessTest("placement restored before run applies to the first frame", body = ::initialPlacement),
+    HarnessTest("maximized start has no normal-size frame", body = ::maximizedStart),
+    HarnessTest("maximized round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Maximized) }),
+    HarnessTest("fullscreen round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Fullscreen) }),
+    HarnessTest("fullscreen to maximized to normal keeps the restore size", body = ::fullscreenToMaximized),
+    HarnessTest("fullscreen to minimized to normal keeps the restore rect", body = ::fullscreenToMinimized),
+    HarnessTest("maximized borderless window stays in the work area", body = ::borderlessMaximize),
+    HarnessTest("off-screen placement comes back, on-screen slivers do not move", body = ::offScreenPlacement),
+    HarnessTest("hide and show", body = ::hideAndShow),
+    HarnessTest("rapid hide and show ends visible", body = ::rapidHideAndShow),
+    HarnessTest("hiding from a key press while animating, then showing again", body = ::hideFromInput),
+    HarnessTest("minimize request never stops drawing on Wayland", body = ::waylandMinimizeIsAdvisory),
+    HarnessTest("hiding from the first frame callback keeps the window hidden", body = ::hideInFirstFrame),
+    HarnessTest("an exception in the first frame callback ends the window", body = ::firstFrameFailure),
 )
 
 private fun harnessState(
@@ -83,10 +87,48 @@ private fun osProperties() {
         windowState.alwaysOnTop = false
         eventually("not topmost") { !isTopmost() }
 
-        val iconBefore = Win32.windowIcon(hwnd)
-        windowState.setIconBgra(ByteArray(32 * 32 * 4) { 0x7F }, 32, 32)
-        eventually("the custom icon") { Win32.windowIcon(hwnd).let { it != 0L && it != iconBefore } }
     }
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun win32Icons() {
+    windowsOnly()
+    var last = emptyList<Long>()
+    harnessWindow {
+        awaitShown()
+        val hwnd = nativeSurfaceHandle
+        fun big() = Win32.windowIcon(hwnd, big = true)
+        fun small() = Win32.windowIcon(hwnd, big = false)
+
+        val initial = big()
+        windowState.setIconBgra(solidIcon(32, 32, 0x40), 32, 32)
+        eventually("both icons from one image") { big() != 0L && big() != initial && small() != 0L && small() != big() }
+        val bothBig = big()
+        val bothSmall = small()
+        windowState.setIconBgra(solidIcon(16, 16, 0x80), 16, 16, WindowIconSize.Small)
+        eventually("the small icon alone") { small() != 0L && small() != bothSmall }
+        check(big() == bothBig) { "Setting the small icon replaced the big one" }
+        val ownSmall = small()
+        windowState.setIconBgra(solidIcon(32, 32, 0xC0), 32, 32, WindowIconSize.Big)
+        eventually("the big icon alone") { big() != 0L && big() != bothBig }
+        check(small() == ownSmall) { "Setting the big icon replaced the small one" }
+
+        // The icons are USER objects and their bitmaps GDI objects.
+        val userBefore = Win32.guiObjects(user = true)
+        val gdiBefore = Win32.guiObjects(user = false)
+        repeat(40) {
+            windowState.setIconBgra(solidIcon(32, 32, it), 32, 32)
+            windowState.setIconBgra(solidIcon(16, 16, it), 16, 16, WindowIconSize.Small)
+            windowState.setIconBgra(solidIcon(32, 32, it), 32, 32, WindowIconSize.Big)
+            delay(5L)
+        }
+        eventually("120 replaced icons to be freed") {
+            Win32.guiObjects(user = true) - userBefore <= 2 && Win32.guiObjects(user = false) - gdiBefore <= 2
+        }
+        last = listOf(big(), small())
+        check(last.all(Win32::isIconAlive)) { "The window's icons are not live: $last" }
+    }
+    check(last.none(Win32::isIconAlive)) { "The window's icons outlived it" }
 }
 
 private fun minMaxClamp() {

@@ -14,6 +14,21 @@ public enum class WindowSystemTheme {
     Dark,
 }
 
+/**
+ * Which of a window's icons [DirectCompositionWindowState.setIconBgra] replaces.
+ *
+ * - Windows: the window's two icon slots. [Small] is `ICON_SMALL`, which the title bar shows (`SM_CXSMICON`, 16 px at
+ *   100 %); [Big] is `ICON_BIG`, which the taskbar button and Alt+Tab show (`SM_CXICON`, 32 px at 100 %); [Both] sets
+ *   the two from one image. Which slot the shell shows where, and how it scales it, is the shell's choice.
+ * - Wayland: a toplevel has one icon, set through `xdg_toplevel_icon_v1` when the compositor offers it (otherwise the
+ *   call changes nothing). [Small] leaves it as it is; [Big] and [Both] replace it.
+ */
+public enum class WindowIconSize {
+    Both,
+    Small,
+    Big,
+}
+
 public enum class WindowPlacementMode {
     Normal,
     Minimized,
@@ -61,11 +76,11 @@ internal interface WindowBackend {
     fun setAlwaysOnTop(enabled: Boolean)
     fun setDarkTitleBar(enabled: Boolean)
     fun setMinMaxSize(limits: WindowSizeLimits)
-    fun setIcon(icon: WindowIcon)
+    fun setIcon(icon: WindowIcon, size: WindowIconSize)
     fun setClientBounds(bounds: WindowClientBounds)
     fun restorePlacement(snapshot: WindowPlacementSnapshot)
 
-    /** Current placement, or `null` before the native window exists. */
+    /** Current placement, the last one of a window that was lost or failed, or `null` before the window exists. */
     fun capturePlacement(): WindowPlacementSnapshot?
 
     /** [DirectCompositionWindowState.visibility] changed. */
@@ -118,7 +133,11 @@ public class DirectCompositionWindowState(
         private set
 
     @Volatile
-    internal var icon: WindowIcon? = null
+    internal var smallIcon: WindowIcon? = null
+        private set
+
+    @Volatile
+    internal var bigIcon: WindowIcon? = null
         private set
 
     private var titleState by mutableStateOf(initialTitle)
@@ -218,6 +237,15 @@ public class DirectCompositionWindowState(
     public var systemTheme: WindowSystemTheme by mutableStateOf(WindowSystemTheme.Unknown)
         internal set
 
+    /**
+     * The OS shell's own colour scheme, tracked live as [systemTheme] is: on Windows the taskbar's and Start's
+     * (`SystemUsesLightTheme`), which the user can set apart from the apps' ([systemTheme], `AppsUseLightTheme`), and
+     * which an icon on the taskbar is seen against; on Linux the same as [systemTheme]. Compose's
+     * `isSystemInDarkTheme()` follows [systemTheme]; this one is for what the shell shows, such as the window's icons.
+     */
+    public var shellTheme: WindowSystemTheme by mutableStateOf(WindowSystemTheme.Unknown)
+        internal set
+
     /** OS double-click interval in milliseconds (Windows `GetDoubleClickTime`, Linux XDG Portal). */
     public var doubleClickTimeoutMillis: Long by mutableStateOf(400L)
         internal set
@@ -266,8 +294,26 @@ public class DirectCompositionWindowState(
         liveBackend()?.setMinMaxSize(limits)
     }
 
-    /** Sets the window icon from tightly packed 8-bit BGRA pixels. */
+    /**
+     * Sets both of the window's icons ([WindowIconSize.Both]) to [bgraPixels], as the sized overload does.
+     *
+     * With the sized overload beside it, an untyped callable reference (`val setter = state::setIconBgra`) is
+     * ambiguous; give it the function type it needs: `val setter: (ByteArray, Int, Int) -> Unit = state::setIconBgra`.
+     */
     public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int) {
+        setIconBgra(bgraPixels, width, height, WindowIconSize.Both)
+    }
+
+    /**
+     * Sets the window's [size] icon ([WindowIconSize]) to [bgraPixels], `width × height` straight-alpha BGRA.
+     *
+     * The image is handed over at its own size, which the shell scales to whatever size it shows the icon at: on
+     * Windows, give each slot an image of its metric at the window's DPI (`SM_CXSMICON` for [WindowIconSize.Small],
+     * `SM_CXICON` for [WindowIconSize.Big]; 16 and 32 px at 100 %) and set it again when [dpiScale] changes. On Wayland
+     * a non-square image is centred in a transparent square, as `xdg_toplevel_icon_v1` takes square buffers only, and
+     * the call changes nothing on a compositor without that protocol.
+     */
+    public fun setIconBgra(bgraPixels: ByteArray, width: Int, height: Int, size: WindowIconSize) {
         require(width in 1..MAX_ICON_DIMENSION && height in 1..MAX_ICON_DIMENSION) {
             "Icon dimensions must be in 1..$MAX_ICON_DIMENSION, got ${width}x$height"
         }
@@ -276,8 +322,9 @@ public class DirectCompositionWindowState(
             "BGRA buffer too small (${bgraPixels.size} bytes) for ${width}x$height (need $requiredBytes)"
         }
         val icon = WindowIcon(bgraPixels.copyOf(requiredBytes), width, height)
-        this.icon = icon
-        liveBackend()?.setIcon(icon)
+        if (size != WindowIconSize.Big) smallIcon = icon
+        if (size != WindowIconSize.Small) bigIcon = icon
+        liveBackend()?.setIcon(icon, size)
     }
 
     /**

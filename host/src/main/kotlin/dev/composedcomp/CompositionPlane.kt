@@ -15,6 +15,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import dev.composedcomp.internal.DcompAbi
 import dev.composedcomp.internal.DcompNative
+import dev.composedcomp.internal.Win32UiDispatcher
 import java.lang.foreign.MemorySegment
 
 /**
@@ -55,7 +56,8 @@ public sealed interface CompositionPlane : AutoCloseable {
     public fun setContentSizePx(width: Int, height: Int)
 
     /**
-     * Raw `IDCompositionVisual2*` on Windows, `wl_surface*` on Wayland; 0 once the plane is closed.
+     * Raw `IDCompositionVisual2*` on Windows, `wl_surface*` on Wayland; 0 once the plane is closed or its window has
+     * ended. Readable from any thread.
      *
      * Windows: the handle changes when graphics are recreated. References to the old visual must be released in
      * `onBeforeRelease` ([DirectCompositionWindowScope.addGraphicsLifecycleListener]).
@@ -72,6 +74,10 @@ public sealed interface CompositionPlane : AutoCloseable {
      * Shows an external `IDXGISwapChain*` (created via `CreateSwapChainForComposition`) in this plane; 0 detaches it.
      *
      * Windows only. On Wayland it throws: render into [nativeVisualHandle] instead.
+     *
+     * On the software adapter (WARP), Windows may take no frame from a window that is hidden or minimized. Present and
+     * GPU waits of your swap chain can then block until it shows, so do them off the UI thread or hold frames until
+     * then.
      */
     @UnsafeNativeHandleApi
     public fun attachDxgiSwapChain(swapChainPtr: Long)
@@ -82,12 +88,14 @@ internal class NativeCompositionPlane(
     private val handle: MemorySegment,
     override val layer: CompositionPlaneLayer,
     private val isWayland: Boolean,
+    /** False once the window is lost, failed or closing: requests to the plane are then skipped. */
+    private val isLive: () -> Boolean,
+    private val dispatcher: Win32UiDispatcher,
     private val requireUiThread: () -> Unit,
     private val onVisualDirty: () -> Unit,
     private val onClosed: (NativeCompositionPlane) -> Unit,
 ) : CompositionPlane {
 
-    @Volatile
     private var closed = false
     private var visible = true
     private var bounds: Rect? = null
@@ -101,6 +109,7 @@ internal class NativeCompositionPlane(
         set(value) {
             if (closed || visible == value) return
             requireUiThread()
+            if (!isLive()) return
             applied(native.setPlaneVisible(handle, value), "dcomp_plane_set_visible")
             visible = value
         }
@@ -108,6 +117,7 @@ internal class NativeCompositionPlane(
     override fun setBounds(boundsPx: Rect, clipPx: Rect) {
         if (closed || (boundsPx == bounds && clipPx == clip)) return
         requireUiThread()
+        if (!isLive()) return
         val result = native.setPlaneBounds(
             plane = handle,
             x = boundsPx.left,
@@ -128,12 +138,14 @@ internal class NativeCompositionPlane(
         require(width >= 0 && height >= 0) { "Content size must be non-negative, got ${width}x$height" }
         if (closed) return
         requireUiThread()
+        if (!isLive()) return
         applied(native.setPlaneContentSize(handle, width, height), "dcomp_plane_set_content_size")
     }
 
     @UnsafeNativeHandleApi
     override val nativeVisualHandle: Long
-        get() = if (closed) 0L else native.getPlaneNativeVisual(handle)
+        // On the UI thread, which is where the plane is destroyed.
+        get() = dispatcher.callOnUiThread(0L) { if (closed || !isLive()) 0L else native.getPlaneNativeVisual(handle) }
 
     @UnsafeNativeHandleApi
     override fun attachDxgiSwapChain(swapChainPtr: Long) {
@@ -144,6 +156,7 @@ internal class NativeCompositionPlane(
         }
         if (closed) return
         requireUiThread()
+        if (!isLive()) return
         applied(native.setPlaneSwapchain(handle, swapChainPtr), "dcomp_plane_set_content_swapchain")
     }
 

@@ -12,12 +12,21 @@ New-Item -ItemType Directory -Force $logDir | Out-Null
 
 $taskName = "ComposeDcompRun_" + ([Guid]::NewGuid().ToString("N").Substring(0, 8))
 $exitFile = "$LogPath.exit"
+$pidFile = "$LogPath.pid"
 if (Test-Path $LogPath) { Remove-Item $LogPath -Force }
 if (Test-Path $exitFile) { Remove-Item $exitFile -Force }
+if (Test-Path $pidFile) { Remove-Item $pidFile -Force }
+
+# schtasks /End stops only the wrapper and would leave the JVM it started running.
+function Stop-ProcessTree([int]$ProcessId) {
+    Get-CimInstance Win32_Process -Filter "ParentProcessId=$ProcessId" | ForEach-Object { Stop-ProcessTree $_.ProcessId }
+    Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 $wrapper = Join-Path $logDir "_wrapper_$taskName.ps1"
 $wrapperText = @"
 `$ErrorActionPreference = "Continue"
+Set-Content -Path "$pidFile" -Value `$PID -NoNewline
 try {
     & "$ScriptPath" *> "$LogPath"
     `$code = `$LASTEXITCODE
@@ -47,6 +56,7 @@ try {
     while (-not (Test-Path $exitFile)) {
         if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
             & schtasks.exe /Query /TN $taskName /FO LIST /V
+            if (Test-Path $pidFile) { Stop-ProcessTree ([int](Get-Content $pidFile -Raw).Trim()) }
             & schtasks.exe /End /TN $taskName 2>$null | Out-Null
             if (Test-Path $LogPath) { Get-Content $LogPath }
             throw "Interactive task timed out after ${TimeoutSec}s"
@@ -58,5 +68,5 @@ try {
     exit $code
 } finally {
     & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
-    Remove-Item $wrapper, $exitFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $wrapper, $exitFile, $pidFile -Force -ErrorAction SilentlyContinue
 }

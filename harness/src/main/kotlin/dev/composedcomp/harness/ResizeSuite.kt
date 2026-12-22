@@ -15,8 +15,8 @@ import kotlinx.coroutines.yield
 private const val INSET = 40
 
 internal val resizeSuite = listOf(
-    HarnessTest("every resize step shows Compose and underlay at the new size", ::resizeSteps),
-    HarnessTest("screenshots taken mid-resize are never torn", ::resizeIsAtomic),
+    HarnessTest("every resize step shows Compose and underlay at the new size", body = ::resizeSteps),
+    HarnessTest("screenshots taken mid-resize are never torn", body = ::resizeIsAtomic),
 )
 
 // Grows, then shrinks, with no two consecutive sizes equal.

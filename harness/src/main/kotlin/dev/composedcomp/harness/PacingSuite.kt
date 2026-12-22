@@ -19,8 +19,8 @@ import kotlinx.coroutines.delay
 private const val INSET = 60
 
 internal val pacingSuite = listOf(
-    HarnessTest("animation is paced to the display", ::animationPacing),
-    HarnessTest("static UI draws nothing while an underlay animates", ::idleIsFree),
+    HarnessTest("animation is paced to the display", body = ::animationPacing),
+    HarnessTest("static UI draws nothing while an underlay animates", body = ::idleIsFree),
 )
 
 private fun animationPacing() {

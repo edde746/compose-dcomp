@@ -79,7 +79,11 @@ class NativeImeControllerTest {
     }
 
     /** A real Compose scene whose platform context routes text input to a [NativeImeController]. */
-    private class ImeScene(usesSurroundingText: Boolean = true, content: @Composable (Modifier) -> Unit) : AutoCloseable {
+    private class ImeScene(
+        usesSurroundingText: Boolean = true,
+        requestFocus: Boolean = true,
+        content: @Composable (Modifier) -> Unit,
+    ) : AutoCloseable {
         init {
             registerSkikoComposeImplementation()
         }
@@ -103,7 +107,7 @@ class NativeImeControllerTest {
             scene.setContent {
                 val focus = remember { FocusRequester() }
                 content(Modifier.fillMaxWidth().focusRequester(focus))
-                LaunchedEffect(Unit) { focus.requestFocus() }
+                LaunchedEffect(Unit) { if (requestFocus) focus.requestFocus() }
             }
             settle()
         }
@@ -115,6 +119,8 @@ class NativeImeControllerTest {
             scene.measureAndLayout()
             scene.draw(canvas)
         }
+
+        fun pressEscape(): Boolean = controller.cancelPreedit()
 
         fun clickAtTextStart() {
             timeMillis += 1_000
@@ -330,6 +336,29 @@ class NativeImeControllerTest {
 
         update(preedit = "き", cursor = 1)
         assertEquals("きabc か", field.text)
+    }
+
+    @Test
+    fun `Escape discards the preedit and resets the native IME only while composing`() {
+        ImeScene(requestFocus = false) { }.use { assertFalse(it.pressEscape(), "no session: nothing to cancel") }
+        withBothFields("ab", TextRange(1)) { field ->
+            assertFalse(pressEscape(), "no preedit: Escape goes on to the scene")
+            assertTrue(backend.resets.isEmpty())
+
+            update(preedit = "か", cursor = 1)
+            assertEquals("aかb", field.text)
+            // TextFieldValue fields ignore a change back to the value they last composed.
+            settle()
+            assertTrue(pressEscape())
+            assertEquals("ab", field.text)
+            assertNull(field.composition)
+            assertEquals(TextRange(1), field.selection)
+            assertEquals(listOf(backend.sessionId), backend.resets)
+
+            settle()
+            assertFalse(pressEscape(), "the next Escape is an ordinary key")
+            assertEquals(listOf(backend.sessionId), backend.resets)
+        }
     }
 
     @Test

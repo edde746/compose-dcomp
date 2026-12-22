@@ -19,16 +19,16 @@ import kotlinx.coroutines.delay
 private const val INSET = 40
 
 internal val planesSuite = listOf(
-    HarnessTest("underlay fills its slot behind Compose", { underlayFillsSlot(preferWarp = false) }),
-    HarnessTest("the same on the software adapter", { underlayFillsSlot(preferWarp = true) }),
-    HarnessTest("overlay is above Compose, clipped and hideable", ::overlayClipAndVisibility),
-    HarnessTest("a plane without bounds is not shown", ::planeWithoutBoundsIsHidden),
-    HarnessTest("partly clipped content is cropped, not squashed", ::clippedContentIsCropped),
-    HarnessTest("content is scaled to the plane bounds", ::contentIsScaled),
-    HarnessTest("z-order survives creation order and visibility toggles", ::zOrder),
-    HarnessTest("a hidden plane stays hidden while its producer renders", ::hiddenPlaneStaysHidden),
-    HarnessTest("closing while the producer thread renders", ::closeWhileRendering),
-    HarnessTest("attachDxgiSwapChain is rejected on Wayland", ::swapChainRejectedOnWayland),
+    HarnessTest("underlay fills its slot behind Compose", body = { underlayFillsSlot(preferWarp = false) }),
+    HarnessTest("the same on the software adapter", body = { underlayFillsSlot(preferWarp = true) }),
+    HarnessTest("overlay is above Compose, clipped and hideable", body = ::overlayClipAndVisibility),
+    HarnessTest("a plane without bounds is not shown", body = ::planeWithoutBoundsIsHidden),
+    HarnessTest("partly clipped content is cropped, not squashed", body = ::clippedContentIsCropped),
+    HarnessTest("content is scaled to the plane bounds", body = ::contentIsScaled),
+    HarnessTest("z-order survives creation order and visibility toggles", body = ::zOrder),
+    HarnessTest("a hidden plane stays hidden while its producer renders", body = ::hiddenPlaneStaysHidden),
+    HarnessTest("closing while the producer thread renders", body = ::closeWhileRendering),
+    HarnessTest("attachDxgiSwapChain is rejected on Wayland", body = ::swapChainRejectedOnWayland),
 )
 
 private fun underlayFillsSlot(preferWarp: Boolean) {

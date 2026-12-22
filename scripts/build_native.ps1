@@ -1,3 +1,4 @@
+# Builds dcomp_host.dll and dcomp_testkit.dll into native/build/<x64|arm64>/ and tests them if this machine can run them.
 param(
     [string]$Config = "Release",
     [ValidateSet("x64", "arm64")][string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" })
@@ -66,4 +67,9 @@ foreach ($name in "dcomp_host.dll", "dcomp_testkit.dll") {
         throw ("{0} was built for PE machine 0x{1:x4}, expected 0x{2:x4}" -f $dll, $machine, $expectedMachine)
     }
     Get-Item $dll | Select-Object FullName, Length, LastWriteTime
+}
+
+if (($Arch -eq "arm64") -eq $hostIsArm64) {
+    & ctest --test-dir $buildDir --output-on-failure --verbose
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

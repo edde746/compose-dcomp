@@ -25,6 +25,11 @@ public class SyntheticSurface private constructor(
     private var lastPhase = 0f
     private var lifecycle: AutoCloseable? = null
 
+    /** The `IDXGISwapChain*` on Windows; 0 on Wayland and once closed. */
+    @UnsafeNativeHandleApi
+    public val swapChainHandle: Long
+        get() = synchronized(lock) { handle?.takeIf { TestkitNative.isWindows }?.let(TestkitNative::swapchain) ?: 0L }
+
     /** Frames presented so far, across graphics recreation. */
     public val presentCount: Long
         get() = synchronized(lock) { retiredPresents + (handle?.let(TestkitNative::presentCount) ?: 0L) }
@@ -48,7 +53,8 @@ public class SyntheticSurface private constructor(
             // smaller buffer is presented, grow after the larger one.
             plane.setContentSizePx(minWidth, minHeight)
             if (TestkitNative.resize(synth, widthPx, heightPx) != TestkitNative.OK) return
-            TestkitNative.renderFrame(synth, lastPhase)
+            // The Windows producer presents its latest frame at the new size by itself.
+            if (!TestkitNative.isWindows) TestkitNative.renderFrame(synth, lastPhase)
             if (minWidth != widthPx || minHeight != heightPx) {
                 plane.setContentSizePx(widthPx, heightPx)
                 if (!TestkitNative.isWindows) TestkitNative.renderFrame(synth, lastPhase)
@@ -56,7 +62,10 @@ public class SyntheticSurface private constructor(
         }
     }
 
-    /** Draws and presents one frame. Returns `false` when closed or while the GPU device is lost. */
+    /**
+     * Draws and presents one frame. Returns `false` when closed or while the GPU device is lost. On Windows this only
+     * requests the frame; with software rendering it is presented once the window is visible and not minimized.
+     */
     public fun renderFrame(phaseSeconds: Float): Boolean = synchronized(lock) {
         lastPhase = phaseSeconds
         val synth = handle ?: return false
@@ -73,13 +82,11 @@ public class SyntheticSurface private constructor(
         synchronized(lock) {
             plane.setContentSizePx(widthPx, heightPx)
             if (TestkitNative.isWindows) {
-                val synth = TestkitNative.createForDevice(scope.d3d12DeviceHandle, widthPx, heightPx)
+                val synth = TestkitNative.create(scope.nativeSurfaceHandle, scope.d3d12DeviceHandle, widthPx, heightPx)
                 handle = synth
                 plane.attachDxgiSwapChain(TestkitNative.swapchain(synth))
             } else {
-                handle = TestkitNative.createForSurface(
-                    scope.nativeDisplayHandle, plane.nativeVisualHandle, widthPx, heightPx,
-                )
+                handle = TestkitNative.create(scope.nativeDisplayHandle, plane.nativeVisualHandle, widthPx, heightPx)
             }
         }
     }

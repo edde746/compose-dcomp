@@ -21,12 +21,7 @@ internal object TestkitNative {
     private val linker = Linker.nativeLinker()
     private val lookup = SymbolLookup.libraryLookup(resolveLibrary(), Arena.global())
 
-    private val createHandle: MethodHandle =
-        if (isWindows) {
-            bind("dcomp_synth_create", int, long, int, int, pointer)
-        } else {
-            bind("dcomp_synth_create", int, long, long, int, int, pointer)
-        }
+    private val createHandle = bind("dcomp_synth_create", int, long, long, int, int, pointer)
     private val destroyHandle = bind("dcomp_synth_destroy", null, pointer)
     private val resizeHandle = bind("dcomp_synth_resize", int, pointer, int, int)
     private val renderHandle = bind("dcomp_synth_render_frame", int, pointer, ValueLayout.JAVA_FLOAT)
@@ -38,20 +33,13 @@ internal object TestkitNative {
     private val long get() = ValueLayout.JAVA_LONG
     private val pointer get() = ValueLayout.ADDRESS
 
-    fun createForDevice(device: Long, width: Int, height: Int): MemorySegment = Arena.ofConfined().use { arena ->
+    /** [target] and [source] are the HWND and `ID3D12Device*` on Windows, the `wl_display*` and `wl_surface*` on Wayland. */
+    fun create(target: Long, source: Long, width: Int, height: Int): MemorySegment = Arena.ofConfined().use { arena ->
         val out = arena.allocate(ValueLayout.ADDRESS)
-        val res = createHandle.invokeExact(device, width, height, out) as Int
+        val res = createHandle.invokeExact(target, source, width, height, out) as Int
         check(res == OK) { "dcomp_synth_create failed ($res)" }
         out.get(ValueLayout.ADDRESS, 0L)
     }
-
-    fun createForSurface(display: Long, surface: Long, width: Int, height: Int): MemorySegment =
-        Arena.ofConfined().use { arena ->
-            val out = arena.allocate(ValueLayout.ADDRESS)
-            val res = createHandle.invokeExact(display, surface, width, height, out) as Int
-            check(res == OK) { "dcomp_synth_create failed ($res)" }
-            out.get(ValueLayout.ADDRESS, 0L)
-        }
 
     fun destroy(synth: MemorySegment) { destroyHandle.invokeExact(synth) }
     fun swapchain(synth: MemorySegment): Long = swapchainHandle.invokeExact(synth) as Long

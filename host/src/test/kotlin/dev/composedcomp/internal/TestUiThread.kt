@@ -44,7 +44,7 @@ internal class TestUiThread : AutoCloseable {
                 },
             )
             // The window's teardown.
-            disp.shutdown()
+            disp.shutdown { throw it }
             finished.complete(Thread.currentThread().isInterrupted)
         }
         thread.isDaemon = true

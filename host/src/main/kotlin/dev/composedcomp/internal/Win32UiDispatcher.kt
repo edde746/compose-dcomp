@@ -15,6 +15,8 @@ import kotlinx.coroutines.NonDisposableHandle
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancel
 import java.util.TreeSet
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -22,7 +24,7 @@ import kotlin.coroutines.EmptyCoroutineContext
  * Runs coroutines on the native UI thread from the window's event loop.
  *
  * Only off-thread submissions wake the loop: work submitted on the UI thread is seen because the loop
- * re-checks [nextTimeoutMillis] before every sleep, and native WAKE events pace it inside modal loops.
+ * re-checks [nextWaitNanos] before every sleep, and native WAKE events pace it inside modal loops.
  */
 @OptIn(InternalCoroutinesApi::class, ExperimentalCoroutinesApi::class)
 internal class Win32UiDispatcher(
@@ -49,12 +51,21 @@ internal class Win32UiDispatcher(
         }
     }
 
+    private class UiCall<T>(private val orElse: T) {
+        val result = CompletableFuture<T>()
+        fun answerOrElse() {
+            result.complete(orElse)
+        }
+    }
+
     // Guards every field below.
     private val lock = Any()
     private val immediate = ArrayDeque<ImmediateTask>()
     private val delayed = TreeSet<DelayedTask>()
     private var nextSeq = 0L
     private var closed = false
+    // Calls from other threads not answered yet; null once stopCalls ran.
+    private var pendingCalls: MutableSet<UiCall<*>>? = HashSet()
 
     fun isOnUiThread(): Boolean = Thread.currentThread().threadId() == uiThreadId
 
@@ -68,6 +79,52 @@ internal class Win32UiDispatcher(
             !closed
         }
         if (accepted) wakeIfOffThread() else reject(context, block, closedException())
+    }
+
+    /**
+     * Runs [block] on the UI thread and returns its result, blocking the calling thread (directly when already on it).
+     * Once [stopCalls] ran, [orElse] at once, and a call still waiting gets [orElse] then: a caller never waits on a
+     * window that's ending. The caller must hold no lock the UI thread may need.
+     */
+    fun <T> callOnUiThread(orElse: T, block: () -> T): T {
+        if (isOnUiThread()) return block()
+        val call = UiCall(orElse)
+        synchronized(lock) {
+            val pending = pendingCalls ?: return orElse
+            pending += call
+        }
+        dispatch(EmptyCoroutineContext, Runnable {
+            if (call.result.isDone) return@Runnable
+            try {
+                call.result.complete(block())
+            } catch (t: Throwable) {
+                call.result.completeExceptionally(t)
+            }
+        })
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    return call.result.get()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+            }
+        } finally {
+            synchronized(lock) { pendingCalls?.remove(call) }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    /**
+     * Answers waiting [callOnUiThread] callers with their fallback now, and later ones at once. Must run on the UI
+     * thread before anything that may wait for another thread (the app's close handling, disposal joining its workers).
+     */
+    fun stopCalls() {
+        val pending = synchronized(lock) { pendingCalls.also { pendingCalls = null } } ?: return
+        for (call in pending) call.answerOrElse()
     }
 
     override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
@@ -103,13 +160,18 @@ internal class Win32UiDispatcher(
         return task
     }
 
-    /** Milliseconds the loop may sleep before the next task is due, capped at [maxWaitMs]; 0 = work is ready. */
-    fun nextTimeoutMillis(maxWaitMs: Long): Int = synchronized(lock) {
-        if (immediate.isNotEmpty()) return 0
-        val head = delayed.firstOrNull() ?: return maxWaitMs.toInt()
-        val remainingNanos = head.deadlineNanos - System.nanoTime()
-        if (remainingNanos <= 0L) return 0
-        ((remainingNanos + 999_999L) / 1_000_000L).coerceAtMost(maxWaitMs).toInt()
+    /** How long the UI thread may wait for work: 0 when work is ready, -1 with nothing due (until a post's wake). */
+    fun nextWaitNanos(): Long = synchronized(lock) {
+        if (immediate.isNotEmpty()) return 0L
+        val head = delayed.firstOrNull() ?: return -1L
+        (head.deadlineNanos - System.nanoTime()).coerceAtLeast(0L)
+    }
+
+    /** [nextWaitNanos] in milliseconds, rounded up and capped at [maxWaitMs]. */
+    fun nextTimeoutMillis(maxWaitMs: Long): Int {
+        val waitNanos = nextWaitNanos()
+        if (waitNanos < 0L) return maxWaitMs.toInt()
+        return ((waitNanos + 999_999L) / 1_000_000L).coerceAtMost(maxWaitMs).toInt()
     }
 
     /**
@@ -155,6 +217,7 @@ internal class Win32UiDispatcher(
      */
     fun shutdown(onException: (Throwable) -> Unit) {
         check(isOnUiThread()) { "Win32UiDispatcher.shutdown must be called on the UI thread" }
+        stopCalls()
         cancelDelayed()
         // Each suspension point crossed during cleanup takes one wave; coroutines that ignore
         // cancellation must not block the window from closing.

@@ -15,7 +15,7 @@ import java.nio.file.Path
 import java.util.Locale
 
 internal object DcompAbi {
-    const val ABI_VERSION: Int = 3
+    const val ABI_VERSION: Int = 6
 
     const val OK: Int = 0
     const val ERR_INVALID_ARG: Int = 1
@@ -28,6 +28,7 @@ internal object DcompAbi {
     const val ERR_OUT_OF_MEMORY: Int = 8
     const val ERR_BUFFER_TOO_SMALL: Int = 9
     const val ERR_NOT_FOUND: Int = 10
+    const val ERR_DISCONNECTED: Int = 11
 
     const val INIT_FLAG_DEBUG_LAYER: Int = 0x1
     const val INIT_FLAG_PREFER_WARP: Int = 0x2
@@ -74,6 +75,7 @@ internal object DcompAbi {
     const val EVENT_POINTER_TOUCH: Int = 16
     const val EVENT_POINTER_CANCEL: Int = 17
     const val EVENT_WAKE: Int = 20
+    const val EVENT_SESSION_ENDING: Int = 23
 
     const val WHEEL_FLAG_PRECISE: Int = 0x0001
 
@@ -81,6 +83,10 @@ internal object DcompAbi {
 
     const val SYSTEM_THEME_LIGHT: Int = 1
     const val SYSTEM_THEME_DARK: Int = 2
+
+    const val ICON_SIZE_BOTH: Int = 0
+    const val ICON_SIZE_SMALL: Int = 1
+    const val ICON_SIZE_BIG: Int = 2
 
     const val IME_PURPOSE_NORMAL: Int = 0
     const val IME_PURPOSE_PASSWORD: Int = 1
@@ -127,6 +133,7 @@ internal object DcompAbi {
         ERR_OUT_OF_MEMORY -> "DCOMP_ERR_OUT_OF_MEMORY"
         ERR_BUFFER_TOO_SMALL -> "DCOMP_ERR_BUFFER_TOO_SMALL"
         ERR_NOT_FOUND -> "DCOMP_ERR_NOT_FOUND"
+        ERR_DISCONNECTED -> "DCOMP_ERR_DISCONNECTED"
         else -> "DCOMP_ERR($code)"
     }
 }
@@ -438,7 +445,7 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     private val mhSetAlwaysOnTop by lazyDowncall("dcomp_window_set_always_on_top", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhSetMinMaxSize by lazyDowncall("dcomp_window_set_min_max_size", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhSetDarkTitlebar by lazyDowncall("dcomp_window_set_dark_titlebar", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
-    private val mhSetIconBgra by lazyDowncall("dcomp_window_set_icon_bgra", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhSetIconBgra by lazyDowncall("dcomp_window_set_icon_bgra", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhGetPlacement by lazyDowncall("dcomp_window_get_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhSetPlacement by lazyDowncall("dcomp_window_set_placement", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS))
     private val mhSetBoundsPx by lazyDowncall("dcomp_window_set_bounds_px", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
@@ -454,7 +461,9 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     private val mhBeginMove by lazyDowncall("dcomp_window_begin_move", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS))
     private val mhBeginResize by lazyDowncall("dcomp_window_begin_resize", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT))
     private val mhShowWindowMenu by lazyDowncall("dcomp_window_show_window_menu", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
+    private val mhSetActiveGesture by lazyDowncall("dcomp_window_set_active_gesture", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT))
     private val mhGetSystemTheme by lazyDowncall("dcomp_get_system_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
+    private val mhGetShellTheme by lazyDowncall("dcomp_get_shell_theme", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     private val mhGetDoubleClickTimeMs by lazyDowncall("dcomp_get_double_click_time_ms", FunctionDescriptor.of(ValueLayout.JAVA_INT))
     private val mhGetDoubleClickSizePx by lazyDowncall(
         "dcomp_window_get_double_click_size_px",
@@ -558,6 +567,7 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
 
     fun pollEvents(win: MemorySegment, quitOut: MemorySegment): Boolean {
         val res = mhWindowPollEvents.invokeExact(win, quitOut) as Int
+        if (res == DcompAbi.ERR_DISCONNECTED) throw WindowLostException("dcomp_window_poll_events")
         checkOk(res, "dcomp_window_poll_events")
         return quitOut.get(ValueLayout.JAVA_INT, 0L) != 0
     }
@@ -566,6 +576,7 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     fun waitEvents(win: MemorySegment, timeoutMs: Int, waitForFrameLatency: Boolean, frameReadyOut: MemorySegment): Int {
         val res = mhWindowWaitEvents.invokeExact(win, timeoutMs, if (waitForFrameLatency) 1 else 0, frameReadyOut) as Int
         if (res == DcompAbi.ERR_DEVICE_LOST) return WAIT_DEVICE_LOST
+        if (res == DcompAbi.ERR_DISCONNECTED) throw WindowLostException("dcomp_window_wait_events")
         checkOk(res, "dcomp_window_wait_events")
         return frameReadyOut.get(ValueLayout.JAVA_INT, 0L)
     }
@@ -599,7 +610,11 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     fun resizeSwapchain(win: MemorySegment, widthPx: Int, heightPx: Int): Int = mhResizeSwapchain.invokeExact(win, widthPx, heightPx) as Int
     fun presentAndCommit(win: MemorySegment, syncInterval: Int): Int = mhPresentAndCommit.invokeExact(win, syncInterval) as Int
     fun commitVisuals(win: MemorySegment): Int = mhCommitVisuals.invokeExact(win) as Int
-    fun recreateGraphics(win: MemorySegment, preferWarp: Boolean): Int = mhRecreateGraphics.invokeExact(win, if (preferWarp) 1 else 0) as Int
+    fun recreateGraphics(win: MemorySegment, preferWarp: Boolean): Int {
+        val res = mhRecreateGraphics.invokeExact(win, if (preferWarp) 1 else 0) as Int
+        if (res == DcompAbi.ERR_DISCONNECTED) throw WindowLostException("dcomp_window_recreate_graphics")
+        return res
+    }
     fun isDebugLayerActive(win: MemorySegment): Boolean = (mhIsDebugLayerActive.invokeExact(win) as Int) != 0
 
     fun getAdapterName(win: MemorySegment): String = Arena.ofConfined().use { arena ->
@@ -653,11 +668,12 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     fun setMinMaxSize(win: MemorySegment, minW: Int, minH: Int, maxW: Int, maxH: Int) { mhSetMinMaxSize.invokeExact(win, minW, minH, maxW, maxH) }
     fun setDarkTitlebar(win: MemorySegment, enabled: Boolean) { mhSetDarkTitlebar.invokeExact(win, if (enabled) 1 else 0) }
 
-    fun setIconBgra(win: MemorySegment, bgra: ByteArray, width: Int, height: Int): Int = Arena.ofConfined().use { arena ->
+    /** [size] is one of [DcompAbi]'s `ICON_SIZE_*`. */
+    fun setIconBgra(win: MemorySegment, size: Int, bgra: ByteArray, width: Int, height: Int): Int = Arena.ofConfined().use { arena ->
         val byteCount = width * height * 4
         val seg = arena.allocate(byteCount.toLong())
         MemorySegment.copy(bgra, 0, seg, ValueLayout.JAVA_BYTE, 0L, byteCount)
-        mhSetIconBgra.invokeExact(win, seg, width, height) as Int
+        mhSetIconBgra.invokeExact(win, size, seg, width, height) as Int
     }
 
     fun getPlacement(win: MemorySegment): NativePlacement = Arena.ofConfined().use { arena ->
@@ -728,7 +744,9 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
     fun beginMove(win: MemorySegment) { mhBeginMove.invokeExact(win) }
     fun beginResize(win: MemorySegment, edge: Int) { mhBeginResize.invokeExact(win, edge) }
     fun showWindowMenu(win: MemorySegment, xPx: Int, yPx: Int) { mhShowWindowMenu.invokeExact(win, xPx, yPx) }
+    fun setActiveGesture(win: MemorySegment, isTouch: Boolean, id: Int) { mhSetActiveGesture.invokeExact(win, if (isTouch) 1 else 0, id) }
     fun getSystemTheme(): Int = mhGetSystemTheme.invokeExact() as Int
+    fun getShellTheme(): Int = mhGetShellTheme.invokeExact() as Int
     fun getDoubleClickTimeMs(): Long = (mhGetDoubleClickTimeMs.invokeExact() as Int).toLong().coerceIn(100L, 2000L)
     fun getDoubleClickSizePx(win: MemorySegment): Pair<Int, Int> = Arena.ofConfined().use { arena ->
         val outW = arena.allocate(ValueLayout.JAVA_INT)
@@ -791,6 +809,16 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
             }
         }
 
+        /** The `<os>-<arch>` directory under `/natives` that holds this platform's library. */
+        fun archTag(isWin: Boolean): String {
+            val arch = when (val osArch = System.getProperty("os.arch").lowercase(Locale.ROOT)) {
+                "amd64", "x86_64" -> "x64"
+                "aarch64" -> "arm64"
+                else -> osArch
+            }
+            return "${if (isWin) "windows" else "linux"}-$arch"
+        }
+
         private fun resolveLibraryPath(explicitPath: Path?, isWin: Boolean): Path {
             if (explicitPath != null) {
                 require(Files.isRegularFile(explicitPath)) {
@@ -807,12 +835,7 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
             }
 
             val libName = if (isWin) "dcomp_host.dll" else "libdcomp_host.so"
-            val arch = when (val osArch = System.getProperty("os.arch").lowercase(Locale.ROOT)) {
-                "amd64", "x86_64" -> "x64"
-                "aarch64" -> "arm64"
-                else -> osArch
-            }
-            val archTag = "${if (isWin) "windows" else "linux"}-$arch"
+            val archTag = archTag(isWin)
             val resourcePath = "/natives/$archTag/$libName"
             val bytes = DcompNative::class.java.getResourceAsStream(resourcePath)?.use { it.readAllBytes() }
                 ?: error(
@@ -840,3 +863,6 @@ internal class DcompNative internal constructor(private val lookup: SymbolLookup
         }
     }
 }
+
+/** The window's display connection is gone (Wayland: the compositor closed it, or ended it over an error). */
+internal class WindowLostException(call: String) : IllegalStateException("$call: the display connection is gone")

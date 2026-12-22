@@ -488,11 +488,16 @@ static void set_pointer_position(DcompWindow* win, wl_fixed_t sx, wl_fixed_t sy)
     win->pointer_y_px = static_cast<float>(wl_fixed_to_double(sy)) * win->dpi_scale;
 }
 
+static void release_all_buttons(DcompWindow* win) {
+    win->active_mouse_buttons = 0;
+    std::fill(std::begin(win->button_serials), std::end(win->button_serials), 0u);
+    if (!win->press_is_touch) win->press_serial = 0;
+}
+
 static void end_pointer_focus(DcompWindow* win) {
     if (!win->pointer_inside) return;
     win->pointer_inside = false;
-    win->active_mouse_buttons = 0;
-    if (!win->press_is_touch) win->press_serial = 0;
+    release_all_buttons(win);
     wl_emit_event(win, input_event(win, DCOMP_EVENT_MOUSE_LEAVE, wl_now_ms()));
 }
 
@@ -538,11 +543,10 @@ static void pointer_button(void* data, wl_pointer*, uint32_t serial, uint32_t ti
     const bool down = (state == WL_POINTER_BUTTON_STATE_PRESSED);
     if (down) {
         win->active_mouse_buttons |= mask;
-        win->press_serial = serial;
-        win->press_is_touch = false;
-        win->press_id = btn_id;
+        win->button_serials[btn_id] = serial;
     } else {
         win->active_mouse_buttons &= ~mask;
+        win->button_serials[btn_id] = 0;
         if (!win->press_is_touch && win->press_id == btn_id) win->press_serial = 0;
     }
 
@@ -691,8 +695,9 @@ static void keyboard_leave(void* data, wl_keyboard*, uint32_t, wl_surface* surfa
     if (surface == win->surface) end_keyboard_focus(win);
 }
 
-static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64_t time_ms) {
-    if (!win->xkb_st) return;
+// Returns false if the key was spent here and did not reach the host.
+static bool emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64_t time_ms) {
+    if (!win->xkb_st) return false;
     const xkb_keycode_t kc = evdev_key + 8u;
     const WlPressedKey key = wl_resolve_key(win->xkb_st, win->pressed_keys, evdev_key, down);
 
@@ -706,7 +711,8 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64
     if (down && !is_ctrl_or_meta && !is_plain_alt) {
         bool handled_by_compose = false;
         if (win->xkb_compose_st) {
-            if (xkb_compose_state_feed(win->xkb_compose_st, xkb_state_key_get_one_sym(win->xkb_st, kc)) == XKB_COMPOSE_FEED_ACCEPTED) {
+            const xkb_keysym_t sym = xkb_state_key_get_one_sym(win->xkb_st, kc);
+            if (xkb_compose_state_feed(win->xkb_compose_st, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
                 const xkb_compose_status st = xkb_compose_state_get_status(win->xkb_compose_st);
                 if (st == XKB_COMPOSE_COMPOSING) {
                     handled_by_compose = true; // Dead key: waiting for follow-up character
@@ -724,6 +730,8 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64
                 } else if (st == XKB_COMPOSE_CANCELLED) {
                     handled_by_compose = true;
                     xkb_compose_state_reset(win->xkb_compose_st);
+                    // Escape is spent on cancelling the dead key (as in GTK and Qt) and must not dismiss a popup too.
+                    if (sym == XKB_KEY_Escape) return false;
                 }
             }
         }
@@ -753,6 +761,7 @@ static void emit_xkb_key(DcompWindow* win, uint32_t evdev_key, bool down, uint64
         cev.timestamp_ms = time_ms;
         wl_emit_event(win, cev);
     }
+    return true;
 }
 
 static void keyboard_key(void* data, wl_keyboard*, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
@@ -760,9 +769,9 @@ static void keyboard_key(void* data, wl_keyboard*, uint32_t serial, uint32_t tim
     if (!win) return;
     win->last_input_serial = serial;
     const bool down = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
-    emit_xkb_key(win, key, down, event_time_ms(time_ms));
+    const bool delivered = emit_xkb_key(win, key, down, event_time_ms(time_ms));
 
-    if (down && win->xkb_km && win->repeat_rate > 0 && xkb_keymap_key_repeats(win->xkb_km, key + 8u)) {
+    if (down && delivered && win->xkb_km && win->repeat_rate > 0 && xkb_keymap_key_repeats(win->xkb_km, key + 8u)) {
         win->repeat_key = key;
         win->next_repeat_ms = wl_now_ms() + static_cast<uint64_t>(std::max<int32_t>(50, win->repeat_delay_ms));
     } else if (!down && win->repeat_key == key) {
@@ -811,12 +820,9 @@ static void touch_down(void* data, wl_touch*, uint32_t serial, uint32_t time_ms,
     auto* win = static_cast<DcompWindow*>(data);
     if (surface != win->surface) return;
     win->last_input_serial = serial;
-    win->press_serial = serial;
-    win->press_is_touch = true;
-    win->press_id = id;
     const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
     const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
-    win->active_touches[id] = {px, py};
+    win->active_touches[id] = {px, py, serial};
     emit_touch(win, id, 1, px, py, time_ms);
 }
 
@@ -824,11 +830,11 @@ static void touch_up(void* data, wl_touch*, uint32_t serial, uint32_t time_ms, i
     auto* win = static_cast<DcompWindow*>(data);
     auto it = win->active_touches.find(id);
     if (it == win->active_touches.end()) return;
-    const auto [px, py] = it->second;
+    const WlTouchContact contact = it->second;
     win->active_touches.erase(it);
     win->last_input_serial = serial;
     if (win->press_is_touch && win->press_id == id) win->press_serial = 0;
-    emit_touch(win, id, 3, px, py, time_ms);
+    emit_touch(win, id, 3, contact.x_px, contact.y_px, time_ms);
 }
 
 static void touch_motion(void* data, wl_touch*, uint32_t time_ms, int32_t id, wl_fixed_t x, wl_fixed_t y) {
@@ -837,7 +843,8 @@ static void touch_motion(void* data, wl_touch*, uint32_t time_ms, int32_t id, wl
     if (it == win->active_touches.end()) return;
     const float px = static_cast<float>(wl_fixed_to_double(x)) * win->dpi_scale;
     const float py = static_cast<float>(wl_fixed_to_double(y)) * win->dpi_scale;
-    it->second = {px, py};
+    it->second.x_px = px;
+    it->second.y_px = py;
     emit_touch(win, id, 2, px, py, time_ms);
 }
 
@@ -1609,7 +1616,7 @@ DCOMP_API DcompResult dcomp_window_wait_events(
 
     int timeout = static_cast<int>(std::min<uint32_t>(timeout_ms, 60000u));
     while (wl_display_prepare_read(win->display) != 0) {
-        if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_WIN32;
+        if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_DISCONNECTED;
         if (frame_slot_ready()) return DCOMP_OK;
         timeout = 0; // the host has to react to what was just dispatched before it may sleep
     }
@@ -1618,6 +1625,8 @@ DCOMP_API DcompResult dcomp_window_wait_events(
         const uint64_t rem = (win->next_repeat_ms > now) ? win->next_repeat_ms - now : 0;
         timeout = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(timeout), rem));
     }
+    const int portal_timeout = wl_portal_timeout_ms(win);
+    if (portal_timeout >= 0) timeout = std::min(timeout, portal_timeout);
 
     const bool output_blocked = wl_display_flush(win->display) < 0 && errno == EAGAIN;
 
@@ -1627,7 +1636,9 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     pollfd pfds[kFirstWrite + kMaxPolledWrites];
     pfds[0] = {wl_display_get_fd(win->display), static_cast<short>(POLLIN | (output_blocked ? POLLOUT : 0)), 0};
     pfds[1] = {win->wake_fd, POLLIN, 0};
-    pfds[2] = {wl_portal_get_fd(win), POLLIN, 0}; // poll() ignores negative fds
+    short portal_events = 0;
+    const int portal_fd = wl_portal_get_fd(win, portal_events);
+    pfds[2] = {portal_fd, portal_events, 0}; // poll() ignores negative fds
     for (size_t i = 0; i < polled_writes; ++i) {
         pfds[kFirstWrite + i] = {win->clipboard_writes[i].fd, POLLOUT, 0};
     }
@@ -1636,13 +1647,13 @@ DCOMP_API DcompResult dcomp_window_wait_events(
     if (pr < 0) {
         for (pollfd& p : pfds) p.revents = 0;
     }
-    if (pfds[0].revents & POLLIN) {
+    if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
         wl_display_read_events(win->display);
     } else {
         wl_display_cancel_read(win->display);
     }
     if (pfds[1].revents & POLLIN) drain_wake_fd(win);
-    if (pfds[2].revents) wl_portal_dispatch(win);
+    if (pfds[2].revents || wl_portal_timeout_ms(win) == 0) wl_portal_dispatch(win);
     for (size_t i = polled_writes; i-- > 0;) {
         if (pfds[kFirstWrite + i].revents && advance_clipboard_write(win->clipboard_writes[i])) {
             close(win->clipboard_writes[i].fd);
@@ -1650,7 +1661,7 @@ DCOMP_API DcompResult dcomp_window_wait_events(
         }
     }
 
-    if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_WIN32;
+    if (wl_display_dispatch_pending(win->display) < 0) return DCOMP_ERR_DISCONNECTED;
 
     pump_key_repeat(win);
     frame_slot_ready();
@@ -1754,14 +1765,17 @@ DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled)
 
 DCOMP_API DcompResult dcomp_window_set_icon_bgra(
     DcompWindow* win,
+    int32_t icon_size,
     const uint8_t* bgra_pixels,
     uint32_t width,
     uint32_t height
 ) {
     if (!win || !bgra_pixels || width == 0 || height == 0 ||
-        width > kWlMaxIconDimension || height > kWlMaxIconDimension) {
+        width > kWlMaxIconDimension || height > kWlMaxIconDimension ||
+        icon_size < DCOMP_ICON_SIZE_BOTH || icon_size > DCOMP_ICON_SIZE_BIG) {
         return DCOMP_ERR_INVALID_ARG;
     }
+    if (icon_size == DCOMP_ICON_SIZE_SMALL) return DCOMP_OK; // a toplevel has one icon, the big one
 #if DCOMP_HAS_XDG_TOPLEVEL_ICON
     if (win->icon_mgr && win->shm) {
         if (win->current_icon) {
@@ -2063,12 +2077,27 @@ DCOMP_API int32_t dcomp_window_is_configured(DcompWindow* win) {
     return (win && win->configured) ? 1 : 0;
 }
 
+DCOMP_API void dcomp_window_set_active_gesture(DcompWindow* win, int32_t is_touch, int32_t id) {
+    if (!win) return;
+    uint32_t serial = 0;
+    if (is_touch) {
+        const auto it = win->active_touches.find(id);
+        if (it != win->active_touches.end()) serial = it->second.serial;
+    } else if (id >= 0 && id <= DCOMP_MOUSE_BUTTON_FORWARD) {
+        serial = win->button_serials[id];
+    }
+    if (serial == 0) return; // released while the host handled the press
+    win->press_serial = serial;
+    win->press_is_touch = is_touch != 0;
+    win->press_id = id;
+}
+
 // The compositor takes over the pointer from here on, so the release will not be delivered to us.
 static uint32_t take_press_serial(DcompWindow* win) {
     if (!win->toplevel) return 0; // hidden; a press sent before the unmap can still arrive
     const uint32_t serial = win->press_serial;
     win->press_serial = 0;
-    if (serial != 0 && !win->press_is_touch) win->active_mouse_buttons = 0;
+    if (serial != 0 && !win->press_is_touch) release_all_buttons(win);
     return serial;
 }
 

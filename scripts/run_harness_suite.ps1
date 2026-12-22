@@ -29,5 +29,15 @@ exit `$LASTEXITCODE
 "@
 [System.IO.File]::WriteAllText($runScript, $runText, [System.Text.UTF8Encoding]::new($true))
 
-& (Join-Path $PSScriptRoot "run_interactive.ps1") -ScriptPath $runScript -LogPath (Join-Path $repo "harness\build\harness.log") -TimeoutSec $TimeoutSec
-exit $LASTEXITCODE
+try {
+    & (Join-Path $PSScriptRoot "run_interactive.ps1") -ScriptPath $runScript -LogPath (Join-Path $repo "harness\build\harness.log") -TimeoutSec $TimeoutSec
+    $code = $LASTEXITCODE
+} finally {
+    # Runs outside the interactive task, so it also puts the account's colour setting back after a run that was killed.
+    if (($Suite -split ",") -match "^shelltheme(-settings)?$") {
+        $cp = Get-Content $cpFile -Raw -Encoding utf8
+        & $java --enable-native-access=ALL-UNNAMED "-Dcompose.dcomp.native.path=$nativeDir\dcomp_host.dll" -cp $cp dev.composedcomp.harness.HarnessMainKt shelltheme-restore
+        if (($LASTEXITCODE -ne 0) -and ($code -eq 0)) { $code = $LASTEXITCODE }
+    }
+}
+exit $code

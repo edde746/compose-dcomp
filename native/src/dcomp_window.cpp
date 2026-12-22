@@ -492,6 +492,14 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             emit_simple(win, DCOMP_EVENT_CLOSE_REQUESTED);
             return 0;
 
+        case WM_ENDSESSION:
+            // Logoff, shutdown or restart: Windows may end the process once this returns, so the host shuts down
+            // inside the callback.
+            if (wParam) {
+                emit_simple(win, DCOMP_EVENT_SESSION_ENDING);
+            }
+            return 0;
+
         case WM_SETTINGCHANGE: {
             bool relevant = false;
             if (lParam != 0) {
@@ -510,6 +518,7 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 DcompEvent ev{};
                 ev.type = DCOMP_EVENT_THEME_CHANGED;
                 ev.i0 = dcomp_get_system_theme();
+                ev.i1 = dcomp_get_shell_theme();
                 emit_event(win, ev);
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1037,6 +1046,13 @@ static bool ensure_window_class_registered() {
     return true;
 }
 
+// Takes ownership of icon. The window must stop using the previous one before it is destroyed.
+static void replace_icon(HWND hwnd, WPARAM which, HICON& current, HICON icon) {
+    SendMessageW(hwnd, WM_SETICON, which, reinterpret_cast<LPARAM>(icon));
+    if (current) DestroyIcon(current);
+    current = icon;
+}
+
 static void apply_dark_titlebar(HWND hwnd, bool enabled) {
     BOOL val = enabled ? TRUE : FALSE;
     // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+ / Win11), fallback 19
@@ -1180,9 +1196,8 @@ DCOMP_API void dcomp_window_destroy(DcompWindow* win) {
     dcomp_planes_orphan_all(win);
     dcomp_graphics_destroy(win);
     DestroyWindow(win->hwnd);
-    if (win->icon) {
-        DestroyIcon(win->icon);
-    }
+    if (win->icon_big) DestroyIcon(win->icon_big);
+    if (win->icon_small) DestroyIcon(win->icon_small);
     delete win;
 }
 
@@ -1334,10 +1349,11 @@ DCOMP_API void dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled)
     apply_dark_titlebar(win->hwnd, enabled != 0);
 }
 
-DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t* bgra_pixels, uint32_t width, uint32_t height) {
+DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, int32_t icon_size, const uint8_t* bgra_pixels, uint32_t width, uint32_t height) {
     if (!win || !bgra_pixels ||
         width == 0 || height == 0 ||
-        width > kMaxIconDimension || height > kMaxIconDimension) {
+        width > kMaxIconDimension || height > kMaxIconDimension ||
+        icon_size < DCOMP_ICON_SIZE_BOTH || icon_size > DCOMP_ICON_SIZE_BIG) {
         return DCOMP_ERR_INVALID_ARG;
     }
 
@@ -1381,11 +1397,20 @@ DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t
         return DCOMP_ERR_WIN32;
     }
 
-    // The window must stop using the previous icon before it is destroyed.
-    SendMessageW(win->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
-    SendMessageW(win->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
-    if (win->icon) DestroyIcon(win->icon);
-    win->icon = icon;
+    if (icon_size == DCOMP_ICON_SIZE_BOTH) {
+        // Each slot owns its handle, so that either can be replaced alone later.
+        HICON small_icon = CopyIcon(icon);
+        if (!small_icon) {
+            DestroyIcon(icon);
+            return DCOMP_ERR_WIN32;
+        }
+        replace_icon(win->hwnd, ICON_SMALL, win->icon_small, small_icon);
+    }
+    if (icon_size == DCOMP_ICON_SIZE_SMALL) {
+        replace_icon(win->hwnd, ICON_SMALL, win->icon_small, icon);
+    } else {
+        replace_icon(win->hwnd, ICON_BIG, win->icon_big, icon);
+    }
     return DCOMP_OK;
 }
 
@@ -1631,6 +1656,9 @@ static void post_nc_drag(DcompWindow* win, WPARAM hit_test) {
     PostMessageW(win->hwnd, WM_NCLBUTTONDOWN, hit_test, MAKELPARAM(pt.x, pt.y));
 }
 
+// Win32 starts moves and resizes from the cursor position, not from an input serial.
+DCOMP_API void dcomp_window_set_active_gesture(DcompWindow*, int32_t, int32_t) {}
+
 DCOMP_API void dcomp_window_begin_move(DcompWindow* win) {
     if (!win || win->fullscreen) return;
     post_nc_drag(win, HTCAPTION);
@@ -1660,13 +1688,13 @@ DCOMP_API void dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int
     PostMessageW(win->hwnd, kWmAppShowWindowMenu, 0, MAKELPARAM(x_px, y_px));
 }
 
-DCOMP_API int32_t dcomp_get_system_theme(void) {
+static int32_t read_personalize_theme(const wchar_t* value_name) {
     DWORD value = 1;
     DWORD size = sizeof(value);
     const LSTATUS status = RegGetValueW(
         HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme",
+        value_name,
         RRF_RT_REG_DWORD,
         nullptr,
         &value,
@@ -1676,6 +1704,14 @@ DCOMP_API int32_t dcomp_get_system_theme(void) {
         return (value == 0) ? DCOMP_SYSTEM_THEME_DARK : DCOMP_SYSTEM_THEME_LIGHT;
     }
     return DCOMP_SYSTEM_THEME_UNKNOWN;
+}
+
+DCOMP_API int32_t dcomp_get_system_theme(void) {
+    return read_personalize_theme(L"AppsUseLightTheme");
+}
+
+DCOMP_API int32_t dcomp_get_shell_theme(void) {
+    return read_personalize_theme(L"SystemUsesLightTheme");
 }
 
 DCOMP_API uint32_t dcomp_get_double_click_time_ms(void) {

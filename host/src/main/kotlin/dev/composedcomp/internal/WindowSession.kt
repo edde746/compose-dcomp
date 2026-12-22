@@ -19,6 +19,7 @@ import dev.composedcomp.ActivationRequest
 import dev.composedcomp.ClientSideWindowFrame
 import dev.composedcomp.CompositionPlane
 import dev.composedcomp.CompositionPlaneLayer
+import dev.composedcomp.DirectCompositionCloseReason
 import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionExceptionHandler
 import dev.composedcomp.DirectCompositionWindowScope
@@ -29,6 +30,7 @@ import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.WindowBackend
 import dev.composedcomp.WindowClientBounds
 import dev.composedcomp.WindowIcon
+import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.WindowResizeEdge
@@ -43,7 +45,9 @@ import kotlinx.coroutines.job
 import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
+import sun.misc.Signal
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.locks.LockSupport
 import kotlin.coroutines.EmptyCoroutineContext
 
 /**
@@ -51,8 +55,9 @@ import kotlin.coroutines.EmptyCoroutineContext
  * Belongs to the thread that constructs it, which becomes the UI thread.
  *
  * Error handling has two classes. Exceptions from application code go to [exceptionHandler] and the window lives on
- * ([guarded]). Failures of the host itself end the window and are thrown by [run] ([orFail]); so is everything
- * that goes wrong before `onReady` returned, and an exception that destroyed the composition.
+ * ([guarded]). Failures of the host itself, and an exception that destroyed the composition, end the window
+ * ([orFail], [HostTermination]): its native work stops, but the UI thread runs on until the application closes it.
+ * Everything that goes wrong before `onReady` returned is thrown by [run] instead.
  */
 internal class WindowSession(
     private val native: DcompNative,
@@ -61,7 +66,7 @@ internal class WindowSession(
     private val config: DirectCompositionConfig,
     private val exceptionHandler: DirectCompositionExceptionHandler,
     private val onFramePresented: ((FrameTelemetry) -> Unit)?,
-    private val onCloseRequest: () -> Unit,
+    private val onCloseRequest: (DirectCompositionCloseReason) -> Unit,
     private val onReady: ((DirectCompositionWindowScope) -> Unit)?,
     private val content: @Composable DirectCompositionWindowScope.() -> Unit,
 ) : WindowBackend {
@@ -75,6 +80,12 @@ internal class WindowSession(
     var debugLayerActive: Boolean = false
         private set
 
+    /** Reason of the last close request the application received. */
+    var closeReason: DirectCompositionCloseReason? = null
+        private set
+
+    private val uiThread = Thread.currentThread()
+
     // Off-thread wakes hold the lock so the window cannot be destroyed underneath them.
     private val windowLock = Any()
 
@@ -82,8 +93,18 @@ internal class WindowSession(
     private var windowOrNull: MemorySegment? = null
     private val window: MemorySegment get() = checkNotNull(windowOrNull) { "Window is closed" }
     private lateinit var surfaces: SkikoD3D12SurfaceHost
+    private lateinit var quitOut: MemorySegment
+    private lateinit var frameReadyOut: MemorySegment
     private var hwnd = 0L
 
+    /**
+     * Native work for the window may run: from its creation until it is lost, failed or torn down. Written on the UI
+     * thread only.
+     */
+    @Volatile
+    private var live = false
+
+    /** The application closed the window. */
     @Volatile
     private var closing = false
 
@@ -92,10 +113,17 @@ internal class WindowSession(
     private var starting = true
 
     @Volatile
-    private var fatal: Throwable? = null
+    private var startFailure: Throwable? = null
 
-    @Volatile
-    private var coroutineFailure: Throwable? = null
+    private val ended: Boolean get() = closing || !live || startFailure != null
+    private var lastPlacement: WindowPlacementSnapshot? = null
+    private var sessionEnding = false
+
+    /** The display connection is gone. */
+    private var lost = false
+
+    /** Frames that DWM may not have taken when the window is hidden. Counted up to [MAX_HIDDEN_WARP_FRAMES]. */
+    private var hiddenFrames = 0
 
     @Volatile
     private var dirtyCompose = true
@@ -123,17 +151,18 @@ internal class WindowSession(
     private val graphicsListeners = CopyOnWriteArrayList<GraphicsListener>()
     private val framePresentedListeners = CopyOnWriteArrayList<(FrameTelemetry) -> Unit>()
 
-    private val dispatcher = Win32UiDispatcher(Thread.currentThread().threadId(), ::wake)
+    private val dispatcher = Win32UiDispatcher(uiThread.threadId(), ::wake)
     private val outOfFrameExecutor = Win32OutOfFrameExecutor(dispatcher, ::report)
     private val windowInfo = HostWindowInfo()
+    private val termination = HostTermination(::callHandler, ::stopNativeWork, ::wake)
 
     private val mutations = UiWindowMutationQueue(
         isOnUiThread = dispatcher::isOnUiThread,
         wakeUiThread = ::wake,
         canRun = { acceptsMutations && isIdle() },
-        isClosed = { closing },
+        isClosed = { ended },
         beforeEach = ::applyPendingResize,
-        onException = ::report,
+        onException = ::fail,
     )
 
     private val ime = NativeImeController(
@@ -141,11 +170,11 @@ internal class WindowSession(
             override val usesSurroundingText: Boolean get() = isWayland
 
             override fun setImeState(state: NativeImeStateData) {
-                windowOrNull?.let { native.setImeState(it, state) }
+                if (live) native.setImeState(window, state)
             }
 
             override fun resetIme(sessionId: Long) {
-                windowOrNull?.let { native.resetIme(it, sessionId) }
+                if (live) native.resetIme(window, sessionId)
             }
         },
         onCompositionDirty = ::requestFrame,
@@ -157,13 +186,13 @@ internal class WindowSession(
         outOfFrameExecutor = outOfFrameExecutor,
         state = state,
         ime = ime,
-        setCursor = { id -> windowOrNull?.let { native.setCursor(it, id) } },
+        setCursor = { id -> if (live) native.setCursor(window, id) },
     )
 
     private val recomposer = FrameRecomposer(
         dispatcher + CoroutineExceptionHandler { _, t ->
-            coroutineFailure = t
-            report(t)
+            // The exception that destroyed the composition is reported by failIfCompositionDied.
+            if (live && compositionFailure() === t) wake() else report(t)
         },
         ::requestFrame,
     )
@@ -184,28 +213,64 @@ internal class WindowSession(
         },
     )
 
-    private val input = SceneInput(scene, windowInfo, platformContext.inputModeManager)
+    private val input = SceneInput(
+        scene,
+        windowInfo,
+        platformContext.inputModeManager,
+        backInput = platformContext.architectureComponents.backInput,
+        cancelPreedit = ime::cancelPreedit,
+        onGestureAccepted = { isTouch, id ->
+            // Only a press the scene got may start a window move, resize or menu. Its handlers may have ended the window.
+            if (live) native.setActiveGesture(window, isTouch, id)
+        },
+    )
     private val scope = Scope()
 
-    /** Runs the window until it closes, then tears it down. */
+    /** Runs the window until the application closes it, then tears it down. Throws if the window could not start. */
     fun run() {
         Arena.ofConfined().use { arena ->
             try {
-                start(arena)
-                runLoop(arena)
-            } catch (t: Throwable) {
-                fail(t)
+                try {
+                    start(arena)
+                } catch (t: Throwable) {
+                    fail(t)
+                }
+                startFailure?.let { throw it }
+                starting = false
+                runUntilClosed()
             } finally {
                 tearDown()
             }
         }
-        fatal?.let { throw it }
+    }
+
+    private fun runUntilClosed() {
+        try {
+            runLoop()
+            failIfCompositionDied()
+        } catch (t: Throwable) {
+            fail(t)
+        }
+        termination.end(
+            lost = lost,
+            cancelInput = {
+                pendingResize = null
+                input.cancelPointers()
+            },
+            deliver = ::requestClose,
+            isClosed = { closing },
+            pump = { pumpUiThreadUntil(dispatcher, outOfFrameExecutor, isDone = { closing }, onException = ::report) },
+        )
     }
 
     private fun start(arena: Arena) {
+        quitOut = arena.allocate(ValueLayout.JAVA_INT)
+        frameReadyOut = arena.allocate(ValueLayout.JAVA_INT)
         Win32RuntimeHooks.isOnUiThread = dispatcher::isOnUiThread
-        Win32RuntimeHooks.clipboardGetText = { onClipboard { native.clipboardGetText(it) } }
-        Win32RuntimeHooks.clipboardHasText = { onClipboard { native.clipboardHasText(it) } }
+        Win32RuntimeHooks.clipboardGetText = ::getClipboardText
+        Win32RuntimeHooks.clipboardHasText = {
+            dispatcher.callOnUiThread(false) { live && native.clipboardHasText(window) }
+        }
         Win32RuntimeHooks.clipboardSetText = { text ->
             // Compose copies from inside effects, where an exception would destroy the composition.
             if (!setClipboardText(text)) System.err.println("[compose-dcomp] The OS rejected a clipboard write")
@@ -228,6 +293,7 @@ internal class WindowSession(
             initialPlacement = placement?.toNative(),
         )
         windowOrNull = win
+        live = true
         if (config.appId.isNotBlank()) native.setAppId(win, config.appId)
         if (!isWayland) hwnd = native.getHwnd(win)
         debugLayerActive = config.enableDebugLayer && native.isDebugLayerActive(win)
@@ -237,16 +303,24 @@ internal class WindowSession(
         updateAdapterInfo()
         state.telemetry = FrameTelemetry()
         state.systemTheme = systemThemeFromNative(native.getSystemTheme())
+        state.shellTheme = systemThemeFromNative(native.getShellTheme())
         state.usesClientSideDecorations = native.getDecorationMode(win) == DcompAbi.DECORATION_CLIENT_SIDE
         refreshOsInputSettings()
         native.setCallbacks(arena, win, ::onNativeEvent)
         native.setImeCallback(arena, win) { update ->
-            orFail { inSceneDispatch { guarded { ime.onNativeImeUpdate(update) } } }
+            if (live) orFail { inSceneDispatch { guarded { ime.onNativeImeUpdate(update) } } }
         }
 
         // The window is still hidden: settle its geometry before the first composition so no frame has another size.
         state.sizeLimits?.let(::applySizeLimits)
-        state.icon?.let(::applyIcon)
+        val smallIcon = state.smallIcon
+        val bigIcon = state.bigIcon
+        if (smallIcon === bigIcon) {
+            smallIcon?.let { applyIcon(it, WindowIconSize.Both) }
+        } else {
+            smallIcon?.let { applyIcon(it, WindowIconSize.Small) }
+            bigIcon?.let { applyIcon(it, WindowIconSize.Big) }
+        }
         if (placement == null && state.placementMode != WindowPlacementMode.Normal) {
             native.setPlacementMode(win, state.placementMode.toNative())
         }
@@ -257,11 +331,11 @@ internal class WindowSession(
         acceptsMutations = true
         mutations.submit(::applyVisibility)
         requests.activation?.let(::bringToFront)
-        fatal?.let { throw it }
+        failIfCompositionDied()
+        startFailure?.let { throw it }
         if (!closing) onReady?.invoke(scope)
-        fatal?.let { throw it }
+        startFailure?.let { throw it }
         state.onStarted()
-        starting = false
     }
 
     @Suppress("DEPRECATION")
@@ -277,7 +351,7 @@ internal class WindowSession(
                 scope = scope,
                 resizable = config.resizable,
                 showChrome = config.decorated && config.autoClientSideDecorations && state.usesClientSideDecorations,
-                onCloseRequest = onCloseRequest,
+                onCloseRequest = ::requestUserClose,
             ) {
                 scope.content()
             }
@@ -286,19 +360,17 @@ internal class WindowSession(
 
     // region Loop and frames
 
-    private fun runLoop(arena: Arena) {
-        val quitOut = arena.allocate(ValueLayout.JAVA_INT)
-        val frameReadyOut = arena.allocate(ValueLayout.JAVA_INT)
-        while (!closing) {
-            if (native.pollEvents(window, quitOut)) break
+    private fun runLoop() {
+        while (!ended) {
+            if (native.pollEvents(window, quitOut) || ended) break
             runPendingWork()
-            if (closing) break
+            if (ended) break
             val canPresent = canPresent()
             when {
                 canPresent && needsFrame() ->
                     if (!config.vsync) {
                         renderFrame(syncInterval = 0)
-                    } else if (awaitFrameSlot(frameReadyOut) && canPresent()) {
+                    } else if (awaitFrameSlot() && canPresent()) {
                         // Checked again because the wait dispatches events on Wayland, and one of them may have
                         // hidden the window. Presenting then would attach a buffer to a surface without a role.
                         renderFrame(syncInterval = 1)
@@ -308,7 +380,7 @@ internal class WindowSession(
                     frameWaitStartNanos = 0L
                     // Work from other threads wakes the window, so the cap only bounds an unforeseen lost wakeup.
                     val maxWaitMs = if (mutations.hasPending()) 0L else MAX_IDLE_WAIT_MS
-                    waitEvents(maxWaitMs, waitForFrameSlot = false, frameReadyOut)
+                    waitEvents(maxWaitMs, waitForFrameSlot = false)
                 }
             }
         }
@@ -321,21 +393,21 @@ internal class WindowSession(
         failIfCompositionDied()
     }
 
-    private fun canPresent(): Boolean = shown && !minimized && (!isWayland || native.isConfigured(window))
+    private fun canPresent(): Boolean = live && shown && !minimized && (!isWayland || native.isConfigured(window))
 
     private fun needsFrame(): Boolean = dirtyCompose || scene.hasPendingMeasureOrLayout || scene.hasPendingDraw
 
     /** Returns 1 when a frame slot is available. Recovers from a device loss reported while waiting. */
-    private fun waitEvents(maxWaitMs: Long, waitForFrameSlot: Boolean, frameReadyOut: MemorySegment): Int {
+    private fun waitEvents(maxWaitMs: Long, waitForFrameSlot: Boolean): Int {
         val result = native.waitEvents(window, dispatcher.nextTimeoutMillis(maxWaitMs), waitForFrameSlot, frameReadyOut)
         if (result == DcompNative.WAIT_DEVICE_LOST) handleDeviceLost()
         return result
     }
 
     /** Waits for one slot or event; `false` means go around the loop again. */
-    private fun awaitFrameSlot(frameReadyOut: MemorySegment): Boolean {
+    private fun awaitFrameSlot(): Boolean {
         if (frameWaitStartNanos == 0L) frameWaitStartNanos = System.nanoTime()
-        if (waitEvents(MAX_FRAME_WAIT_MS, waitForFrameSlot = true, frameReadyOut) == 1) return true
+        if (waitEvents(MAX_FRAME_WAIT_MS, waitForFrameSlot = true) == 1) return true
         // Windows may stop signalling slots (RDP, headless, display off), so draw without one. A Wayland compositor
         // withholds them only from a window nobody sees; a rare frame there keeps animation-driven code moving.
         val fallbackNanos = if (isWayland) 1_000_000_000L else 60_000_000L
@@ -343,7 +415,8 @@ internal class WindowSession(
     }
 
     private fun renderFrame(syncInterval: Int) {
-        if (framePhase != FramePhase.None || closing) return
+        if (framePhase != FramePhase.None || ended) return
+        if (canPresent()) hiddenFrames = 0
         try {
             orFail { drawAndPresent(syncInterval) }
         } finally {
@@ -369,7 +442,7 @@ internal class WindowSession(
             scene.measureAndLayout()
         }
         failIfCompositionDied()
-        if (closing) return
+        if (ended) return
 
         framePhase = FramePhase.Draw
         val index = native.getCurrentBackbufferIndex(window)
@@ -386,6 +459,7 @@ internal class WindowSession(
             scene.draw(canvas.asComposeCanvas())
         }
         canvas.restoreToCount(saveCount)
+        if (!live) return
         surface.flushAndSubmit(syncCpu = false)
 
         // Cleared before the commit, so a requestCommit() that arrives during it is kept.
@@ -434,6 +508,8 @@ internal class WindowSession(
 
     private fun wake() {
         synchronized(windowLock) { windowOrNull?.let(native::wakeWindow) }
+        // Once the window is lost or failed, the UI thread parks instead of waiting in it.
+        LockSupport.unpark(uiThread)
     }
 
     // endregion
@@ -467,12 +543,15 @@ internal class WindowSession(
 
     private fun replaceGraphics() {
         for (listener in graphicsListeners) guarded { listener.onBeforeRelease() }
+        if (!live) return
         while (true) {
             val failure = try {
                 // When the adapter keeps failing, render on the CPU.
                 val result = surfaces.recreateAfterDeviceLost(preferWarp || consecutiveDeviceLosses >= 2)
                 if (result == DcompAbi.OK) break
                 IllegalStateException("dcomp_window_recreate_graphics failed: ${DcompAbi.resultName(result)}")
+            } catch (t: WindowLostException) {
+                throw t
             } catch (t: Throwable) {
                 t
             }
@@ -480,6 +559,7 @@ internal class WindowSession(
         }
         debugLayerActive = config.enableDebugLayer && native.isDebugLayerActive(window)
         updateAdapterInfo()
+        hiddenFrames = 0
         // Native sizes the new swapchain from the window, which may have changed since the last RESIZED.
         syncSceneSize(surfaces.widthPx, surfaces.heightPx, state.dpiScale)
         dirtyCompose = true
@@ -498,6 +578,12 @@ internal class WindowSession(
 
     /** Returns whether the application consumed a key event. */
     private fun onNativeEvent(ev: NativeEventData): Boolean {
+        if (ev.type == DcompAbi.EVENT_SESSION_ENDING) {
+            endSession()
+            return false
+        }
+        // The rest of a batch in which the window failed.
+        if (!live) return false
         var consumed = false
         orFail {
             when (ev.type) {
@@ -507,7 +593,7 @@ internal class WindowSession(
                     onResized(latest?.width ?: surfaces.widthPx, latest?.height ?: surfaces.heightPx, ev.f0)
                 }
                 // Sent by a timer while a Win32 modal loop (window drag, menu) keeps runLoop from running.
-                DcompAbi.EVENT_WAKE -> if (isIdle() && !closing) {
+                DcompAbi.EVENT_WAKE -> if (isIdle() && !ended) {
                     runPendingWork()
                     if (!closing && canPresent()) {
                         if (needsFrame()) renderFrame(syncInterval = 0) else if (dirtyVisuals) commitVisuals()
@@ -522,7 +608,7 @@ internal class WindowSession(
 
     private fun dispatchEvent(ev: NativeEventData) {
         when (ev.type) {
-            DcompAbi.EVENT_CLOSE_REQUESTED -> onCloseRequest()
+            DcompAbi.EVENT_CLOSE_REQUESTED -> requestUserClose()
             DcompAbi.EVENT_FOCUS_CHANGED -> {
                 val focused = ev.i0 != 0
                 windowInfo.isWindowFocused = focused
@@ -539,6 +625,7 @@ internal class WindowSession(
             }
             DcompAbi.EVENT_THEME_CHANGED -> {
                 state.systemTheme = systemThemeFromNative(ev.i0)
+                state.shellTheme = systemThemeFromNative(ev.i1)
                 refreshOsInputSettings()
             }
             DcompAbi.EVENT_DECORATION_CHANGED ->
@@ -564,7 +651,7 @@ internal class WindowSession(
 
     private fun onResized(width: Int, height: Int, scale: Float) {
         // Win32 reports an empty client area for a minimized window.
-        if (closing || width <= 0 || height <= 0) return
+        if (ended || width <= 0 || height <= 0) return
         pendingResize = Resize(width, height, scale)
         // Applied before returning even from within a mutation: Win32 modal loops need the new frame right now.
         if (isIdle()) applyPendingResize()
@@ -572,7 +659,7 @@ internal class WindowSession(
     }
 
     private fun applyPendingResize() {
-        while (!closing) {
+        while (!ended) {
             val resize = pendingResize ?: return
             pendingResize = null
             inResize = true
@@ -638,7 +725,7 @@ internal class WindowSession(
 
     override fun setMinMaxSize(limits: WindowSizeLimits) = mutations.submit { applySizeLimits(limits) }
 
-    override fun setIcon(icon: WindowIcon) = mutations.submit { applyIcon(icon) }
+    override fun setIcon(icon: WindowIcon, size: WindowIconSize) = mutations.submit { applyIcon(icon, size) }
 
     override fun setClientBounds(bounds: WindowClientBounds) = mutations.submit { applyClientBounds(bounds) }
 
@@ -647,9 +734,13 @@ internal class WindowSession(
     }
 
     override fun capturePlacement(): WindowPlacementSnapshot? {
-        val win = windowOrNull ?: return null
+        if (windowOrNull == null) return null
         requireUiThread("capturePlacement")
-        val p = native.getPlacement(win)
+        return if (live) readPlacement() else lastPlacement
+    }
+
+    private fun readPlacement(): WindowPlacementSnapshot {
+        val p = native.getPlacement(window)
         return WindowPlacementSnapshot(p.x, p.y, p.width, p.height, placementModeFromNative(p.mode))
     }
 
@@ -658,7 +749,7 @@ internal class WindowSession(
     override fun bringToFront(request: ActivationRequest) = mutations.submit {
         applyVisibility()
         val visibility = state.visibility
-        if (!closing && visibility.visible && visibility.hideCount == request.hideCount) {
+        if (!ended && visibility.visible && visibility.hideCount == request.hideCount) {
             native.bringToFront(window, request.token)
         }
     }
@@ -671,8 +762,15 @@ internal class WindowSession(
     private fun applySizeLimits(limits: WindowSizeLimits) =
         native.setMinMaxSize(window, limits.minWidth, limits.minHeight, limits.maxWidth, limits.maxHeight)
 
-    private fun applyIcon(icon: WindowIcon) =
-        checkNative(native.setIconBgra(window, icon.bgra, icon.width, icon.height), "dcomp_window_set_icon_bgra")
+    private fun applyIcon(icon: WindowIcon, size: WindowIconSize) {
+        val nativeSize = when (size) {
+            WindowIconSize.Both -> DcompAbi.ICON_SIZE_BOTH
+            WindowIconSize.Small -> DcompAbi.ICON_SIZE_SMALL
+            WindowIconSize.Big -> DcompAbi.ICON_SIZE_BIG
+        }
+        val result = native.setIconBgra(window, nativeSize, icon.bgra, icon.width, icon.height)
+        checkNative(result, "dcomp_window_set_icon_bgra")
+    }
 
     private fun applyClientBounds(bounds: WindowClientBounds) = checkNative(
         native.setBoundsPx(window, bounds.x, bounds.y, bounds.width, bounds.height),
@@ -689,6 +787,8 @@ internal class WindowSession(
         if (!visible) {
             shown = false
             minimized = false
+            // The last frames drawn while showing may still be queued.
+            hiddenFrames = MAX_HIDDEN_WARP_FRAMES
             native.showWindow(window, false)
         } else if (isWayland) {
             // Mapping takes a configure from the compositor and then a buffer. When the configure is still
@@ -698,9 +798,14 @@ internal class WindowSession(
             native.showWindow(window, true)
             if (native.isConfigured(window)) renderFrame(syncInterval = 0)
         } else {
-            if (needsFrame()) renderFrame(syncInterval = 0)
+            // DWM may take no frame of the software adapter from a hidden window, and presenting blocks once all
+            // buffers wait for it. The loop then draws right after the show instead.
+            if (needsFrame() && !(surfaces.isWarp && hiddenFrames >= MAX_HIDDEN_WARP_FRAMES)) {
+                hiddenFrames++
+                renderFrame(syncInterval = 0)
+            }
             // Callbacks of that frame may have hidden or closed the window again; then it must never flash up.
-            if (closing || !state.visibility.visible) return
+            if (ended || !state.visibility.visible) return
             shown = true
             native.showWindow(window, true)
         }
@@ -708,7 +813,63 @@ internal class WindowSession(
 
     // endregion
 
-    // region Errors and teardown
+    // region Close requests, errors and teardown
+
+    private fun requestUserClose() {
+        // Requests that were already queued when the application closed the window are moot.
+        if (!closing) guarded { requestClose(DirectCompositionCloseReason.User) }
+    }
+
+    private fun requestClose(reason: DirectCompositionCloseReason) {
+        closeReason = reason
+        onCloseRequest(reason)
+    }
+
+    /**
+     * Windows may end the process as soon as the WM_ENDSESSION callback returns. As AWT does, end the JVM as for SIGTERM
+     * (shutdown hooks, or the application's own TERM handler) and stay here, running the window's messages and the UI
+     * thread's tasks, until the JVM halts the process.
+     */
+    private fun endSession() {
+        if (sessionEnding) return
+        sessionEnding = true
+        try {
+            Signal.raise(Signal("TERM"))
+        } catch (_: IllegalArgumentException) {
+            return // This runtime has no TERM (-Xrs), so the session ends the process its own way.
+        }
+        try {
+            while (true) {
+                native.pollEvents(window, quitOut)
+                dispatcher.drainDueTasks(::report)
+                outOfFrameExecutor.drain()
+                val waitNanos = dispatcher.nextWaitNanos()
+                val waitMs = when {
+                    waitNanos < 0L -> -1 // until a message; the dispatcher's wake posts one
+                    else -> ((waitNanos + 999_999L) / 1_000_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                }
+                val result = native.waitEvents(window, waitMs, waitForFrameLatency = false, frameReadyOut)
+                // A lost device ends every wait at once, and it is not worth replacing any more.
+                if (result == DcompNative.WAIT_DEVICE_LOST) LockSupport.parkNanos(LOST_DEVICE_WAIT_NANOS)
+            }
+        } catch (t: Throwable) {
+            // The window's messages broke, but shutdown hooks may still wait for work on this thread.
+            report(t)
+            pumpUiThreadUntil(dispatcher, outOfFrameExecutor, isDone = { false }, onException = ::report)
+        }
+    }
+
+    /**
+     * Stops native work for the window, however it ends. Comes before anything that may wait for another thread:
+     * callers waiting for the UI thread get their fallback here, so the application may join them.
+     */
+    private fun stopNativeWork() {
+        if (live) {
+            lastPlacement = runCatching(::readPlacement).getOrNull()
+            live = false
+        }
+        dispatcher.stopCalls()
+    }
 
     private inline fun guarded(block: () -> Unit) {
         try {
@@ -728,10 +889,10 @@ internal class WindowSession(
 
     /** Reports an application exception. */
     private fun report(t: Throwable) {
-        if (starting) {
-            fail(t)
-            return
-        }
+        if (starting) fail(t) else callHandler(t)
+    }
+
+    private fun callHandler(t: Throwable) {
         try {
             exceptionHandler.onException(t)
         } catch (nested: Throwable) {
@@ -739,20 +900,34 @@ internal class WindowSession(
         }
     }
 
-    /** Ends the window; [run] throws the first failure. */
+    /** Ends the window. While it starts, [run] throws the first failure; any thread may report one then. */
     private fun fail(t: Throwable) {
-        val first = fatal
-        if (first == null) fatal = t else if (first !== t) first.addSuppressed(t)
-        closing = true
-        if (!dispatcher.isOnUiThread()) wake()
+        if (!starting) {
+            when {
+                // Not a failure of the host: the application only gets the close request.
+                t is WindowLostException -> {
+                    lost = true
+                    stopNativeWork()
+                }
+                lost -> callHandler(t)
+                else -> termination.fail(t)
+            }
+            return
+        }
+        val first = startFailure
+        if (first == null) startFailure = t else if (first !== t) first.addSuppressed(t)
     }
 
     /** A dead recomposer never composes again, so the window would freeze on its last frame. */
-    @OptIn(InternalCoroutinesApi::class)
     private fun failIfCompositionDied() {
-        if (!compositionJob.isActive && !closing) {
-            fail(coroutineFailure ?: compositionJob.getCancellationException())
-        }
+        if (live) compositionFailure()?.let(::fail)
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    private fun compositionFailure(): Throwable? {
+        if (compositionJob.isActive) return null
+        val cancellation = compositionJob.getCancellationException()
+        return cancellation.cause ?: cancellation
     }
 
     private fun checkNative(result: Int, function: String) {
@@ -767,12 +942,9 @@ internal class WindowSession(
         closing = true
         val started = !starting
         starting = false
-        var placement: WindowPlacementSnapshot? = null
-        windowOrNull?.let { win ->
-            guarded { native.clearCallbacks(win) }
-            // A window that failed to start has only default geometry, which must not override the config of a retry.
-            if (started) guarded { placement = capturePlacement() }
-        }
+        stopNativeWork()
+        windowOrNull?.let { win -> guarded { native.clearCallbacks(win) } }
+        guarded { platformContext.architectureComponents.dispose() }
         // The composition first: its onDispose blocks stop producer threads and release plane content.
         guarded { scene.close() }
         guarded { recomposer.close() }
@@ -781,7 +953,8 @@ internal class WindowSession(
         Win32RuntimeHooks.detachUiDispatcher()
         guarded { dispatcher.shutdown(::report) }
         for (plane in planes) guarded { plane.close() }
-        state.detach(placement)
+        // A window that failed to start has only default geometry, which must not override the config of a retry.
+        state.detach(if (started) lastPlacement else null)
 
         Win32RuntimeHooks.isOnUiThread = null
         Win32RuntimeHooks.clipboardGetText = null
@@ -798,19 +971,19 @@ internal class WindowSession(
 
     // endregion
 
-    private inline fun <T> onClipboard(block: (MemorySegment) -> T): T {
-        requireUiThread("Clipboard access")
-        return block(window)
-    }
+    // The clipboard belongs to the UI thread, where the window handles its messages (WM_DESTROYCLIPBOARD).
+    private fun getClipboardText(): String? =
+        dispatcher.callOnUiThread(null) { if (live) native.clipboardGetText(window) else null }
 
     private fun setClipboardText(text: String): Boolean =
-        onClipboard { native.clipboardSetText(it, text) } == DcompAbi.OK
+        dispatcher.callOnUiThread(false) { live && native.clipboardSetText(window, text) == DcompAbi.OK }
 
     private inner class Scope : DirectCompositionWindowScope {
         override val windowState: DirectCompositionWindowState get() = state
 
         override fun createPlane(layer: CompositionPlaneLayer, zOrder: Int): CompositionPlane {
             requireUiThread("createPlane")
+            check(live) { "Window is closed" }
             val nativeLayer = when (layer) {
                 CompositionPlaneLayer.Underlay -> DcompAbi.PLANE_UNDERLAY
                 CompositionPlaneLayer.Overlay -> DcompAbi.PLANE_OVERLAY
@@ -820,6 +993,8 @@ internal class WindowSession(
                 handle = native.createPlane(window, nativeLayer, zOrder),
                 layer = layer,
                 isWayland = isWayland,
+                isLive = { live },
+                dispatcher = dispatcher,
                 requireUiThread = { requireUiThread("CompositionPlane") },
                 onVisualDirty = { dirtyVisuals = true },
                 onClosed = { planes.remove(it) },
@@ -830,10 +1005,11 @@ internal class WindowSession(
         }
 
         override fun recreateGraphics(preferWarp: Boolean) {
-            requireUiThread("recreateGraphics")
-            mutations.submit {
-                this@WindowSession.preferWarp = preferWarp
-                orFail { this@WindowSession.recreateGraphics() }
+            dispatcher.callOnUiThread(Unit) {
+                mutations.submit {
+                    this@WindowSession.preferWarp = preferWarp
+                    this@WindowSession.recreateGraphics()
+                }
             }
         }
 
@@ -846,14 +1022,13 @@ internal class WindowSession(
             return AutoCloseable { graphicsListeners.remove(listener) }
         }
 
-        override fun getClipboardText(): String? = onClipboard { native.clipboardGetText(it) }
+        override fun getClipboardText(): String? = this@WindowSession.getClipboardText()
 
         override fun setClipboardText(text: String): Boolean = this@WindowSession.setClipboardText(text)
 
-        override fun getClientRectScreenPx(): IntArray {
-            requireUiThread("getClientRectScreenPx")
-            return native.getClientRectScreen(window)
-        }
+        override fun getClientRectScreenPx(): IntArray =
+            dispatcher.callOnUiThread(null) { if (live) native.getClientRectScreen(window) else null }
+                ?: error("Window is closed")
 
         override fun runOnUiThread(block: () -> Unit) {
             if (dispatcher.isOnUiThread()) block() else dispatcher.dispatch(EmptyCoroutineContext, Runnable(block))
@@ -869,13 +1044,13 @@ internal class WindowSession(
 
         /** The OS takes over the pointer and never sends the release, so Compose must drop its gesture first. */
         private fun submitGesture(begin: () -> Unit) = mutations.submit {
-            inSceneDispatch { input.cancelPointers() }
-            if (!closing) begin()
+            inSceneDispatch { guarded { input.cancelPointers() } }
+            if (!ended) begin()
         }
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             requireUiThread("sendKeyEvent")
-            return !closing && inSceneDispatch { input.sendKey(event) }
+            return live && inSceneDispatch { input.sendKey(event) }
         }
 
         override fun requestCommit() {
@@ -900,7 +1075,7 @@ internal class WindowSession(
         @UnsafeNativeHandleApi
         override val d3d12CommandQueueHandle: Long get() = liveHandle { surfaces.d3d12CommandQueuePtr }
 
-        private inline fun liveHandle(handle: () -> Long): Long = if (windowOrNull != null) handle() else 0L
+        private inline fun liveHandle(handle: () -> Long): Long = if (live) handle() else 0L
     }
 
     private companion object {
@@ -908,6 +1083,8 @@ internal class WindowSession(
         const val MAX_FRAME_WAIT_MS: Long = 16L
         const val MAX_DEVICE_LOSSES: Int = 3
         const val DEVICE_LOSS_STREAK_NANOS: Long = 10_000_000_000L
+        const val LOST_DEVICE_WAIT_NANOS: Long = 16_000_000L
+        const val MAX_HIDDEN_WARP_FRAMES: Int = 2
     }
 }
 

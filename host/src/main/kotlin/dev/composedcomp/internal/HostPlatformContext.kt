@@ -8,6 +8,7 @@ import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.PlatformContext
 import androidx.compose.ui.platform.PlatformOutOfFrameExecutor
 import androidx.compose.ui.platform.PlatformTextInputMethodRequest
@@ -45,6 +46,12 @@ internal class HostPlatformContext(
     private val ime: NativeImeController,
     private val setCursor: (cursorId: Int) -> Unit,
 ) : PlatformContext {
+    /** One owner per window, so back navigation, view models and saved state are not shared across windows. */
+    val architectureComponents = WindowArchitectureComponents()
+
+    override val architectureComponentsOwner: DefaultArchitectureComponentsOwner
+        get() = architectureComponents.owner
+
     override val clipboard: Clipboard = createPlatformClipboard()
 
     override suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing =

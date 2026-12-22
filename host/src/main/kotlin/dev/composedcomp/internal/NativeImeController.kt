@@ -223,6 +223,31 @@ internal class NativeImeController(
         onCompositionDirty()
     }
 
+    /**
+     * Escape while composing discards the preedit on both sides, as native editors do. Returns false when nothing is
+     * being composed, and the key goes on to the scene and back navigation.
+     */
+    fun cancelPreedit(): Boolean {
+        val session = activeSession ?: return false
+        if (session.composingState == null) return false
+        if (!endDivergedComposition(session)) {
+            onNativeImeUpdate(
+                NativeImeUpdateData(
+                    flags = DcompAbi.IME_FLAG_CLEAR_PREEDIT,
+                    sessionId = session.id,
+                    commitText = "",
+                    preeditText = "",
+                    deleteBeforeU16 = 0,
+                    deleteAfterU16 = 0,
+                    preeditCursorStart = -1,
+                    preeditCursorEnd = -1,
+                )
+            )
+            backend.resetIme(session.id)
+        }
+        return true
+    }
+
     private fun TextEditingScope.deleteRange(start: Int, end: Int) {
         setComposingRegion(start, end)
         commitText("", 1)

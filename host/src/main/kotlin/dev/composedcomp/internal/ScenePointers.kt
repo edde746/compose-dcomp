@@ -31,7 +31,7 @@ import androidx.compose.ui.scene.ComposeScenePointer
  * Native touch id `n` is [PointerId] `n + 1`: the mouse is id 0, and Wayland numbers contacts from
  * 0, so a finger never takes over the hovering mouse's pointer id.
  */
-internal class ScenePointers {
+internal class ScenePointers(private val scene: ComposeScene) {
     private val touches = LinkedHashMap<Int, ComposeScenePointer>()
     /** The scene has the mouse pressed, with [mouseButtons]. */
     private var mouseHeld = false
@@ -40,7 +40,8 @@ internal class ScenePointers {
     private var mouseBlocked = false
     /** Where the real mouse is: inside the window, at [mousePosition]. */
     private var mouseInside = false
-    private var mousePosition = Offset.Zero
+    var mousePosition = Offset.Zero
+        private set
     /** The scene's last mouse event left it hovering (anything but Exit, with no touch since). */
     private var sceneHovering = false
     /** The latest input's time and modifiers, for what a cancel sends. */
@@ -49,7 +50,6 @@ internal class ScenePointers {
 
     /** Returns whether the scene got the event (for a press: whether it owns the gesture). */
     fun sendMouse(
-        scene: ComposeScene,
         eventType: PointerEventType,
         position: Offset,
         buttons: PointerButtons,
@@ -71,14 +71,14 @@ internal class ScenePointers {
         }
         if (mouseBlocked) {
             if (isExit) {
-                if (sceneHovering) send(scene, PointerEventType.Exit, position, keyboardModifiers, timeMillis)
+                if (sceneHovering) send(PointerEventType.Exit, position, keyboardModifiers, timeMillis)
                 return false
             }
             if (anyPressed) return false
             mouseBlocked = false
             if (eventType == PointerEventType.Release) {
                 // The release of a press the scene never got: only bring its hover up to date.
-                restoreHover(scene, keyboardModifiers, timeMillis)
+                restoreHover(keyboardModifiers, timeMillis)
                 return false
             }
         }
@@ -104,11 +104,10 @@ internal class ScenePointers {
     }
 
     /**
-     * [phase] is the native one: 1 down, 2 move, 3 up, 4 cancel (which cancels everything, as [cancel]).
+     * [phase] is the native one: [TOUCH_DOWN], 2 for a move, or [TOUCH_UP].
      * Returns whether the scene got the event (for a down: whether it owns the gesture).
      */
     fun sendTouch(
-        scene: ComposeScene,
         rawId: Int,
         phase: Int,
         position: Offset,
@@ -118,40 +117,35 @@ internal class ScenePointers {
     ): Boolean {
         lastTimeMillis = timeMillis
         lastModifiers = keyboardModifiers
-        when (phase) {
-            4 -> {
-                cancel(scene)
-                return false
+        if (phase == TOUCH_DOWN) {
+            if (mouseHeld) return false
+            if (touches.isEmpty() && sceneHovering) {
+                send(PointerEventType.Exit, mousePosition, keyboardModifiers, timeMillis)
             }
-            1 -> {
-                if (mouseHeld) return false
-                if (touches.isEmpty() && sceneHovering) {
-                    send(scene, PointerEventType.Exit, mousePosition, keyboardModifiers, timeMillis)
-                }
-            }
+        } else if (rawId !in touches) {
             // A contact the scene never got down (dropped, or forgotten by a cancel) stays dropped.
-            else -> if (rawId !in touches) return false
+            return false
         }
         touches[rawId] = ComposeScenePointer(
             id = PointerId(rawId.toUInt().toLong() + 1),
             position = position,
-            pressed = phase != 3,
+            pressed = phase != TOUCH_UP,
             type = PointerType.Touch,
             pressure = pressure,
         )
         scene.sendPointerEvent(
             eventType = when (phase) {
-                1 -> PointerEventType.Press
-                3 -> PointerEventType.Release
+                TOUCH_DOWN -> PointerEventType.Press
+                TOUCH_UP -> PointerEventType.Release
                 else -> PointerEventType.Move
             },
             pointers = touches.values.toList(),
             keyboardModifiers = keyboardModifiers,
             timeMillis = timeMillis,
         )
-        if (phase == 3) {
+        if (phase == TOUCH_UP) {
             touches.remove(rawId)
-            if (touches.isEmpty()) restoreHover(scene, keyboardModifiers, timeMillis)
+            if (touches.isEmpty()) restoreHover(keyboardModifiers, timeMillis)
         }
         return true
     }
@@ -161,23 +155,22 @@ internal class ScenePointers {
      * resize) and forgets every pointer with it: the contacts and the held mouse, whose buttons stay
      * dropped until they are up. A cancelled touch hands hover back to the mouse.
      */
-    fun cancel(scene: ComposeScene) {
+    fun cancel() {
         val touchEnded = touches.isNotEmpty()
         touches.clear()
         if (mouseHeld) mouseBlocked = true
         mouseHeld = false
         mouseButtons = PointerButtons()
         scene.cancelPointerInput()
-        if (touchEnded) restoreHover(scene, lastModifiers, lastTimeMillis)
+        if (touchEnded) restoreHover(lastModifiers, lastTimeMillis)
     }
 
-    private fun restoreHover(scene: ComposeScene, keyboardModifiers: PointerKeyboardModifiers, timeMillis: Long) {
+    private fun restoreHover(keyboardModifiers: PointerKeyboardModifiers, timeMillis: Long) {
         if (!mouseInside || mouseBlocked) return
-        send(scene, PointerEventType.Enter, mousePosition, keyboardModifiers, timeMillis)
+        send(PointerEventType.Enter, mousePosition, keyboardModifiers, timeMillis)
     }
 
     private fun send(
-        scene: ComposeScene,
         eventType: PointerEventType,
         position: Offset,
         keyboardModifiers: PointerKeyboardModifiers,
@@ -192,5 +185,10 @@ internal class ScenePointers {
             buttons = PointerButtons(),
             keyboardModifiers = keyboardModifiers,
         )
+    }
+
+    companion object {
+        const val TOUCH_DOWN: Int = 1
+        const val TOUCH_UP: Int = 3
     }
 }

@@ -19,6 +19,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
 import dev.composedcomp.CompositionPlane
 import dev.composedcomp.CompositionPlaneLayer
+import dev.composedcomp.DirectCompositionCloseReason
 import dev.composedcomp.DirectCompositionConfig
 import dev.composedcomp.DirectCompositionExceptionHandler
 import dev.composedcomp.DirectCompositionRunResult
@@ -70,6 +71,7 @@ internal fun harnessWindow(
     allowDebugErrors: Boolean = false,
     isExpectedException: (Throwable) -> Boolean = { false },
     onFramePresented: ((FrameTelemetry) -> Unit)? = null,
+    onCloseRequest: (DirectCompositionCloseReason) -> Unit = { state.close() },
     onReady: ((DirectCompositionWindowScope) -> Unit)? = null,
     content: @Composable DirectCompositionWindowScope.() -> Unit = { Box(Modifier.fillMaxSize().background(PanelColor)) },
     drive: suspend DirectCompositionWindowScope.() -> Unit,
@@ -84,6 +86,7 @@ internal fun harnessWindow(
             config = config,
             exceptionHandler = DirectCompositionExceptionHandler { if (!isExpectedException(it)) unexpected += it },
             onFramePresented = onFramePresented,
+            onCloseRequest = onCloseRequest,
             onReady = onReady,
         ) {
             // During the first composition, so before the window is shown.

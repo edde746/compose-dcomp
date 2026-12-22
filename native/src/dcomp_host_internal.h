@@ -141,7 +141,8 @@ struct DcompWindow {
     POINT default_origin{};                       // workspace origin for placements saved on a missing monitor
     bool host_placing{false};                     // inside a host-initiated move whose size is already final
 
-    HICON icon{nullptr};
+    HICON icon_big{nullptr};
+    HICON icon_small{nullptr};
 
     // Callbacks
     DcompEventCallback on_event{nullptr};

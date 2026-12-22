@@ -46,6 +46,16 @@ internal object Win32 {
     private val getWindowTextW = user32.bind("GetWindowTextW", int, long, pointer, int)
     private val loadCursorW = user32.bind("LoadCursorW", long, long, long)
     private val getCursor = user32.bind("GetCursor", long)
+    private val setCursorPos = user32.bind("SetCursorPos", int, int, int)
+    private val getCursorPos = user32.bind("GetCursorPos", int, pointer)
+    private val sendInput = user32.bind("SendInput", int, int, pointer, int)
+    private val getWindowThreadProcessId = user32.bind("GetWindowThreadProcessId", int, long, pointer)
+    private val getGuiResources = user32.bind("GetGuiResources", int, long, int)
+    private val getIconInfo = user32.bind("GetIconInfo", int, long, pointer)
+    private val deleteObject =
+        SymbolLookup.libraryLookup("gdi32.dll", Arena.global()).bind("DeleteObject", int, long)
+    private val ntQuerySystemInformation =
+        SymbolLookup.libraryLookup("ntdll.dll", Arena.global()).bind("NtQuerySystemInformation", int, int, pointer, int, pointer)
     private val getKeyboardState = user32.bind("GetKeyboardState", int, pointer)
     private val setKeyboardState = user32.bind("SetKeyboardState", int, pointer)
     private val initializeTouchInjection = user32.bind("InitializeTouchInjection", int, int, int)
@@ -67,6 +77,8 @@ internal object Win32 {
     private val immReleaseContext = imm32.bind("ImmReleaseContext", int, long, long)
     private val immGetCompositionWindow = imm32.bind("ImmGetCompositionWindow", int, long, pointer)
 
+    const val WM_CLOSE = 0x0010
+    const val WM_ENDSESSION = 0x0016
     const val WM_SETCURSOR = 0x0020
     const val WM_GETICON = 0x007F
     const val WM_KEYDOWN = 0x0100
@@ -78,6 +90,8 @@ internal object Win32 {
     const val WM_MOUSEMOVE = 0x0200
     const val WM_LBUTTONDOWN = 0x0201
     const val WM_LBUTTONUP = 0x0202
+    const val WM_SYSCOMMAND = 0x0112
+    const val WM_MOUSELEAVE = 0x02A3
     const val WM_MOUSEWHEEL = 0x020A
     const val WM_IME_CHAR = 0x0286
     const val WM_DPICHANGED = 0x02E0
@@ -184,7 +198,71 @@ internal object Win32 {
         String(buffer.asSlice(0L, length * 2L).toArray(ValueLayout.JAVA_BYTE), Charsets.UTF_16LE)
     }
 
-    fun windowIcon(hwnd: Long): Long = sendMessage(hwnd, WM_GETICON, 1L /* ICON_BIG */, 0L)
+    fun windowIcon(hwnd: Long, big: Boolean): Long =
+        sendMessage(hwnd, WM_GETICON, if (big) 1L /* ICON_BIG */ else 0L /* ICON_SMALL */, 0L)
+
+    fun isIconAlive(icon: Long): Boolean = Arena.ofConfined().use { arena ->
+        val info = arena.allocate(32L, 8L)
+        val alive = (getIconInfo.invokeExact(icon, info) as Int) != 0
+        if (alive) {
+            // ICONINFO.hbmMask and hbmColor are copies the caller owns.
+            for (offset in longArrayOf(16L, 24L)) {
+                val bitmap = info.get(long, offset)
+                if (bitmap != 0L) requireOk("DeleteObject", deleteObject.invokeExact(bitmap) as Int)
+            }
+        }
+        alive
+    }
+
+    /** This process's USER objects, or its GDI objects. */
+    fun guiObjects(user: Boolean): Int =
+        getGuiResources.invokeExact(-1L /* GetCurrentProcess() */, if (user) 1 else 0) as Int
+
+    fun setCursorPos(x: Int, y: Int) = requireOk("SetCursorPos", setCursorPos.invokeExact(x, y) as Int)
+
+    fun cursorPos(): Pair<Int, Int> = Arena.ofConfined().use { arena ->
+        val point = arena.allocate(8L, 4L)
+        requireOk("GetCursorPos", getCursorPos.invokeExact(point) as Int)
+        point.get(int, 0L) to point.get(int, 4L)
+    }
+
+    /** A real left press and release at the cursor, in one `SendInput` as a quick user's click is. */
+    fun sendLeftClick() = Arena.ofConfined().use { arena ->
+        // Two INPUTs of 40 bytes: type (INPUT_MOUSE = 0) at 0, MOUSEINPUT.dwFlags at 20.
+        val inputs = arena.allocate(80L, 8L)
+        inputs.set(int, 20L, 0x0002 /* MOUSEEVENTF_LEFTDOWN */)
+        inputs.set(int, 60L, 0x0004 /* MOUSEEVENTF_LEFTUP */)
+        check((sendInput.invokeExact(2, inputs, 40) as Int) == 2) { "SendInput failed" }
+    }
+
+    fun windowThreadId(hwnd: Long): Int = getWindowThreadProcessId.invokeExact(hwnd, MemorySegment.NULL) as Int
+
+    /** A thread's context switches so far, from `SYSTEM_PROCESS_INFORMATION`. */
+    fun threadContextSwitches(threadId: Int): Long = Arena.ofConfined().use { arena ->
+        val needed = arena.allocate(int)
+        var size = 1 shl 20
+        var info: MemorySegment
+        while (true) {
+            info = arena.allocate(size.toLong(), 16L)
+            val status = ntQuerySystemInformation.invokeExact(5 /* SystemProcessInformation */, info, size, needed) as Int
+            if (status == 0) break
+            check(status == 0xC0000004.toInt() /* STATUS_INFO_LENGTH_MISMATCH */) {
+                "NtQuerySystemInformation failed: 0x${status.toUInt().toString(16)}"
+            }
+            size = maxOf(size * 2, needed.get(int, 0L) + 65_536)
+        }
+        val processId = ProcessHandle.current().pid()
+        var process = 0L
+        while (info.get(long, process + 0x50L) != processId) {
+            val next = info.get(int, process).toUInt().toLong()
+            check(next != 0L) { "Process $processId is not listed" }
+            process += next
+        }
+        val thread = (0 until info.get(int, process + 4L)).map { process + 0x100L + it * 0x50L }
+            .firstOrNull { info.get(long, it + 0x30L) == threadId.toLong() }
+        checkNotNull(thread) { "Thread $threadId is not listed" }
+        info.get(int, thread + 0x40L).toUInt().toLong()
+    }
 
     fun isDarkTitleBar(hwnd: Long): Boolean = Arena.ofConfined().use { arena ->
         val out = arena.allocate(int)
@@ -350,6 +428,21 @@ internal object Win32 {
         val refs = comMethod(device5, 2, int, long).invokeExact(device5) as Int
         check(refs >= 0)
     }
+
+    fun comAddRef(instance: Long): Int = comMethod(instance, 1, int, long).invokeExact(instance) as Int
+
+    fun comRelease(instance: Long): Int = comMethod(instance, 2, int, long).invokeExact(instance) as Int
+
+    /** The buffer size from `IDXGISwapChain1::GetDesc1`. */
+    fun swapChainSize(swapChain: Long): Pair<Int, Int> = Arena.ofConfined().use { arena ->
+        val desc = arena.allocate(48L, 4L)
+        val hr = comMethod(swapChain, 18, int, long, pointer).invokeExact(swapChain, desc) as Int
+        check(hr == 0) { "GetDesc1 failed: 0x${hr.toUInt().toString(16)}" }
+        desc.get(int, 0L) to desc.get(int, 4L)
+    }
+
+    /** Binds another user32 function. */
+    fun user32(name: String, result: MemoryLayout?, vararg args: MemoryLayout): MethodHandle = user32.bind(name, result, *args)
 
     private fun comMethod(instance: Long, slot: Int, result: MemoryLayout?, vararg args: MemoryLayout): MethodHandle {
         val vtable = MemorySegment.ofAddress(instance).reinterpret(8L).get(long, 0L)

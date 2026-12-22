@@ -15,9 +15,9 @@ import dev.composedcomp.UnsafeNativeHandleApi
 private const val INSET = 40
 
 internal val recoverySuite = listOf(
-    HarnessTest("recreateGraphics to software and back", ::recreateGraphics),
-    HarnessTest("removed device recovers while animating", ::deviceRemovedWhileAnimating),
-    HarnessTest("removed device recovers while idle", ::deviceRemovedWhileIdle),
+    HarnessTest("recreateGraphics to software and back", body = ::recreateGraphics),
+    HarnessTest("removed device recovers while animating", body = ::deviceRemovedWhileAnimating),
+    HarnessTest("removed device recovers while idle", body = ::deviceRemovedWhileIdle),
 )
 
 private fun recoveryWindow(

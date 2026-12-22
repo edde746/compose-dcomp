@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -33,6 +34,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
@@ -40,6 +42,8 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import dev.composedcomp.DirectCompositionWindowScope
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.Win32PointerIcons
@@ -55,15 +59,17 @@ import java.nio.file.Path
 import kotlin.math.roundToInt
 
 internal val inputSuite = listOf(
-    HarnessTest("sendKeyEvent reaches the focused element, only from the UI thread", ::syntheticKeys),
-    HarnessTest("typing, shortcuts and Alt combinations in a text field", ::win32Typing),
-    HarnessTest("IME-processed keys are not delivered as key events", ::processKeyIsFiltered),
-    HarnessTest("clicks, double clicks and wheel", ::win32Pointer),
-    HarnessTest("pointer icons set the exact system cursor", ::cursors),
-    HarnessTest("a cancelled touch leaves no stuck contacts", ::touchCancel),
-    HarnessTest("typing through the compositor", ::waylandTyping),
-    HarnessTest("clicks through the compositor", ::waylandPointer),
-    HarnessTest("OS theme and double-click settings reach Compose", ::osSettings),
+    HarnessTest("sendKeyEvent reaches the focused element, only from the UI thread", body = ::syntheticKeys),
+    HarnessTest("Escape goes to the focused element first, then dismisses", body = ::escapeDismisses),
+    HarnessTest("a drag that leaves the window stays pressed", body = ::dragLeavesWindow),
+    HarnessTest("typing, shortcuts and Alt combinations in a text field", body = ::win32Typing),
+    HarnessTest("IME-processed keys are not delivered as key events", body = ::processKeyIsFiltered),
+    HarnessTest("clicks, double clicks and wheel", body = ::win32Pointer),
+    HarnessTest("pointer icons set the exact system cursor", body = ::cursors),
+    HarnessTest("a cancelled touch leaves no stuck contacts", body = ::touchCancel),
+    HarnessTest("typing through the compositor", body = ::waylandTyping),
+    HarnessTest("clicks through the compositor", body = ::waylandPointer),
+    HarnessTest("OS theme and double-click settings reach Compose", body = ::osSettings),
 )
 
 /** Remembers where an element is, for injecting input at it. */
@@ -108,6 +114,69 @@ private fun syntheticKeys() {
         }
         check(offThread.exceptionOrNull() is IllegalStateException) { "Off-thread call returned $offThread" }
         check(seen == listOf(KeyEventType.KeyDown, KeyEventType.KeyUp)) { "Delivered events: $seen" }
+    }
+}
+
+@OptIn(InternalComposeUiApi::class, UnsafeNativeHandleApi::class)
+private fun escapeDismisses() {
+    val target = FocusTarget()
+    val open = mutableStateOf(true)
+    var consume = true
+    harnessWindow(content = {
+        Box(Modifier.fillMaxSize().background(PanelColor))
+        if (open.value) {
+            Popup(onDismissRequest = { open.value = false }, properties = PopupProperties(focusable = true)) {
+                Box(target.modifier.size(120.dp).onKeyEvent { consume && it.key == Key.Escape }.focusable())
+            }
+        }
+    }) {
+        awaitShown()
+        fun escape() {
+            sendKeyEvent(KeyEvent(Key.Escape, KeyEventType.KeyDown))
+            sendKeyEvent(KeyEvent(Key.Escape, KeyEventType.KeyUp))
+        }
+        target.focus()
+        escape()
+        staysTrue("a consumed Escape keeps the popup open") { open.value }
+        consume = false
+        escape()
+        eventually("Escape to dismiss the popup") { !open.value }
+        if (isWindows) {
+            awaitNewFrame("the popup again") { open.value = true }
+            target.focus()
+            Win32.postKeyTap(nativeSurfaceHandle, 0x1B /* VK_ESCAPE */)
+            eventually("a real Escape key to dismiss the popup") { !open.value }
+        }
+    }
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun dragLeavesWindow() {
+    windowsOnly()
+    val events = mutableListOf<Pair<PointerEventType, Boolean>>()
+    harnessWindow(content = {
+        Box(Modifier.fillMaxSize().background(PanelColor).pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) awaitPointerEvent().let { events += it.type to it.buttons.isPrimaryPressed }
+            }
+        })
+    }) {
+        awaitShown()
+        val hwnd = nativeSurfaceHandle
+        // Sent without a pause, so moves of the real mouse cannot come in between.
+        Win32.sendMessage(hwnd, Win32.WM_MOUSEMOVE, 0L, Win32.makeLParam(200, 200))
+        Win32.sendMessage(hwnd, Win32.WM_LBUTTONDOWN, 1L, Win32.makeLParam(200, 200))
+        Win32.sendMessage(hwnd, Win32.WM_MOUSEMOVE, 1L, Win32.makeLParam(220, 200))
+        Win32.sendMessage(hwnd, Win32.WM_MOUSELEAVE, 0L, 0L)
+        Win32.sendMessage(hwnd, Win32.WM_MOUSEMOVE, 1L, Win32.makeLParam(240, 200))
+        Win32.sendMessage(hwnd, Win32.WM_LBUTTONUP, 0L, Win32.makeLParam(240, 200))
+        eventually("the release") { events.any { it.first == PointerEventType.Release } }
+        val press = events.indexOfFirst { it.first == PointerEventType.Press }
+        val release = events.indexOfFirst { it.first == PointerEventType.Release }
+        check(events.count { it.first == PointerEventType.Press } == 1 && events.count { it.first == PointerEventType.Release } == 1) {
+            "Expected one press and one release: $events"
+        }
+        check(press >= 0 && events.subList(press, release).all { it.second }) { "The button was released during the drag: $events" }
     }
 }
 
@@ -291,6 +360,16 @@ private fun touchCancel() {
         if (denied == 5 /* ERROR_ACCESS_DENIED */) skip("this session denies touch injection")
         check(denied == 0) { "Touch down rejected with Windows error $denied" }
         // One finger at a time: Windows delivers nothing for two that land in the same frame and rest, until they lift.
+        // Rarely, Windows still sends the first finger to another window and only its moves here, as mouse input.
+        repeat(2) { attempt ->
+            val giveUp = System.nanoTime() + 1_000_000_000L
+            holdUntil("the first touch contact", contacts = 1) { pressed == 1 || System.nanoTime() > giveUp }
+            if (pressed == 0) {
+                println("  touch ${attempt + 1} did not reach the window; lifting the finger and trying again")
+                inject("up", Win32.TOUCH_UP)
+                inject("down", Win32.TOUCH_DOWN)
+            }
+        }
         holdUntil("the first touch contact", contacts = 1) { pressed == 1 }
         inject("second down", Win32.TOUCH_UPDATE, Win32.TOUCH_DOWN)
         holdUntil("two touch contacts", contacts = 2) { pressed == 2 }
@@ -426,6 +505,15 @@ private fun clickThroughSway() {
     }
 }
 
+private fun registryTheme(name: String): WindowSystemTheme {
+    val value = Win32Registry.read("""Software\Microsoft\Windows\CurrentVersion\Themes\Personalize""", name)
+    return when (value?.takeIf { it.isDword }?.dword) {
+        null -> WindowSystemTheme.Unknown
+        0 -> WindowSystemTheme.Dark
+        else -> WindowSystemTheme.Light
+    }
+}
+
 private fun osSettings() {
     var problem: String? = "not composed"
     harnessWindow(content = {
@@ -438,6 +526,12 @@ private fun osSettings() {
                 doubleTap !in 100L..2_000L -> "implausible double-click time $doubleTap"
                 windowState.doubleClickSizePx.width <= 0 || windowState.doubleClickSizePx.height <= 0 ->
                     "double-click size ${windowState.doubleClickSizePx}"
+                isWindows && windowState.systemTheme != registryTheme("AppsUseLightTheme") ->
+                    "systemTheme ${windowState.systemTheme}, the apps' setting is ${registryTheme("AppsUseLightTheme")}"
+                isWindows && windowState.shellTheme != registryTheme("SystemUsesLightTheme") ->
+                    "shellTheme ${windowState.shellTheme}, the shell's setting is ${registryTheme("SystemUsesLightTheme")}"
+                !isWindows && windowState.shellTheme != windowState.systemTheme ->
+                    "shellTheme ${windowState.shellTheme} differs from systemTheme ${windowState.systemTheme}"
                 else -> null
             }
         }

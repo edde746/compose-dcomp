@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DCOMP_HOST_ABI_VERSION 3u
+#define DCOMP_HOST_ABI_VERSION 6u
 
 // Global init flags
 #define DCOMP_INIT_FLAG_DEBUG_LAYER 0x00000001u
@@ -70,6 +70,8 @@ typedef enum DcompResult {
     DCOMP_ERR_OUT_OF_MEMORY = 8,
     DCOMP_ERR_BUFFER_TOO_SMALL = 9,
     DCOMP_ERR_NOT_FOUND = 10,
+    // poll/wait events: the display connection is gone (Wayland: the compositor closed it or ended it over an error).
+    DCOMP_ERR_DISCONNECTED = 11,
 } DcompResult;
 
 typedef enum DcompPlaneLayer {
@@ -120,6 +122,14 @@ typedef enum DcompSystemTheme {
     DCOMP_SYSTEM_THEME_DARK    = 2,
 } DcompSystemTheme;
 
+// Which of a window's icons dcomp_window_set_icon_bgra replaces. Win32: ICON_SMALL (title bar), ICON_BIG (taskbar button,
+// Alt+Tab) or both from one image. Wayland: a toplevel has one icon, so SMALL changes nothing and BIG and BOTH replace it.
+typedef enum DcompIconSize {
+    DCOMP_ICON_SIZE_BOTH  = 0,
+    DCOMP_ICON_SIZE_SMALL = 1,
+    DCOMP_ICON_SIZE_BIG   = 2,
+} DcompIconSize;
+
 typedef enum DcompImeContentPurpose {
     DCOMP_IME_PURPOSE_NORMAL   = 0,
     DCOMP_IME_PURPOSE_PASSWORD = 1,
@@ -153,7 +163,7 @@ typedef enum DcompEventType {
     DCOMP_EVENT_DPI_CHANGED        = 3,
     DCOMP_EVENT_FOCUS_CHANGED      = 4,
     DCOMP_EVENT_STATE_CHANGED      = 5,
-    DCOMP_EVENT_THEME_CHANGED      = 6,
+    DCOMP_EVENT_THEME_CHANGED      = 6, // also double-click settings; i0: apps' theme, i1: shell's theme (DcompSystemTheme)
     DCOMP_EVENT_DECORATION_CHANGED = 7,
     DCOMP_EVENT_MOUSE_MOVE         = 10,
     DCOMP_EVENT_MOUSE_LEAVE        = 11,
@@ -164,6 +174,8 @@ typedef enum DcompEventType {
     DCOMP_EVENT_POINTER_TOUCH      = 16,
     DCOMP_EVENT_POINTER_CANCEL     = 17, // ends the mouse gesture and every touch contact; no release follows
     DCOMP_EVENT_WAKE               = 20, // Win32 only: paces frames and tasks while a move/size or menu loop blocks the pump
+    // Win32: WM_ENDSESSION(TRUE). Sent synchronously; the process may be terminated as soon as the callback returns.
+    DCOMP_EVENT_SESSION_ENDING     = 23,
 } DcompEventType;
 
 typedef struct DcompWindow DcompWindow;
@@ -371,7 +383,7 @@ DCOMP_API void        dcomp_window_set_placement_mode(DcompWindow* win, int32_t 
 DCOMP_API void        dcomp_window_set_always_on_top(DcompWindow* win, int32_t enabled); // No-op on Wayland, where the compositor decides stacking.
 DCOMP_API void        dcomp_window_set_min_max_size(DcompWindow* win, uint32_t min_w, uint32_t min_h, uint32_t max_w, uint32_t max_h);
 DCOMP_API void        dcomp_window_set_dark_titlebar(DcompWindow* win, int32_t enabled); // No-op on Wayland, where the compositor draws the title bar.
-DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, const uint8_t* bgra_pixels, uint32_t width, uint32_t height);
+DCOMP_API DcompResult dcomp_window_set_icon_bgra(DcompWindow* win, int32_t icon_size, const uint8_t* bgra_pixels, uint32_t width, uint32_t height);
 DCOMP_API DcompResult dcomp_window_get_placement(DcompWindow* win, DcompWindowPlacement* out_placement);
 DCOMP_API DcompResult dcomp_window_set_placement(DcompWindow* win, const DcompWindowPlacement* placement);
 // Client-area rectangle in physical px (screen coordinates on Win32, x/y ignored on Wayland; INT32_MIN keeps the
@@ -388,10 +400,16 @@ DCOMP_API uint64_t    dcomp_window_get_hwnd(DcompWindow* win);
 DCOMP_API int32_t     dcomp_window_bring_to_front(DcompWindow* win, const uint16_t* activation_token_utf16);
 DCOMP_API int32_t     dcomp_window_get_decoration_mode(DcompWindow* win);
 DCOMP_API int32_t     dcomp_window_is_configured(DcompWindow* win);
+// The press the application accepted (a touch contact id, or DCOMP_MOUSE_BUTTON_*): begin_move, begin_resize and
+// show_window_menu use its input serial on Wayland. No-op on Win32.
+DCOMP_API void        dcomp_window_set_active_gesture(DcompWindow* win, int32_t is_touch, int32_t id);
 DCOMP_API void        dcomp_window_begin_move(DcompWindow* win);
 DCOMP_API void        dcomp_window_begin_resize(DcompWindow* win, int32_t edge);
 DCOMP_API void        dcomp_window_show_window_menu(DcompWindow* win, int32_t x_px, int32_t y_px);
 DCOMP_API int32_t     dcomp_get_system_theme(void);
+// The shell's own colour scheme (DcompSystemTheme): on Win32 the taskbar's and Start's (SystemUsesLightTheme), which can
+// differ from the apps' (dcomp_get_system_theme); on Wayland the same as dcomp_get_system_theme.
+DCOMP_API int32_t     dcomp_get_shell_theme(void);
 DCOMP_API uint32_t    dcomp_get_double_click_time_ms(void);
 DCOMP_API void        dcomp_window_get_double_click_size_px(DcompWindow* win, uint32_t* out_w_px, uint32_t* out_h_px);
 

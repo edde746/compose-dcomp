@@ -272,8 +272,10 @@ static void fit_fullscreen(DcompWindow* win, WINDOWPOS* pos) {
     }
     const HMONITOR monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
     if (!monitor) return; // a window being minimized is parked outside every monitor
-    const HMONITOR previous = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST);
-    if (monitor != previous && !win->host_placing) move_windowed_rect(win, previous, monitor);
+    // No previous monitor: the window is being restored from where it was parked, or its monitor was removed.
+    const HMONITOR previous = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONULL);
+    const HMONITOR from = MonitorFromRect(&win->windowed_rect, MONITOR_DEFAULTTONEAREST);
+    if (previous && previous != monitor && from != monitor && !win->host_placing) move_windowed_rect(win, from, monitor);
 
     const RECT rc = monitor_info(monitor).rcMonitor;
     pos->x = rc.left;

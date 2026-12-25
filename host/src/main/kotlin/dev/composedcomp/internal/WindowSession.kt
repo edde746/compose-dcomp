@@ -49,6 +49,7 @@ import sun.misc.Signal
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.locks.LockSupport
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.math.roundToInt
 
 /**
  * One window from creation to teardown: the native window, its Compose scene and the loop that drives both.
@@ -675,7 +676,10 @@ internal class WindowSession(
         val sizeChanged = surfaces.widthPx != resize.width || surfaces.heightPx != resize.height
         val scaleChanged = state.dpiScale != resize.scale
         syncSceneSize(resize.width, resize.height, resize.scale)
-        if (scaleChanged) refreshOsInputSettings()
+        if (scaleChanged) {
+            refreshOsInputSettings()
+            state.sizeLimits?.takeIf { it.inDp }?.let(::applySizeLimits)
+        }
         if (!sizeChanged) return
 
         val result = try {
@@ -759,8 +763,11 @@ internal class WindowSession(
         wake()
     }
 
-    private fun applySizeLimits(limits: WindowSizeLimits) =
-        native.setMinMaxSize(window, limits.minWidth, limits.minHeight, limits.maxWidth, limits.maxHeight)
+    private fun applySizeLimits(limits: WindowSizeLimits) {
+        val scale = if (limits.inDp) state.dpiScale else 1f
+        fun px(size: Int) = (size * scale).roundToInt()
+        native.setMinMaxSize(window, px(limits.minWidth), px(limits.minHeight), px(limits.maxWidth), px(limits.maxHeight))
+    }
 
     private fun applyIcon(icon: WindowIcon, size: WindowIconSize) {
         val nativeSize = when (size) {

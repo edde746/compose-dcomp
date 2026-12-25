@@ -62,6 +62,7 @@ class ShimsUnitTest {
         Win32RuntimeHooks.clipboardHasText = null
         Win32RuntimeHooks.lastWheelScrollLines = 3
         Win32RuntimeHooks.lastWheelIsPrecise = false
+        Win32RuntimeHooks.lastWheelNotchPx = 1f
     }
 
     @Test
@@ -98,7 +99,8 @@ class ShimsUnitTest {
         assertEquals(Offset(-400f, 900f), windows.wheelScrollPx(Offset(1f, -1f), bounds))
 
         Win32RuntimeHooks.lastWheelIsPrecise = true
-        assertEquals(Offset(-2f, -15f), linux.wheelScrollPx(Offset(2f, 15f), bounds))
+        Win32RuntimeHooks.lastWheelNotchPx = 30f
+        assertEquals(Offset(-3f, -15f), linux.wheelScrollPx(Offset(0.1f, 0.5f), bounds))
     }
 
     @Test

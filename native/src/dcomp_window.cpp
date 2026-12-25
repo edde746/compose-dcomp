@@ -1,6 +1,7 @@
 #include "dcomp_host_internal.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 
@@ -232,7 +233,75 @@ static void sync_hidden_client_size(DcompWindow* win) {
     }
 }
 
+// Takes the rectangle a fullscreen window returns to along to another monitor: the same place in its work area, at that
+// monitor's scale and no larger than the work area.
+static void move_windowed_rect(DcompWindow* win, HMONITOR from, HMONITOR to) {
+    UINT from_dpi = 0;
+    UINT to_dpi = 0;
+    UINT dpi_y = 0;
+    if (FAILED(GetDpiForMonitor(from, MDT_EFFECTIVE_DPI, &from_dpi, &dpi_y)) ||
+        FAILED(GetDpiForMonitor(to, MDT_EFFECTIVE_DPI, &to_dpi, &dpi_y))) {
+        return;
+    }
+    const auto scaled = [&](LONG px) -> LONG { return MulDiv(px, static_cast<int>(to_dpi), static_cast<int>(from_dpi)); };
+    const RECT source = monitor_info(from).rcMonitor;
+    const MONITORINFO target = monitor_info(to);
+    const LONG work_width = target.rcWork.right - target.rcWork.left;
+    const LONG work_height = target.rcWork.bottom - target.rcWork.top;
+
+    RECT& rect = win->windowed_rect;
+    const LONG width = std::min(scaled(rect.right - rect.left), work_width);
+    const LONG height = std::min(scaled(rect.bottom - rect.top), work_height);
+    // In workspace coordinates the work area starts at the monitor's corner.
+    rect.left = target.rcMonitor.left + std::clamp<LONG>(scaled(rect.left - source.left), 0, work_width - width);
+    rect.top = target.rcMonitor.top + std::clamp<LONG>(scaled(rect.top - source.top), 0, work_height - height);
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+}
+
+// The monitor a moved window belongs on. A window from a larger monitor can still overlap that one the most, so the
+// monitor its corner is on wins when the corner is nearer to that monitor's own corner.
+static HMONITOR destination_monitor(const RECT& target) {
+    const HMONITOR overlapped = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
+    const HMONITOR entered = MonitorFromPoint(POINT{target.left, target.top}, MONITOR_DEFAULTTONULL);
+    if (!entered || entered == overlapped) return overlapped;
+    const auto corner_distance = [&](HMONITOR monitor) -> LONG {
+        const RECT rc = monitor_info(monitor).rcMonitor;
+        return std::abs(target.left - rc.left) + std::abs(target.top - rc.top);
+    };
+    return corner_distance(entered) < corner_distance(overlapped) ? entered : overlapped;
+}
+
+// Windows moves a fullscreen window to another monitor (Win+Shift+Arrow) at its old size. Make every move and resize
+// cover the monitor it lands on.
+static void fit_fullscreen(DcompWindow* win, WINDOWPOS* pos) {
+    constexpr UINT kKeepRect = SWP_NOMOVE | SWP_NOSIZE;
+    if ((pos->flags & kKeepRect) == kKeepRect) return;
+    RECT target{};
+    GetWindowRect(win->hwnd, &target);
+    if ((pos->flags & SWP_NOMOVE) == 0) OffsetRect(&target, pos->x - target.left, pos->y - target.top);
+    if ((pos->flags & SWP_NOSIZE) == 0) {
+        target.right = target.left + pos->cx;
+        target.bottom = target.top + pos->cy;
+    }
+    // No previous monitor: the window is being restored from where it was parked, or its monitor was removed.
+    const HMONITOR previous = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONULL);
+    const bool shell_move = previous && !win->host_placing;
+    const HMONITOR monitor = shell_move ? destination_monitor(target) : MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
+    if (!monitor) return; // a window being minimized is parked outside every monitor
+    const HMONITOR from = MonitorFromRect(&win->windowed_rect, MONITOR_DEFAULTTONEAREST);
+    if (shell_move && previous != monitor && from != monitor) move_windowed_rect(win, from, monitor);
+
+    const RECT rc = monitor_info(monitor).rcMonitor;
+    pos->x = rc.left;
+    pos->y = rc.top;
+    pos->cx = rc.right - rc.left;
+    pos->cy = rc.bottom - rc.top;
+    pos->flags &= ~kKeepRect;
+}
+
 static void cover_monitor(DcompWindow* win, UINT extra_flags) {
+    HostPlacingScope placing(win);
     const RECT rc = monitor_info(MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST)).rcMonitor;
     UINT flags = SWP_NOOWNERZORDER | extra_flags;
     if (!IsWindowVisible(win->hwnd)) flags |= SWP_NOACTIVATE | SWP_NOZORDER;
@@ -534,6 +603,17 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_NCLBUTTONDOWN:
+            // DefWindowProc waits for the mouse to move, or for half a second, before it enters the move loop, whose
+            // timer keeps frames and tasks going. A move to where the cursor already is ends that wait at once.
+            if (wParam == HTCAPTION) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
         case WM_ENTERSIZEMOVE:
         case WM_ENTERMENULOOP:
             SetTimer(hwnd, kModalLoopTimerId, 16u, nullptr);
@@ -553,7 +633,9 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_WINDOWPOSCHANGING: {
             auto* pos = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (!maximizes_with_overhang(win) && !win->fullscreen && IsZoomed(hwnd) && (pos->flags & SWP_NOSIZE) == 0) {
+            if (win->fullscreen) {
+                fit_fullscreen(win, pos);
+            } else if (!maximizes_with_overhang(win) && IsZoomed(hwnd) && (pos->flags & SWP_NOSIZE) == 0) {
                 const RECT target{pos->x, pos->y, pos->x + pos->cx, pos->y + pos->cy};
                 const RECT rc = pinned_maximized_rect(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
                 pos->x = rc.left;
@@ -563,6 +645,12 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
+
+        case WM_DISPLAYCHANGE:
+            if (win->fullscreen && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                cover_monitor(win, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         case WM_SIZE: {
             const uint32_t w = LOWORD(lParam);
@@ -589,8 +677,13 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_DPI_CHANGED;
             ev.f0 = win->dpi_scale;
-            emit_event(win, ev);
-            if (!win->fullscreen && !win->host_placing) {
+            const bool host_placing = win->host_placing;
+            {
+                // Size limits the host sets for the new scale apply to the rectangle below, not to the old size.
+                HostPlacingScope placing(win);
+                emit_event(win, ev);
+            }
+            if (!win->fullscreen && !host_placing) {
                 SetWindowPos(
                     hwnd, nullptr,
                     suggested->left, suggested->top,
@@ -1335,7 +1428,7 @@ DCOMP_API void dcomp_window_set_min_max_size(DcompWindow* win, uint32_t min_w, u
     win->max_width_px = max_w;
     win->max_height_px = max_h;
 
-    if (window_mode(win) == DCOMP_PLACEMENT_NORMAL) {
+    if (!win->host_placing && window_mode(win) == DCOMP_PLACEMENT_NORMAL) {
         const uint32_t clamped_w = clamp_dim(win->width_px, min_w, max_w);
         const uint32_t clamped_h = clamp_dim(win->height_px, min_h, max_h);
         if (clamped_w != win->width_px || clamped_h != win->height_px) {

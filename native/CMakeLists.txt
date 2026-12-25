@@ -8,47 +8,51 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(WIN32)
-    add_library(dcomp_host SHARED
+    set(HOST_SOURCES_WITHOUT_WINDOW
         src/dcomp_graphics.cpp
-        src/dcomp_window.cpp
         src/dcomp_planes.cpp
         src/dcomp_skia_device_proxy.cpp
     )
-
-    target_include_directories(dcomp_host
-        PUBLIC
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src
-    )
-
-    target_compile_definitions(dcomp_host
-        PRIVATE
-            DCOMP_HOST_BUILDING_DLL=1
-            UNICODE
-            _UNICODE
-            WIN32_LEAN_AND_MEAN
-            NOMINMAX
-            _WIN32_WINNT=0x0A00
-    )
-
-    target_link_libraries(dcomp_host
-        PRIVATE
-            d3d12
-            dxgi
-            dcomp
-            dwmapi
-            dxguid
-            user32
-            gdi32
-            shell32
-            shcore
-            ole32
-            advapi32
-            imm32
-    )
-
+    add_library(dcomp_host SHARED src/dcomp_window.cpp ${HOST_SOURCES_WITHOUT_WINDOW})
     set_target_properties(dcomp_host PROPERTIES PREFIX "")
+
+    # Includes dcomp_window.cpp with its monitor lookups replaced.
+    add_executable(win_fullscreen_monitor_test tests/win_fullscreen_monitor_test.cpp ${HOST_SOURCES_WITHOUT_WINDOW})
+
+    foreach(target dcomp_host win_fullscreen_monitor_test)
+        target_include_directories(${target}
+            PUBLIC
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+            PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+
+        target_compile_definitions(${target}
+            PRIVATE
+                DCOMP_HOST_BUILDING_DLL=1
+                UNICODE
+                _UNICODE
+                WIN32_LEAN_AND_MEAN
+                NOMINMAX
+                _WIN32_WINNT=0x0A00
+        )
+
+        target_link_libraries(${target}
+            PRIVATE
+                d3d12
+                dxgi
+                dcomp
+                dwmapi
+                dxguid
+                user32
+                gdi32
+                shell32
+                shcore
+                ole32
+                advapi32
+                imm32
+        )
+    endforeach()
 
     # Synthetic plane content and window capture for the sample and harness; never published.
     add_library(dcomp_testkit SHARED testkit/testkit_win.cpp testkit/synth_underlay_win.cpp)
@@ -68,11 +72,12 @@ if(WIN32)
 
     enable_testing()
     add_test(NAME win_synth_underlay_test COMMAND win_synth_underlay_test)
+    add_test(NAME win_fullscreen_monitor_test COMMAND win_fullscreen_monitor_test)
     # 77: a session without DWM (a service's), where no composition swapchain can be created.
-    set_tests_properties(win_synth_underlay_test PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(win_synth_underlay_test win_fullscreen_monitor_test PROPERTIES SKIP_RETURN_CODE 77)
 
     if(MSVC)
-        foreach(target dcomp_host dcomp_testkit win_synth_underlay_test)
+        foreach(target dcomp_host dcomp_testkit win_synth_underlay_test win_fullscreen_monitor_test)
             target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /EHsc)
         endforeach()
     endif()

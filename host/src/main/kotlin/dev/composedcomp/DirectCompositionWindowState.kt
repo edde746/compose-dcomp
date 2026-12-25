@@ -89,7 +89,22 @@ internal interface WindowBackend {
     fun close()
 }
 
-internal class WindowSizeLimits(val minWidth: Int, val minHeight: Int, val maxWidth: Int, val maxHeight: Int)
+/** In dp if [inDp], else in physical pixels. A maximum of 0 means unlimited. */
+internal class WindowSizeLimits(
+    val minWidth: Int,
+    val minHeight: Int,
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val inDp: Boolean,
+) {
+    init {
+        require(minWidth >= 0 && minHeight >= 0 && maxWidth >= 0 && maxHeight >= 0) {
+            "Min/max dimensions must be non-negative"
+        }
+        require(maxWidth == 0 || maxWidth >= minWidth) { "Maximum width $maxWidth < minimum width $minWidth" }
+        require(maxHeight == 0 || maxHeight >= minHeight) { "Maximum height $maxHeight < minimum height $minHeight" }
+    }
+}
 
 internal class WindowIcon(val bgra: ByteArray, val width: Int, val height: Int)
 
@@ -282,14 +297,23 @@ public class DirectCompositionWindowState(
         live?.bringToFront(request)
     }
 
-    /** Limits the client area size in physical pixels. A maximum of `0` means unlimited. */
+    /**
+     * Limits the client area size in physical pixels, which stay the same on a display with another scale. A maximum of
+     * `0` means unlimited. Replaces the limits of [setMinMaxSizeDp].
+     */
     public fun setMinMaxSizePx(minWidthPx: Int = 0, minHeightPx: Int = 0, maxWidthPx: Int = 0, maxHeightPx: Int = 0) {
-        require(minWidthPx >= 0 && minHeightPx >= 0 && maxWidthPx >= 0 && maxHeightPx >= 0) {
-            "Min/max dimensions must be non-negative"
-        }
-        require(maxWidthPx == 0 || maxWidthPx >= minWidthPx) { "maxWidthPx $maxWidthPx < minWidthPx $minWidthPx" }
-        require(maxHeightPx == 0 || maxHeightPx >= minHeightPx) { "maxHeightPx $maxHeightPx < minHeightPx $minHeightPx" }
-        val limits = WindowSizeLimits(minWidthPx, minHeightPx, maxWidthPx, maxHeightPx)
+        setSizeLimits(WindowSizeLimits(minWidthPx, minHeightPx, maxWidthPx, maxHeightPx, inDp = false))
+    }
+
+    /**
+     * Limits the client area size in dp, at the scale of whichever display the window is on. A maximum of `0` means
+     * unlimited. Replaces the limits of [setMinMaxSizePx].
+     */
+    public fun setMinMaxSizeDp(minWidthDp: Int = 0, minHeightDp: Int = 0, maxWidthDp: Int = 0, maxHeightDp: Int = 0) {
+        setSizeLimits(WindowSizeLimits(minWidthDp, minHeightDp, maxWidthDp, maxHeightDp, inDp = true))
+    }
+
+    private fun setSizeLimits(limits: WindowSizeLimits) {
         sizeLimits = limits
         liveBackend()?.setMinMaxSize(limits)
     }

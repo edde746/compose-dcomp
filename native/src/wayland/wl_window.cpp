@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 // libwayland's default per-message limit is 4096 bytes including the header; exceeding it kills the connection.
 constexpr size_t kMaxWireStringBytes = 4000;
@@ -251,19 +252,46 @@ static void emit_resized(DcompWindow* win) {
     wl_emit_event(win, ev);
 }
 
+// Holds the normal size to the limits; returns whether it changed.
+static bool clamp_normal_size(DcompWindow* win) {
+    auto clamp = [win](uint32_t logical, uint32_t min_px, uint32_t max_px) {
+        const uint32_t px = to_px(win, logical);
+        const uint32_t clamped = clamp_px(px, min_px, max_px);
+        return clamped == px ? logical : to_logical(win, clamped);
+    };
+    const uint32_t w = clamp(win->normal_logical_w, win->min_width_px, win->max_width_px);
+    const uint32_t h = clamp(win->normal_logical_h, win->min_height_px, win->max_height_px);
+    if (w == win->normal_logical_w && h == win->normal_logical_h) return false;
+    set_normal_size(win, w, h);
+    return true;
+}
+
 static void set_scale(DcompWindow* win, uint32_t scale120) {
     win->scale_known = true;
-    const bool resolve_initial = win->initial_px_w != 0 || win->initial_px_h != 0;
-    if (scale120 == win->scale120 && !resolve_initial) return;
+    if (scale120 == win->scale120) {
+        win->initial_w = win->initial_h = 0;
+        return;
+    }
     win->scale120 = scale120;
-    if (resolve_initial) {
+    // The host sets limits given in dp again for this scale, before a size is held to them.
+    DcompEvent ev{};
+    ev.type = DCOMP_EVENT_DPI_CHANGED;
+    ev.f0 = static_cast<float>(scale120) / 120.0f;
+    win->changing_scale = true;
+    wl_emit_event(win, ev);
+    win->changing_scale = false;
+
+    const uint32_t initial_w = std::exchange(win->initial_w, 0u);
+    const uint32_t initial_h = std::exchange(win->initial_h, 0u);
+    if (initial_w != 0) {
+        win->provisional_w = win->normal_logical_w;
+        win->provisional_h = win->normal_logical_h;
         set_normal_size(
             win,
-            win->initial_px_w ? to_logical(win, win->initial_px_w) : win->normal_logical_w,
-            win->initial_px_h ? to_logical(win, win->initial_px_h) : win->normal_logical_h
+            win->initial_in_px ? to_logical(win, initial_w) : initial_w,
+            win->initial_in_px ? to_logical(win, initial_h) : initial_h
         );
-        win->initial_px_w = 0;
-        win->initial_px_h = 0;
+        clamp_normal_size(win);
         apply_window_geometry(win);
     }
     apply_size_limits(win);
@@ -424,7 +452,17 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
     const int32_t new_mode = confirmed_mode(win);
     win->desired_mode = new_mode;
 
-    const bool has_size = win->pending_w > 0 && win->pending_h > 0;
+    bool has_size = win->pending_w > 0 && win->pending_h > 0;
+    if (has_size && new_mode == DCOMP_PLACEMENT_NORMAL && win->provisional_w != 0) {
+        // Sent before the compositor saw the size for the real scale.
+        const bool late = static_cast<uint32_t>(win->pending_w) == win->provisional_w &&
+            static_cast<uint32_t>(win->pending_h) == win->provisional_h;
+        if (late && !win->pending_tiled) {
+            has_size = false;
+        } else {
+            win->provisional_w = win->provisional_h = 0;
+        }
+    }
     const bool leaving = old_mode != DCOMP_PLACEMENT_NORMAL && new_mode == DCOMP_PLACEMENT_NORMAL;
     if (leaving && (!has_size || (win->normal_size_requested && !win->pending_tiled))) {
         win->logical_width = win->normal_logical_w;
@@ -435,8 +473,8 @@ static void xdg_surface_configure(void* data, xdg_surface* xdg_surf, uint32_t se
         if (new_mode == DCOMP_PLACEMENT_NORMAL) {
             // A compositor echoing our own provisional size has not chosen one; keep waiting for the real scale.
             if (w != win->normal_logical_w || h != win->normal_logical_h) {
-                win->initial_px_w = 0;
-                win->initial_px_h = 0;
+                win->initial_w = 0;
+                win->initial_h = 0;
             }
             win->normal_logical_w = w;
             win->normal_logical_h = h;
@@ -1448,15 +1486,18 @@ DCOMP_API DcompResult dcomp_window_create(const DcompWindowConfig* cfg, DcompWin
         win->scale120 = static_cast<uint32_t>(win->outputs.front().scale) * 120u;
     }
     if (placement) {
-        win->initial_px_w = static_cast<uint32_t>(placement->width);
-        win->initial_px_h = static_cast<uint32_t>(placement->height);
-        set_normal_size(win, to_logical(win, win->initial_px_w), to_logical(win, win->initial_px_h));
+        win->initial_w = static_cast<uint32_t>(placement->width);
+        win->initial_h = static_cast<uint32_t>(placement->height);
+        win->initial_in_px = true;
+        set_normal_size(win, to_logical(win, win->initial_w), to_logical(win, win->initial_h));
         if (placement->mode == DCOMP_PLACEMENT_MAXIMIZED || placement->mode == DCOMP_PLACEMENT_FULLSCREEN) {
             win->desired_mode = placement->mode;
         }
         win->pending_minimize_after_map = placement->mode == DCOMP_PLACEMENT_MINIMIZED;
     } else {
-        set_normal_size(win, std::max<uint32_t>(1u, cfg->width_dp), std::max<uint32_t>(1u, cfg->height_dp));
+        win->initial_w = std::max<uint32_t>(1u, cfg->width_dp);
+        win->initial_h = std::max<uint32_t>(1u, cfg->height_dp);
+        set_normal_size(win, win->initial_w, win->initial_h);
     }
 
     win->surface = wl_compositor_create_surface(win->compositor);
@@ -1744,15 +1785,10 @@ DCOMP_API void dcomp_window_set_min_max_size(
     win->max_width_px = (max_w_px == 0) ? 0 : std::max(max_w_px, min_w_px);
     win->max_height_px = (max_h_px == 0) ? 0 : std::max(max_h_px, min_h_px);
     apply_size_limits(win);
-    const bool width_ok = clamp_px(win->width_px, win->min_width_px, win->max_width_px) == win->width_px;
-    const bool height_ok = clamp_px(win->height_px, win->min_height_px, win->max_height_px) == win->height_px;
-    if (is_normal_mode(win) && !(width_ok && height_ok)) {
-        const uint32_t initial_w = win->initial_px_w;
-        const uint32_t initial_h = win->initial_px_h;
-        dcomp_window_set_bounds_px(win, 0, 0, win->width_px, win->height_px);
-        // A dimension the limits left alone keeps its own origin (px request or dp) for the real scale.
-        if (width_ok) win->initial_px_w = initial_w;
-        if (height_ok) win->initial_px_h = initial_h;
+    if (is_normal_mode(win) && !win->changing_scale && clamp_normal_size(win)) {
+        if (!win->resizable) apply_size_limits(win);
+        apply_window_geometry(win);
+        if (update_metrics(win)) emit_resized(win);
     }
     wl_display_flush(win->display);
 }
@@ -1854,10 +1890,11 @@ DCOMP_API DcompResult dcomp_window_set_bounds_px(
     (void)y;
     if (!win || width_px == 0 || height_px == 0) return DCOMP_ERR_INVALID_ARG;
 
+    win->initial_w = win->scale_known ? 0 : width_px;
+    win->initial_h = win->scale_known ? 0 : height_px;
+    win->initial_in_px = true;
     width_px = clamp_px(width_px, win->min_width_px, win->max_width_px);
     height_px = clamp_px(height_px, win->min_height_px, win->max_height_px);
-    win->initial_px_w = win->scale_known ? 0 : width_px;
-    win->initial_px_h = win->scale_known ? 0 : height_px;
     set_normal_size(win, to_logical(win, width_px), to_logical(win, height_px));
     if (!win->resizable) apply_size_limits(win);
     if (!is_normal_mode(win)) {

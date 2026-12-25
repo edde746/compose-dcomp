@@ -38,7 +38,7 @@ plugins {
 kotlin { jvmToolchain(25) }
 
 dependencies {
-    implementation("dev.edde746:compose-dcomp-host:0.5.0")
+    implementation("dev.edde746:compose-dcomp-host:0.5.1")
     // One per platform you ship: windows-x64, windows-arm64, linux-x64, linux-arm64
     runtimeOnly("org.jetbrains.skiko:skiko-awt-runtime-windows-x64:0.156.1")
 }

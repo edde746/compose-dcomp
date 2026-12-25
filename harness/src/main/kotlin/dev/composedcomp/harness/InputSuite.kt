@@ -15,10 +15,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -45,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import dev.composedcomp.DirectCompositionWindowScope
+import dev.composedcomp.DirectCompositionWindowState
 import dev.composedcomp.UnsafeNativeHandleApi
 import dev.composedcomp.Win32PointerIcons
 import dev.composedcomp.WindowSystemTheme
@@ -56,6 +61,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.SocketChannel
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.roundToInt
 
 internal val inputSuite = listOf(
@@ -65,6 +71,7 @@ internal val inputSuite = listOf(
     HarnessTest("typing, shortcuts and Alt combinations in a text field", body = ::win32Typing),
     HarnessTest("IME-processed keys are not delivered as key events", body = ::processKeyIsFiltered),
     HarnessTest("clicks, double clicks and wheel", body = ::win32Pointer),
+    HarnessTest("frames go on while the title bar is held, and a double click maximizes", body = ::titleBarPress),
     HarnessTest("pointer icons set the exact system cursor", body = ::cursors),
     HarnessTest("a cancelled touch leaves no stuck contacts", body = ::touchCancel),
     HarnessTest("typing through the compositor", body = ::waylandTyping),
@@ -273,6 +280,64 @@ private fun win32Pointer() {
         val client = getClientRectScreenPx()
         repeat(6) { Win32.postWheel(hwnd, client[0] + list.x, client[1] + list.y, -120) }
         eventually("the list to scroll") { listState.firstVisibleItemIndex >= 1 }
+    }
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun titleBarPress() {
+    windowsOnly()
+    val clock = mutableLongStateOf(0L)
+    harnessWindow(
+        state = DirectCompositionWindowState(initialTitle = "compose-dcomp harness", initialAlwaysOnTop = true),
+        content = {
+            LaunchedEffect(Unit) { while (true) withFrameNanos { clock.longValue = it } }
+            Box(
+                Modifier.fillMaxSize()
+                    .drawBehind { drawRect(if (clock.longValue / 100_000_000L % 2L == 0L) PanelColor else Color.DarkGray) },
+            )
+        },
+    ) {
+        awaitShown()
+        windowState.bringToFront()
+        val hwnd = nativeSurfaceHandle
+        val client = getClientRectScreenPx()
+        val x = (client[0] + client[2]) / 2
+        val y = (Win32.windowRect(hwnd).top + client[1]) / 2
+        val rect = Win32.windowRect(hwnd)
+        val frames = CopyOnWriteArrayList<Long>()
+        // Off the UI thread, which is what the press may block.
+        withContext(Dispatchers.IO) {
+            val originalCursor = Win32.cursorPos()
+            try {
+                Thread.sleep(600L)
+                Win32.setCursorPos(x, y)
+                Thread.sleep(40L)
+                check(Win32.windowAt(x, y) == hwnd) { "Another window covers the harness window's title bar" }
+                addOnFramePresentedListener { frames += System.nanoTime() }.use {
+                    frames += System.nanoTime()
+                    Win32.sendMouse(Win32.MOUSE_LEFT_DOWN)
+                    try {
+                        Thread.sleep(400L)
+                    } finally {
+                        Win32.sendMouse(Win32.MOUSE_LEFT_UP)
+                    }
+                    frames += System.nanoTime()
+                }
+                val longest = frames.sorted().zipWithNext { a, b -> b - a }.max() / 1_000_000L
+                println("  ${frames.size - 2} frames in 400 ms, longest gap $longest ms")
+                check(longest < 250L) { "No frame for $longest ms while the title bar was held" }
+                check(Win32.windowRect(hwnd) == rect) { "The window moved from $rect to ${Win32.windowRect(hwnd)}" }
+
+                Thread.sleep(windowState.doubleClickTimeoutMillis + 100L)
+                repeat(2) {
+                    Win32.sendLeftClick()
+                    Thread.sleep(60L)
+                }
+                eventually("a double click on the title bar to maximize") { Win32.isZoomed(hwnd) }
+            } finally {
+                Win32.setCursorPos(originalCursor.first, originalCursor.second)
+            }
+        }
     }
 }
 

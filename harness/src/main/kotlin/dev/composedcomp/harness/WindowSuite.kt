@@ -28,7 +28,9 @@ import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -38,12 +40,15 @@ internal val windowSuite = listOf(
     HarnessTest("icon sizes on a Wayland toplevel", body = ::waylandIconSizes),
     HarnessTest("client size is clamped to min and max", body = ::minMaxClamp),
     HarnessTest("DPI change updates density and size", body = ::dpiChange),
+    HarnessTest("size limits in dp follow the display's scale", body = ::dpLimitsFollowScale),
+    HarnessTest("limits in dp set before the display's scale is known keep the size asked for", body = ::earlyDpLimits),
     HarnessTest("placement restored before run applies to the first frame", body = ::initialPlacement),
     HarnessTest("maximized start has no normal-size frame", body = ::maximizedStart),
     HarnessTest("maximized round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Maximized) }),
     HarnessTest("fullscreen round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Fullscreen) }),
     HarnessTest("fullscreen to maximized to normal keeps the restore size", body = ::fullscreenToMaximized),
     HarnessTest("fullscreen to minimized to normal keeps the restore rect", body = ::fullscreenToMinimized),
+    HarnessTest("a fullscreen window moved by the shell still covers its monitor", body = ::fullscreenCoversMonitor),
     HarnessTest("maximized borderless window stays in the work area", body = ::borderlessMaximize),
     HarnessTest("off-screen placement comes back, on-screen slivers do not move", body = ::offScreenPlacement),
     HarnessTest("hide and show", body = ::hideAndShow),
@@ -161,6 +166,74 @@ private fun dpiChange() {
         }
         Win32.sendDpiChanged(hwnd, (original * 96).roundToInt(), rect)
         eventually("the original dpiScale") { abs(windowState.dpiScale - original) < 0.01f }
+    }
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun dpLimitsFollowScale() {
+    if (!isWindows && !Compositor.isSway) skip("only sway can change the output's scale")
+    harnessWindow {
+        awaitShown()
+        requireClientSizing()
+        val original = windowState.dpiScale
+        val other = if (original == 1.5f) 1.25f else 1.5f
+        windowState.setMinMaxSizeDp(minWidthDp = 400, minHeightDp = 300)
+
+        suspend fun shrinkAt(scale: Float) {
+            if (isWindows) {
+                // The rectangle Windows suggests is smaller than the limits. Sent from another thread, it arrives
+                // between frames as Windows' own does.
+                val hwnd = nativeSurfaceHandle
+                val rect = Win32.windowRect(hwnd)
+                val suggested = Bounds(rect.left, rect.top, rect.left + 200, rect.top + 150)
+                withContext(Dispatchers.IO) { Win32.sendDpiChanged(hwnd, (scale * 96).roundToInt(), suggested) }
+            } else {
+                Compositor.swaymsg("output * scale $scale")
+                eventually("dpiScale $scale") { abs(windowState.dpiScale - scale) < 0.01f }
+                windowState.setClientBoundsPx(widthPx = 200, heightPx = 150)
+            }
+            val expected = IntSize((400 * scale).roundToInt(), (300 * scale).roundToInt())
+            eventually("the minimum size $expected at scale $scale") { windowState.sizePx == expected }
+        }
+        try {
+            shrinkAt(other)
+        } finally {
+            shrinkAt(original)
+        }
+    }
+}
+
+/** Before the first frame, a Wayland window knows only its output's scale rounded up: 2 for 1.5. */
+private fun earlyDpLimits() {
+    if (isWindows || !Compositor.isSway) skip("only sway can change the output's scale")
+    val original = Regex("\"scale\"\\s*:\\s*([0-9.]+)").find(Compositor.swaymsg("-t", "get_outputs", "-r"))!!.groupValues[1]
+
+    fun opensAt(expected: IntSize, state: DirectCompositionWindowState) {
+        harnessWindow(state = state, config = harnessConfig(widthDp = 600, heightDp = 300)) {
+            awaitShown()
+            eventually("dpiScale 1.5") { abs(windowState.dpiScale - 1.5f) < 0.01f }
+            eventually("the size $expected") { windowState.sizePx == expected }
+            staysTrue("the size $expected") { windowState.sizePx == expected }
+        }
+    }
+    Compositor.swaymsg("output * scale 1.5")
+    try {
+        // Within the limits at 1.5, too low at 2.
+        val placed = harnessState()
+        placed.restorePlacement(WindowPlacementSnapshot(0, 0, 900, 420, WindowPlacementMode.Normal))
+        placed.setMinMaxSizeDp(minWidthDp = 400, minHeightDp = 240)
+        opensAt(IntSize(900, 420), placed)
+
+        // Limits that hold at every scale.
+        val limited = harnessState()
+        limited.setMinMaxSizeDp(minHeightDp = 340, maxWidthDp = 500)
+        opensAt(IntSize(750, 510), limited)
+
+        val limitedPx = harnessState()
+        limitedPx.setMinMaxSizePx(minHeightPx = 480, maxWidthPx = 840)
+        opensAt(IntSize(840, 480), limitedPx)
+    } finally {
+        Compositor.swaymsg("output * scale $original")
     }
 }
 
@@ -286,6 +359,24 @@ private fun fullscreenToMinimized() {
         requireRestoreRect(normal, WindowPlacementMode.Minimized)
         returnToNormal(normal, size)
         check(!Win32.isIconic(hwnd) && Win32.windowRect(hwnd) == osRect) { "Expected $osRect, got ${Win32.windowRect(hwnd)}" }
+    }
+}
+
+/** Win+Shift+Arrow moves a window to another monitor at its old size, as `MoveWindow` does here on one monitor. */
+@OptIn(UnsafeNativeHandleApi::class)
+private fun fullscreenCoversMonitor() {
+    windowsOnly()
+    harnessWindow {
+        awaitShown()
+        val hwnd = nativeSurfaceHandle
+        val normal = normalPlacement()
+        val size = windowState.sizePx
+        enter(WindowPlacementMode.Fullscreen)
+        val monitor = Win32.primaryMonitor().full
+        Win32.moveWindow(hwnd, monitor.left + 60, monitor.top + 40, 800, 600)
+        check(Win32.windowRect(hwnd) == monitor) { "Expected $monitor, got ${Win32.windowRect(hwnd)}" }
+        requireRestoreRect(normal, WindowPlacementMode.Fullscreen)
+        returnToNormal(normal, size)
     }
 }
 

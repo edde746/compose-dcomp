@@ -11,10 +11,12 @@ import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.scene.ComposeScene
 import androidx.compose.ui.scene.ComposeScenePointer
+import androidx.compose.ui.unit.Density
 import androidx.navigationevent.NavigationEventHandler
 import androidx.navigationevent.NavigationEventInfo
 import dev.composedcomp.shims.Win32RuntimeHooks
 import java.lang.reflect.Proxy
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -51,6 +53,7 @@ class SceneInputTest {
                 }
                 0
             }
+            "getDensity" -> Density(2f)
             "cancelPointerInput" -> {
                 cancels++
                 null
@@ -75,6 +78,14 @@ class SceneInputTest {
         cancelPreedit = { composing.also { composing = false } },
         onGestureAccepted = { isTouch, id -> gestures += isTouch to id },
     )
+
+    /** Wheel events leave their unit in hooks that other tests' lists read. */
+    @AfterTest
+    fun resetHooks() {
+        Win32RuntimeHooks.lastWheelScrollLines = 3
+        Win32RuntimeHooks.lastWheelIsPrecise = false
+        Win32RuntimeHooks.lastWheelNotchPx = 1f
+    }
 
     private fun unpackOffset(packed: Long) =
         Offset(Float.fromBits((packed shr 32).toInt()), Float.fromBits(packed.toInt()))
@@ -206,19 +217,21 @@ class SceneInputTest {
     }
 
     @Test
-    fun `wheel events publish their unit and shift scrolls horizontally`() {
-        fun wheel(modifiers: Int, flags: Int, lines: Int) = input.dispatch(
-            NativeEventData(DcompAbi.EVENT_MOUSE_WHEEL, modifiers, i1 = lines, flags = flags, f3 = 2f)
+    fun `wheel and touchpad events arrive in notches and shift scrolls horizontally`() {
+        fun wheel(modifiers: Int, flags: Int, lines: Int, delta: Float) = input.dispatch(
+            NativeEventData(DcompAbi.EVENT_MOUSE_WHEEL, modifiers, i1 = lines, flags = flags, f3 = delta)
         )
 
-        wheel(modifiers = 0, flags = 0, lines = 5)
+        wheel(modifiers = 0, flags = 0, lines = 5, delta = 2f)
         assertEquals(Offset(0f, 2f), scrollDeltas.last())
         assertEquals(5, Win32RuntimeHooks.lastWheelScrollLines)
         assertFalse(Win32RuntimeHooks.lastWheelIsPrecise)
 
-        wheel(modifiers = DcompAbi.MOD_SHIFT, flags = DcompAbi.WHEEL_FLAG_PRECISE, lines = 5)
-        assertEquals(Offset(2f, 0f), scrollDeltas.last())
+        // 15 physical pixels at scale 2 are 7.5 logical ones, half of a notch.
+        wheel(modifiers = DcompAbi.MOD_SHIFT, flags = DcompAbi.WHEEL_FLAG_PRECISE, lines = 5, delta = 15f)
+        assertEquals(Offset(0.5f, 0f), scrollDeltas.last())
         assertTrue(Win32RuntimeHooks.lastWheelIsPrecise)
+        assertEquals(30f, Win32RuntimeHooks.lastWheelNotchPx)
     }
 
     @Test

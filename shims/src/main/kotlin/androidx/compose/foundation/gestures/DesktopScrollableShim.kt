@@ -24,7 +24,7 @@ internal class Win32ZeroAwtScrollConfig(private val isLinux: Boolean) : ScrollCo
         wheelScrollPx(event.changes.fold(Offset.Zero) { acc, change -> acc + change.scrollDelta }, bounds)
 
     fun wheelScrollPx(delta: Offset, bounds: IntSize): Offset {
-        if (Win32RuntimeHooks.lastWheelIsPrecise) return -delta
+        if (Win32RuntimeHooks.lastWheelIsPrecise) return -delta * Win32RuntimeHooks.lastWheelNotchPx
         val lines = Win32RuntimeHooks.lastWheelScrollLines
         if (lines == -1) return Offset(-delta.x * bounds.width, -delta.y * bounds.height)
         return Offset(-delta.x * linePx(bounds.width) * lines, -delta.y * linePx(bounds.height) * lines)

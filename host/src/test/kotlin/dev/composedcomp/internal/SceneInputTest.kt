@@ -16,6 +16,7 @@ import androidx.navigationevent.NavigationEventHandler
 import androidx.navigationevent.NavigationEventInfo
 import dev.composedcomp.shims.Win32RuntimeHooks
 import java.lang.reflect.Proxy
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -77,6 +78,14 @@ class SceneInputTest {
         cancelPreedit = { composing.also { composing = false } },
         onGestureAccepted = { isTouch, id -> gestures += isTouch to id },
     )
+
+    /** Wheel events leave their unit in hooks that other tests' lists read. */
+    @AfterTest
+    fun resetHooks() {
+        Win32RuntimeHooks.lastWheelScrollLines = 3
+        Win32RuntimeHooks.lastWheelIsPrecise = false
+        Win32RuntimeHooks.lastWheelNotchPx = 1f
+    }
 
     private fun unpackOffset(packed: Long) =
         Offset(Float.fromBits((packed shr 32).toInt()), Float.fromBits(packed.toInt()))

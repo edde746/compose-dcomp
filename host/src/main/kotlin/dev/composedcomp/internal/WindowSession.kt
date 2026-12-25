@@ -434,11 +434,11 @@ internal class WindowSession(
         // Deliver pending state writes now, so this frame consumes them instead of being followed by a duplicate.
         Snapshot.sendApplyNotifications()
         dirtyCompose = false
+        // Effects launched by this recomposition stay queued until the loop's next turn, as in Compose's own window: what
+        // they focus, scroll or measure may only be composed by the layout below (BoxWithConstraints, lazy lists).
         guarded {
             framePhase = FramePhase.Recompose
             recomposer.performFrame(System.nanoTime())
-            framePhase = FramePhase.Tasks
-            dispatcher.drainDueTasks(::report)
             framePhase = FramePhase.Layout
             scene.measureAndLayout()
         }

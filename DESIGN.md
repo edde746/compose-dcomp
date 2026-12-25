@@ -166,6 +166,8 @@ Device removal is detected from the results of graphics calls and, while idle, t
 
 Placement snapshots hold the normal rectangle even while the window is maximized, fullscreen or minimized, plus the current mode. Client bounds are in client-area coordinates. Maximized borderless windows are limited to the work area.
 
+A fullscreen window covers the monitor it is on. Every move or resize the shell makes (Win+Shift+Arrow, a removed monitor) is changed in `WM_WINDOWPOSCHANGING` to the full rectangle of the monitor it lands on, and the rectangle the window returns to moves along.
+
 ## 7. Wayland backend
 
 - **No X11:** `DirectContext.makeGL` in Skiko resolves functions through GLX. The host instead passes `eglGetProcAddress` to `GLAssembledInterface.createFromNativePointers` and `makeGLWithInterface`.

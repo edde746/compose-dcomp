@@ -44,6 +44,7 @@ internal val windowSuite = listOf(
     HarnessTest("fullscreen round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Fullscreen) }),
     HarnessTest("fullscreen to maximized to normal keeps the restore size", body = ::fullscreenToMaximized),
     HarnessTest("fullscreen to minimized to normal keeps the restore rect", body = ::fullscreenToMinimized),
+    HarnessTest("a fullscreen window moved by the shell still covers its monitor", body = ::fullscreenCoversMonitor),
     HarnessTest("maximized borderless window stays in the work area", body = ::borderlessMaximize),
     HarnessTest("off-screen placement comes back, on-screen slivers do not move", body = ::offScreenPlacement),
     HarnessTest("hide and show", body = ::hideAndShow),
@@ -286,6 +287,24 @@ private fun fullscreenToMinimized() {
         requireRestoreRect(normal, WindowPlacementMode.Minimized)
         returnToNormal(normal, size)
         check(!Win32.isIconic(hwnd) && Win32.windowRect(hwnd) == osRect) { "Expected $osRect, got ${Win32.windowRect(hwnd)}" }
+    }
+}
+
+/** Win+Shift+Arrow moves a window to another monitor at its old size, as `MoveWindow` does here on one monitor. */
+@OptIn(UnsafeNativeHandleApi::class)
+private fun fullscreenCoversMonitor() {
+    windowsOnly()
+    harnessWindow {
+        awaitShown()
+        val hwnd = nativeSurfaceHandle
+        val normal = normalPlacement()
+        val size = windowState.sizePx
+        enter(WindowPlacementMode.Fullscreen)
+        val monitor = Win32.primaryMonitor().full
+        Win32.moveWindow(hwnd, monitor.left + 60, monitor.top + 40, 800, 600)
+        check(Win32.windowRect(hwnd) == monitor) { "Expected $monitor, got ${Win32.windowRect(hwnd)}" }
+        requireRestoreRect(normal, WindowPlacementMode.Fullscreen)
+        returnToNormal(normal, size)
     }
 }
 

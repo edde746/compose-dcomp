@@ -232,7 +232,59 @@ static void sync_hidden_client_size(DcompWindow* win) {
     }
 }
 
+// Takes the rectangle a fullscreen window returns to along to another monitor: the same place in its work area, at that
+// monitor's scale and no larger than the work area.
+static void move_windowed_rect(DcompWindow* win, HMONITOR from, HMONITOR to) {
+    UINT from_dpi = 0;
+    UINT to_dpi = 0;
+    UINT dpi_y = 0;
+    if (FAILED(GetDpiForMonitor(from, MDT_EFFECTIVE_DPI, &from_dpi, &dpi_y)) ||
+        FAILED(GetDpiForMonitor(to, MDT_EFFECTIVE_DPI, &to_dpi, &dpi_y))) {
+        return;
+    }
+    const auto scaled = [&](LONG px) -> LONG { return MulDiv(px, static_cast<int>(to_dpi), static_cast<int>(from_dpi)); };
+    const RECT source = monitor_info(from).rcMonitor;
+    const MONITORINFO target = monitor_info(to);
+    const LONG work_width = target.rcWork.right - target.rcWork.left;
+    const LONG work_height = target.rcWork.bottom - target.rcWork.top;
+
+    RECT& rect = win->windowed_rect;
+    const LONG width = std::min(scaled(rect.right - rect.left), work_width);
+    const LONG height = std::min(scaled(rect.bottom - rect.top), work_height);
+    // In workspace coordinates the work area starts at the monitor's corner.
+    rect.left = target.rcMonitor.left + std::clamp<LONG>(scaled(rect.left - source.left), 0, work_width - width);
+    rect.top = target.rcMonitor.top + std::clamp<LONG>(scaled(rect.top - source.top), 0, work_height - height);
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+}
+
+// Windows moves a fullscreen window to another monitor (Win+Shift+Arrow) at its old size. Make every move and resize
+// cover the monitor it lands on.
+static void fit_fullscreen(DcompWindow* win, WINDOWPOS* pos) {
+    constexpr UINT kKeepRect = SWP_NOMOVE | SWP_NOSIZE;
+    if ((pos->flags & kKeepRect) == kKeepRect) return;
+    RECT target{};
+    GetWindowRect(win->hwnd, &target);
+    if ((pos->flags & SWP_NOMOVE) == 0) OffsetRect(&target, pos->x - target.left, pos->y - target.top);
+    if ((pos->flags & SWP_NOSIZE) == 0) {
+        target.right = target.left + pos->cx;
+        target.bottom = target.top + pos->cy;
+    }
+    const HMONITOR monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
+    if (!monitor) return; // a window being minimized is parked outside every monitor
+    const HMONITOR previous = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST);
+    if (monitor != previous && !win->host_placing) move_windowed_rect(win, previous, monitor);
+
+    const RECT rc = monitor_info(monitor).rcMonitor;
+    pos->x = rc.left;
+    pos->y = rc.top;
+    pos->cx = rc.right - rc.left;
+    pos->cy = rc.bottom - rc.top;
+    pos->flags &= ~kKeepRect;
+}
+
 static void cover_monitor(DcompWindow* win, UINT extra_flags) {
+    HostPlacingScope placing(win);
     const RECT rc = monitor_info(MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST)).rcMonitor;
     UINT flags = SWP_NOOWNERZORDER | extra_flags;
     if (!IsWindowVisible(win->hwnd)) flags |= SWP_NOACTIVATE | SWP_NOZORDER;
@@ -564,7 +616,9 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_WINDOWPOSCHANGING: {
             auto* pos = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (!maximizes_with_overhang(win) && !win->fullscreen && IsZoomed(hwnd) && (pos->flags & SWP_NOSIZE) == 0) {
+            if (win->fullscreen) {
+                fit_fullscreen(win, pos);
+            } else if (!maximizes_with_overhang(win) && IsZoomed(hwnd) && (pos->flags & SWP_NOSIZE) == 0) {
                 const RECT target{pos->x, pos->y, pos->x + pos->cx, pos->y + pos->cy};
                 const RECT rc = pinned_maximized_rect(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST));
                 pos->x = rc.left;
@@ -574,6 +628,12 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
+
+        case WM_DISPLAYCHANGE:
+            if (win->fullscreen && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                cover_monitor(win, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         case WM_SIZE: {
             const uint32_t w = LOWORD(lParam);

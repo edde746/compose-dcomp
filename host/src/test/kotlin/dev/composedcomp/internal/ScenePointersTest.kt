@@ -2,6 +2,7 @@ package dev.composedcomp.internal
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -15,6 +16,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.input.key.KeyEvent
@@ -341,6 +345,26 @@ class ScenePointersTest {
             h.click(150f, 20f)
             h.click(150f, 20f)
             assertEquals(WindowPlacementMode.Maximized, scope.windowState.placementMode, "a real title double-click still maximizes")
+        }
+    }
+
+    @Test
+    fun `a click on a title bar button leaves keyboard focus in the content`() {
+        val scope = FakeWindowScope()
+        val requester = FocusRequester()
+        var focused = false
+        Harness(400, 200, {
+            ClientSideWindowFrame(scope, resizable = true, onCloseRequest = {}) {
+                Box(Modifier.fillMaxSize().focusRequester(requester).onFocusChanged { focused = it.isFocused }.focusable())
+            }
+        }).use { h ->
+            requester.requestFocus()
+            h.frames()
+            assertTrue(focused)
+            h.mouse(PointerEventType.Move, 334f, 20f)
+            h.click(334f, 20f)
+            assertEquals(WindowPlacementMode.Maximized, scope.windowState.placementMode)
+            assertTrue(focused)
         }
     }
 

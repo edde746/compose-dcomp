@@ -204,8 +204,12 @@ struct DcompWindow {
     uint32_t normal_logical_h{1};
     bool normal_size_requested{false}; // host set the restore size while maximized/fullscreen: overrides the compositor's
     bool scale_known{false}; // scale120 came from the compositor for this surface, not from a guess
-    uint32_t initial_px_w{0}; // size the host asked for in px before scale_known; 0 = none
-    uint32_t initial_px_h{0};
+    uint32_t initial_w{0}; // size the host asked for before scale_known, not held to the limits; 0 = none
+    uint32_t initial_h{0};
+    bool initial_in_px{false}; // else in dp
+    uint32_t provisional_w{0}; // logical size shown under the guess, which a late configure may repeat; 0 = none
+    uint32_t provisional_h{0};
+    bool changing_scale{false};
     uint32_t scale120{120};
     uint32_t width_px{1};
     uint32_t height_px{1};

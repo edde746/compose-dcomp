@@ -166,7 +166,7 @@ Device removal is detected from the results of graphics calls and, while idle, t
 
 Placement snapshots hold the normal rectangle even while the window is maximized, fullscreen or minimized, plus the current mode. Client bounds are in client-area coordinates. Maximized borderless windows are limited to the work area.
 
-A fullscreen window covers the monitor it is on. Every move or resize the shell makes (Win+Shift+Arrow, a removed monitor) is changed in `WM_WINDOWPOSCHANGING` to the full rectangle of the monitor it lands on. The rectangle the window returns to moves along when the window goes from one monitor to another. It stays as it is when a minimized window is restored and when the window's monitor was removed; in the second case Windows brings the window back on screen once fullscreen ends.
+A fullscreen window covers the monitor it is on. Every move or resize the shell makes (Win+Shift+Arrow, a removed monitor) is changed in `WM_WINDOWPOSCHANGING` to the full rectangle of the monitor it lands on. Windows keeps the old size, so a window from a larger monitor can still overlap that one the most; the window's top left corner then decides. The rectangle the window returns to moves along when the window goes from one monitor to another. It stays as it is when a minimized window is restored and when the window's monitor was removed; in the second case Windows brings the window back on screen once fullscreen ends.
 
 Size limits in dp become pixels again on every scale change, before Windows' suggested rectangle is applied, so that rectangle is held to the new display's limits.
 

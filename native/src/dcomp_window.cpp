@@ -1,6 +1,7 @@
 #include "dcomp_host_internal.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 
@@ -258,6 +259,19 @@ static void move_windowed_rect(DcompWindow* win, HMONITOR from, HMONITOR to) {
     rect.bottom = rect.top + height;
 }
 
+// The monitor a moved window belongs on. A window from a larger monitor can still overlap that one the most, so the
+// monitor its corner is on wins when the corner is nearer to that monitor's own corner.
+static HMONITOR destination_monitor(const RECT& target) {
+    const HMONITOR overlapped = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
+    const HMONITOR entered = MonitorFromPoint(POINT{target.left, target.top}, MONITOR_DEFAULTTONULL);
+    if (!entered || entered == overlapped) return overlapped;
+    const auto corner_distance = [&](HMONITOR monitor) -> LONG {
+        const RECT rc = monitor_info(monitor).rcMonitor;
+        return std::abs(target.left - rc.left) + std::abs(target.top - rc.top);
+    };
+    return corner_distance(entered) < corner_distance(overlapped) ? entered : overlapped;
+}
+
 // Windows moves a fullscreen window to another monitor (Win+Shift+Arrow) at its old size. Make every move and resize
 // cover the monitor it lands on.
 static void fit_fullscreen(DcompWindow* win, WINDOWPOS* pos) {
@@ -270,12 +284,13 @@ static void fit_fullscreen(DcompWindow* win, WINDOWPOS* pos) {
         target.right = target.left + pos->cx;
         target.bottom = target.top + pos->cy;
     }
-    const HMONITOR monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
-    if (!monitor) return; // a window being minimized is parked outside every monitor
     // No previous monitor: the window is being restored from where it was parked, or its monitor was removed.
     const HMONITOR previous = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONULL);
+    const bool shell_move = previous && !win->host_placing;
+    const HMONITOR monitor = shell_move ? destination_monitor(target) : MonitorFromRect(&target, MONITOR_DEFAULTTONULL);
+    if (!monitor) return; // a window being minimized is parked outside every monitor
     const HMONITOR from = MonitorFromRect(&win->windowed_rect, MONITOR_DEFAULTTONEAREST);
-    if (previous && previous != monitor && from != monitor && !win->host_placing) move_windowed_rect(win, from, monitor);
+    if (shell_move && previous != monitor && from != monitor) move_windowed_rect(win, from, monitor);
 
     const RECT rc = monitor_info(monitor).rcMonitor;
     pos->x = rc.left;

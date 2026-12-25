@@ -1,5 +1,6 @@
-// The rectangle a fullscreen window returns to, with a second monitor to the left of the real one. The window is real
-// and Windows moves, minimizes and restores it; only the monitor lookups of dcomp_window.cpp know the second monitor.
+// The monitor a fullscreen window covers and the rectangle it returns to, with a second monitor beside the real one. The
+// window is real and Windows moves, minimizes and restores it; only the monitor lookups of dcomp_window.cpp know the
+// second monitor.
 // Exits 77 (CTest's skip) in a session without a desktop (a service's, session 0).
 
 #include "dcomp_host_internal.h"
@@ -9,11 +10,12 @@
 
 namespace {
 
-const HMONITOR kLeft = reinterpret_cast<HMONITOR>(static_cast<INT_PTR>(-2));
+const HMONITOR kSecond = reinterpret_cast<HMONITOR>(static_cast<INT_PTR>(-2));
 constexpr RECT kLeftRect{-1920, 0, 0, 1200};
 constexpr UINT kRealDpi = 96;
-bool g_left_connected = true;
-UINT g_left_dpi = kRealDpi;
+RECT g_second_rect = kLeftRect;
+bool g_second_connected = true;
+UINT g_second_dpi = kRealDpi;
 
 LONGLONG overlap(const RECT& a, const RECT& b) {
     RECT common{};
@@ -44,13 +46,18 @@ bool on_real_screen(HWND hwnd) {
 
 HMONITOR test_monitor_from_rect(const RECT* rect, DWORD flags) {
     const RECT real = real_rect();
-    const LONGLONG on_left = g_left_connected ? overlap(*rect, kLeftRect) : 0;
+    const LONGLONG on_second = g_second_connected ? overlap(*rect, g_second_rect) : 0;
     const LONGLONG on_real = overlap(*rect, real);
-    if (on_left > 0 || on_real > 0) return on_left > on_real ? kLeft : real_monitor();
+    if (on_second > 0 || on_real > 0) return on_second > on_real ? kSecond : real_monitor();
     if (flags == MONITOR_DEFAULTTONULL) return nullptr;
-    const bool left_nearer = flags == MONITOR_DEFAULTTONEAREST && g_left_connected &&
-                             squared_distance(*rect, kLeftRect) < squared_distance(*rect, real);
-    return left_nearer ? kLeft : real_monitor();
+    const bool second_nearer = flags == MONITOR_DEFAULTTONEAREST && g_second_connected &&
+                               squared_distance(*rect, g_second_rect) < squared_distance(*rect, real);
+    return second_nearer ? kSecond : real_monitor();
+}
+
+HMONITOR test_monitor_from_point(POINT point, DWORD flags) {
+    const RECT pixel{point.x, point.y, point.x + 1, point.y + 1};
+    return test_monitor_from_rect(&pixel, flags);
 }
 
 HMONITOR test_monitor_from_window(HWND hwnd, DWORD flags) {
@@ -66,20 +73,21 @@ HMONITOR test_monitor_from_window(HWND hwnd, DWORD flags) {
 }
 
 BOOL test_get_monitor_info(HMONITOR monitor, MONITORINFO* info) {
-    if (monitor != kLeft) return GetMonitorInfoW(monitor, info);
-    info->rcMonitor = kLeftRect;
-    info->rcWork = kLeftRect;
+    if (monitor != kSecond) return GetMonitorInfoW(monitor, info);
+    info->rcMonitor = g_second_rect;
+    info->rcWork = g_second_rect;
     info->dwFlags = 0;
     return TRUE;
 }
 
 HRESULT test_get_dpi_for_monitor(HMONITOR monitor, MONITOR_DPI_TYPE, UINT* x, UINT* y) {
-    *x = *y = (monitor == kLeft) ? g_left_dpi : kRealDpi;
+    *x = *y = (monitor == kSecond) ? g_second_dpi : kRealDpi;
     return S_OK;
 }
 
 }  // namespace
 
+#define MonitorFromPoint test_monitor_from_point
 #define MonitorFromRect test_monitor_from_rect
 #define MonitorFromWindow test_monitor_from_window
 #define GetMonitorInfoW test_get_monitor_info
@@ -123,13 +131,19 @@ void place(DcompWindow* win, const RECT& rect, int32_t mode) {
     require("dcomp_window_set_placement", dcomp_window_set_placement(win, &placement) == DCOMP_OK);
 }
 
-// As Win+Shift+Arrow does: another place at a size that isn't the monitor's.
+// Another place at a size that isn't the monitor's.
 void shell_move(const DcompWindow* win, LONG x, LONG y) {
     SetWindowPos(win->hwnd, nullptr, x, y, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-void check_minimize_and_restore(DcompWindow* win, UINT left_dpi) {
-    g_left_dpi = left_dpi;
+// As Win+Shift+Arrow does: another place at the size the window has.
+void shell_move_at_size(const DcompWindow* win, LONG x, LONG y) {
+    const RECT rect = window_rect(win);
+    SetWindowPos(win->hwnd, nullptr, x, y, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void check_minimize_and_restore(DcompWindow* win, UINT second_dpi) {
+    g_second_dpi = second_dpi;
     const RECT windowed{200, 150, 840, 550};
     place(win, windowed, DCOMP_PLACEMENT_NORMAL);
     const RECT before = window_rect(win);
@@ -146,7 +160,7 @@ void check_minimize_and_restore(DcompWindow* win, UINT left_dpi) {
 }
 
 void check_move_and_removal(DcompWindow* win) {
-    g_left_dpi = 144;
+    g_second_dpi = 144;
     place(win, RECT{200, 150, 840, 550}, DCOMP_PLACEMENT_FULLSCREEN);
     shell_move(win, -1800, 60);
     require_rect("the moved window covers the other monitor", window_rect(win), kLeftRect);
@@ -154,21 +168,45 @@ void check_move_and_removal(DcompWindow* win) {
     require_rect("the rectangle to return to moves along at the other scale", return_rect(win), moved);
 
     // Without the monitor the rectangle is outside the screen until fullscreen ends.
-    g_left_connected = false;
+    g_second_connected = false;
     shell_move(win, 60, 40);
     require_rect("the window covers the remaining monitor", window_rect(win), real_rect());
     dcomp_window_set_placement_mode(win, DCOMP_PLACEMENT_NORMAL);
     require("the window is on the screen after its monitor was removed", on_real_screen(win->hwnd));
-    g_left_connected = true;
+    g_second_connected = true;
 }
 
 void check_already_there(DcompWindow* win) {
-    g_left_dpi = 144;
+    g_second_dpi = 144;
     place(win, RECT{200, 150, 840, 550}, DCOMP_PLACEMENT_FULLSCREEN);
     const RECT on_left{-1500, 100, -860, 500};
     place(win, on_left, DCOMP_PLACEMENT_FULLSCREEN);
     shell_move(win, -1800, 60);
     require_rect("a rectangle already on the other monitor", return_rect(win), on_left);
+}
+
+// To a monitor of half the real one's size and back. On the left the window at its old size still overlaps the larger
+// monitor the most.
+void check_move_between_sizes(DcompWindow* win, bool on_left) {
+    g_second_dpi = kRealDpi;
+    const RECT real = real_rect();
+    const LONG width = (real.right - real.left) / 2;
+    const LONG height = (real.bottom - real.top) / 2;
+    const LONG left = on_left ? real.left - width : real.right;
+    g_second_rect = RECT{left, real.top, left + width, real.top + height};
+    const RECT windowed{real.left + 20, real.top + 30, real.left + 320, real.top + 230};
+    place(win, windowed, DCOMP_PLACEMENT_FULLSCREEN);
+
+    shell_move_at_size(win, real.left - 8, real.top);
+    require_rect("a small move stays on its monitor", window_rect(win), real);
+    shell_move_at_size(win, left, real.top);
+    require_rect("the window from the larger monitor covers the smaller one", window_rect(win), g_second_rect);
+    const RECT moved{left + 20, windowed.top, left + 320, windowed.bottom};
+    require_rect("the rectangle to return to on the smaller monitor", return_rect(win), moved);
+    shell_move_at_size(win, real.left, real.top);
+    require_rect("the window from the smaller monitor covers the larger one", window_rect(win), real);
+    require_rect("the rectangle to return to on the larger monitor", return_rect(win), windowed);
+    g_second_rect = kLeftRect;
 }
 
 }  // namespace
@@ -196,6 +234,8 @@ int main() {
     check_minimize_and_restore(win, 144);
     check_move_and_removal(win);
     check_already_there(win);
+    check_move_between_sizes(win, true);
+    check_move_between_sizes(win, false);
 
     dcomp_window_destroy(win);
     dcomp_global_shutdown();

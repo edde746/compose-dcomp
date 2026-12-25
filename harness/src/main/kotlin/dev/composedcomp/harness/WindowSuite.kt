@@ -28,7 +28,9 @@ import dev.composedcomp.WindowIconSize
 import dev.composedcomp.WindowPlacementMode
 import dev.composedcomp.WindowPlacementSnapshot
 import dev.composedcomp.runDirectCompositionWindow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -38,6 +40,7 @@ internal val windowSuite = listOf(
     HarnessTest("icon sizes on a Wayland toplevel", body = ::waylandIconSizes),
     HarnessTest("client size is clamped to min and max", body = ::minMaxClamp),
     HarnessTest("DPI change updates density and size", body = ::dpiChange),
+    HarnessTest("size limits in dp follow the display's scale", body = ::dpLimitsFollowScale),
     HarnessTest("placement restored before run applies to the first frame", body = ::initialPlacement),
     HarnessTest("maximized start has no normal-size frame", body = ::maximizedStart),
     HarnessTest("maximized round trip keeps the restore size", body = { roundTrip(WindowPlacementMode.Maximized) }),
@@ -162,6 +165,40 @@ private fun dpiChange() {
         }
         Win32.sendDpiChanged(hwnd, (original * 96).roundToInt(), rect)
         eventually("the original dpiScale") { abs(windowState.dpiScale - original) < 0.01f }
+    }
+}
+
+@OptIn(UnsafeNativeHandleApi::class)
+private fun dpLimitsFollowScale() {
+    if (!isWindows && !Compositor.isSway) skip("only sway can change the output's scale")
+    harnessWindow {
+        awaitShown()
+        requireClientSizing()
+        val original = windowState.dpiScale
+        val other = if (original == 1.5f) 1.25f else 1.5f
+        windowState.setMinMaxSizeDp(minWidthDp = 400, minHeightDp = 300)
+
+        suspend fun shrinkAt(scale: Float) {
+            if (isWindows) {
+                // The rectangle Windows suggests is smaller than the limits. Sent from another thread, it arrives
+                // between frames as Windows' own does.
+                val hwnd = nativeSurfaceHandle
+                val rect = Win32.windowRect(hwnd)
+                val suggested = Bounds(rect.left, rect.top, rect.left + 200, rect.top + 150)
+                withContext(Dispatchers.IO) { Win32.sendDpiChanged(hwnd, (scale * 96).roundToInt(), suggested) }
+            } else {
+                Compositor.swaymsg("output * scale $scale")
+                eventually("dpiScale $scale") { abs(windowState.dpiScale - scale) < 0.01f }
+                windowState.setClientBoundsPx(widthPx = 200, heightPx = 150)
+            }
+            val expected = IntSize((400 * scale).roundToInt(), (300 * scale).roundToInt())
+            eventually("the minimum size $expected at scale $scale") { windowState.sizePx == expected }
+        }
+        try {
+            shrinkAt(other)
+        } finally {
+            shrinkAt(original)
+        }
     }
 }
 

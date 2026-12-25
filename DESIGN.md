@@ -168,6 +168,8 @@ Placement snapshots hold the normal rectangle even while the window is maximized
 
 A fullscreen window covers the monitor it is on. Every move or resize the shell makes (Win+Shift+Arrow, a removed monitor) is changed in `WM_WINDOWPOSCHANGING` to the full rectangle of the monitor it lands on, and the rectangle the window returns to moves along.
 
+Size limits in dp become pixels again on every scale change, before Windows' suggested rectangle is applied, so that rectangle is held to the new display's limits.
+
 ## 7. Wayland backend
 
 - **No X11:** `DirectContext.makeGL` in Skiko resolves functions through GLX. The host instead passes `eglGetProcAddress` to `GLAssembledInterface.createFromNativePointers` and `makeGLWithInterface`.

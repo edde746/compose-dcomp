@@ -660,8 +660,13 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DcompEvent ev{};
             ev.type = DCOMP_EVENT_DPI_CHANGED;
             ev.f0 = win->dpi_scale;
-            emit_event(win, ev);
-            if (!win->fullscreen && !win->host_placing) {
+            const bool host_placing = win->host_placing;
+            {
+                // Size limits the host sets for the new scale apply to the rectangle below, not to the old size.
+                HostPlacingScope placing(win);
+                emit_event(win, ev);
+            }
+            if (!win->fullscreen && !host_placing) {
                 SetWindowPos(
                     hwnd, nullptr,
                     suggested->left, suggested->top,
@@ -1406,7 +1411,7 @@ DCOMP_API void dcomp_window_set_min_max_size(DcompWindow* win, uint32_t min_w, u
     win->max_width_px = max_w;
     win->max_height_px = max_h;
 
-    if (window_mode(win) == DCOMP_PLACEMENT_NORMAL) {
+    if (!win->host_placing && window_mode(win) == DCOMP_PLACEMENT_NORMAL) {
         const uint32_t clamped_w = clamp_dim(win->width_px, min_w, max_w);
         const uint32_t clamped_h = clamp_dim(win->height_px, min_h, max_h);
         if (clamped_w != win->width_px || clamped_h != win->height_px) {

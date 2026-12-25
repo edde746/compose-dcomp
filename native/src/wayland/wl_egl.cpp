@@ -116,7 +116,10 @@ static bool has_extension(const char* list, const char* name) {
     return false;
 }
 
-static EGLContext create_context(DcompWindow* win, bool debug, bool reset_notification) {
+// EGL_NV_robustness_video_memory_purge, which not every eglext.h has.
+static constexpr EGLint kGenerateResetOnVideoMemoryPurge = 0x334C;
+
+static EGLContext create_context(DcompWindow* win, bool debug, bool reset_notification, bool purge_notification) {
     EGLint attribs[9];
     int n = 0;
     attribs[n++] = EGL_CONTEXT_MAJOR_VERSION;
@@ -128,6 +131,10 @@ static EGLContext create_context(DcompWindow* win, bool debug, bool reset_notifi
     if (reset_notification) {
         attribs[n++] = EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT;
         attribs[n++] = EGL_LOSE_CONTEXT_ON_RESET_EXT;
+    }
+    if (purge_notification) {
+        attribs[n++] = kGenerateResetOnVideoMemoryPurge;
+        attribs[n++] = EGL_TRUE;
     }
     attribs[n] = EGL_NONE;
     return eglCreateContext(win->egl_display, win->egl_config, EGL_NO_CONTEXT, attribs);
@@ -151,11 +158,14 @@ static bool init_context_and_surface(DcompWindow* win) {
     }
 
     const bool debug = g_wl_state.debug_layer_enabled;
-    const bool reset_notification =
-        has_extension(eglQueryString(win->egl_display, EGL_EXTENSIONS), "EGL_EXT_create_context_robustness");
-    win->egl_context = create_context(win, debug, reset_notification);
+    const char* extensions = eglQueryString(win->egl_display, EGL_EXTENSIONS);
+    const bool reset_notification = has_extension(extensions, "EGL_EXT_create_context_robustness");
+    // NVIDIA drivers that lose textures over a suspend say so only on request, as a reset.
+    const bool purge_notification =
+        reset_notification && has_extension(extensions, "EGL_NV_robustness_video_memory_purge");
+    win->egl_context = create_context(win, debug, reset_notification, purge_notification);
     if (win->egl_context == EGL_NO_CONTEXT && (debug || reset_notification)) {
-        win->egl_context = create_context(win, false, false);
+        win->egl_context = create_context(win, false, false, false);
     }
     if (win->egl_context == EGL_NO_CONTEXT) return false;
     ++g_wl_state.live_egl_contexts;

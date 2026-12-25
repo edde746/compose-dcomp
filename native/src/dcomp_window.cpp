@@ -534,6 +534,17 @@ static LRESULT CALLBACK dcomp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        case WM_NCLBUTTONDOWN:
+            // DefWindowProc waits for the mouse to move, or for half a second, before it enters the move loop, whose
+            // timer keeps frames and tasks going. A move to where the cursor already is ends that wait at once.
+            if (wParam == HTCAPTION) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
         case WM_ENTERSIZEMOVE:
         case WM_ENTERMENULOOP:
             SetTimer(hwnd, kModalLoopTimerId, 16u, nullptr);

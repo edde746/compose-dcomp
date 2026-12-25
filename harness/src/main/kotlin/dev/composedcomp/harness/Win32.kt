@@ -226,14 +226,19 @@ internal object Win32 {
         point.get(int, 0L) to point.get(int, 4L)
     }
 
-    /** A real left press and release at the cursor, in one `SendInput` as a quick user's click is. */
-    fun sendLeftClick() = Arena.ofConfined().use { arena ->
-        // Two INPUTs of 40 bytes: type (INPUT_MOUSE = 0) at 0, MOUSEINPUT.dwFlags at 20.
-        val inputs = arena.allocate(80L, 8L)
-        inputs.set(int, 20L, 0x0002 /* MOUSEEVENTF_LEFTDOWN */)
-        inputs.set(int, 60L, 0x0004 /* MOUSEEVENTF_LEFTUP */)
-        check((sendInput.invokeExact(2, inputs, 40) as Int) == 2) { "SendInput failed" }
+    const val MOUSE_LEFT_DOWN = 0x0002
+    const val MOUSE_LEFT_UP = 0x0004
+
+    /** Real mouse button changes (`MOUSEEVENTF_`) at the cursor, in one `SendInput`. */
+    fun sendMouse(vararg flags: Int) = Arena.ofConfined().use { arena ->
+        // INPUTs of 40 bytes: type (INPUT_MOUSE = 0) at 0, MOUSEINPUT.dwFlags at 20.
+        val inputs = arena.allocate(40L * flags.size, 8L)
+        flags.forEachIndexed { i, flag -> inputs.set(int, 40L * i + 20L, flag) }
+        check((sendInput.invokeExact(flags.size, inputs, 40) as Int) == flags.size) { "SendInput failed" }
     }
+
+    /** A real left press and release at the cursor, as a quick user's click is. */
+    fun sendLeftClick() = sendMouse(MOUSE_LEFT_DOWN, MOUSE_LEFT_UP)
 
     fun windowThreadId(hwnd: Long): Int = getWindowThreadProcessId.invokeExact(hwnd, MemorySegment.NULL) as Int
 

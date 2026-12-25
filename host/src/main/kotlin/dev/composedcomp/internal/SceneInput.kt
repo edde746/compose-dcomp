@@ -62,15 +62,21 @@ internal class SceneInput(
                 if (down && accepted) onGestureAccepted(false, ev.i0)
             }
             DcompAbi.EVENT_MOUSE_WHEEL -> {
-                Win32RuntimeHooks.lastWheelIsPrecise = (ev.flags and DcompAbi.WHEEL_FLAG_PRECISE) != 0
+                val precise = (ev.flags and DcompAbi.WHEEL_FLAG_PRECISE) != 0
+                // Applications read scrollDelta in notches, so a touchpad's pixels become fractions of one. The scroll
+                // config of Compose's lists turns them back into the same pixels.
+                val notchPx = if (precise) TOUCHPAD_NOTCH_DP * scene.density.density else 1f
+                Win32RuntimeHooks.lastWheelIsPrecise = precise
+                Win32RuntimeHooks.lastWheelNotchPx = notchPx
                 Win32RuntimeHooks.lastWheelScrollLines = ev.i1
                 // Shift turns a vertical wheel into horizontal scrolling, as Windows applications do.
                 val swapAxes = modifiers.isShiftPressed && ev.f2 == 0f
+                val delta = if (swapAxes) Offset(ev.f3, 0f) else Offset(ev.f2, ev.f3)
                 sendMouse(
                     ev,
                     PointerEventType.Scroll,
                     modifiers,
-                    scrollDelta = if (swapAxes) Offset(ev.f3, 0f) else Offset(ev.f2, ev.f3),
+                    scrollDelta = delta / notchPx,
                 )
             }
             DcompAbi.EVENT_CHAR ->
@@ -135,6 +141,9 @@ internal class SceneInput(
     )
 
     private companion object {
+        /** What Wayland compositors send for one notch of a wheel. */
+        const val TOUCHPAD_NOTCH_DP = 15f
+
         // For events without a native event Compose substitutes modifiers it tracked from earlier key presses. That
         // tracking misses releases while the window is unfocused and takes AltGr for Alt. Compose 1.13.0 reads the
         // event itself only in `isTypedEvent`, which :shims replaces.

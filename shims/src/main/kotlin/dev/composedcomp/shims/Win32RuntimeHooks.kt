@@ -34,9 +34,16 @@ public object Win32RuntimeHooks {
     @Volatile
     public var lastWheelScrollLines: Int = 3
 
-    /** Whether the current scroll event carries physical-pixel deltas (touchpad) instead of wheel notches. */
+    /**
+     * Whether the current scroll event comes from a touchpad. Its deltas are fractions of a notch, and each notch
+     * scrolls by [lastWheelNotchPx] whatever the list's size.
+     */
     @Volatile
     public var lastWheelIsPrecise: Boolean = false
+
+    /** Physical pixels per notch of the current scroll event if it [comes from a touchpad][lastWheelIsPrecise]. */
+    @Volatile
+    public var lastWheelNotchPx: Float = 1f
 
     public const val CURSOR_ARROW: Int = 0
     public const val CURSOR_IBEAM: Int = 1

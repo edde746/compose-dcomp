@@ -66,7 +66,7 @@ The library is loaded from `nativeLibraryPath`, then `-Dcompose.dcomp.native.pat
 
 Each turn pumps native events, runs queued mutations and due tasks, then draws a Compose frame, commits visuals only, or sleeps. A static window sleeps without presenting, even while an external plane animates.
 
-A frame runs: due tasks, recomposition, layout, `prepare_backbuffer`, draw, flush, `present_and_commit`. The canvas is cleared to transparent, so underlay planes show wherever Compose draws nothing. With vsync, a frame waits for a DXGI frame-latency slot or a `wl_surface.frame` callback. If no slot arrives, a fallback frame is drawn after 60 ms on Windows (RDP, display off) and 1 s on Wayland (window not visible).
+A frame runs: due tasks, recomposition, layout, `prepare_backbuffer`, draw, flush, `present_and_commit`. Coroutines launched by that recomposition (`LaunchedEffect`) run right after the frame, or at the start of the next one if that comes first. This is the order of Compose's own window and of Android, and code relies on it: the content of a `BoxWithConstraints` or lazy list composes during layout, so an effect that ran earlier would find nothing to focus or scroll. The window's first composition is the exception, here and in Compose's own window: `ComposeScene.setContent` runs its effects itself, before any layout. The canvas is cleared to transparent, so underlay planes show wherever Compose draws nothing. With vsync, a frame waits for a DXGI frame-latency slot or a `wl_surface.frame` callback. If no slot arrives, a fallback frame is drawn after 60 ms on Windows (RDP, display off) and 1 s on Wayland (window not visible).
 
 Telemetry is not snapshot state, so reading it in a composable cannot cause another frame.
 
